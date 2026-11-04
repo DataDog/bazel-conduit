@@ -221,6 +221,7 @@ version = "0.0.1-RC2"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "prost",
  "prost-types",
  "protoc-gen-prost",

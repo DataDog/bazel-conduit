@@ -4,6 +4,7 @@
 use clap::{Args, Parser, Subcommand};
 use conduit_lib::bep::{replay, EventRouter};
 use conduit_lib::grpc::run_server;
+use conduit_lib::logging::safe;
 use conduit_lib::otel::{
     ExportConfig, Exporter, LogMode, Redactor, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
     DEFAULT_REDACT_PATTERNS,
@@ -91,6 +92,13 @@ struct Common {
     /// the exec log even when the build writes one.
     #[arg(long, default_value_t = false)]
     exec_log: bool,
+
+    /// Trusted root for local workspace metadata and compact exec-log reads.
+    /// Paths supplied by BES clients must resolve beneath this directory. For
+    /// linked worktrees, choose a common ancestor of the worktree and main
+    /// checkout to retain Git repository metadata.
+    #[arg(long, value_name = "DIR", default_value = ".")]
+    workspace_root: PathBuf,
 
     /// Per-message cap (in MiB) on length-delimited entries in Bazel's
     /// `--execution_log_{binary,compact}_file`. A malformed varint length
@@ -183,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
         },
         other => anyhow::bail!("invalid --export '{other}' (expected none, stdout or otlp)"),
     };
-    info!("Export mode: {:?}", export_config);
+    info!(mode = %safe(&format!("{export_config:?}")), "Export mode configured");
 
     let redactor = args.build_redactor();
     if redactor.is_enabled() {
@@ -196,6 +204,18 @@ async fn main() -> anyhow::Result<()> {
         (args.exec_log_max_message_mib as usize).saturating_mul(1024 * 1024);
     let exec_log_max_decompressed_bytes =
         (args.exec_log_max_decompressed_mib as usize).saturating_mul(1024 * 1024);
+    let workspace_root = args.workspace_root.canonicalize().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid --workspace-root '{}': {err}",
+            args.workspace_root.display()
+        )
+    })?;
+    if !workspace_root.is_dir() {
+        anyhow::bail!(
+            "invalid --workspace-root '{}': not a directory",
+            args.workspace_root.display()
+        );
+    }
     if args.exec_log {
         info!(
             "Execution log enrichment: enabled ({} MiB per message, {} MiB decompressed total)",
@@ -226,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
     let make_router = move || {
         let router = EventRouter::new()
             .with_exec_log(exec_log)
+            .with_workspace_root(workspace_root.clone())
             .with_redactor(redactor.clone())
             .with_exec_log_max_message_bytes(exec_log_max_message_bytes)
             .with_exec_log_max_decompressed_bytes(exec_log_max_decompressed_bytes)
@@ -245,7 +266,14 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(anyhow::Error::from)
                 .and_then(|f| Ok(replay(f, &mut router)?));
             router.finish();
-            replayed.map(|count| info!("Replayed {count} events from {}: {}", file.display(), router.summary()))
+            replayed.map(|count| {
+                info!(
+                    count,
+                    file = %safe(&file.display().to_string()),
+                    summary = %safe(&router.summary().to_string()),
+                    "Replay completed"
+                )
+            })
         }
         Command::Serve { port, listen_addr, .. } => serve(SocketAddr::new(listen_addr, port), make_router).await,
     };

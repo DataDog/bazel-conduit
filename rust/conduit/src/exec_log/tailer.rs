@@ -42,6 +42,7 @@ use prost::Message;
 use spawn_proto::tools::protos::{ExecLogEntry, SpawnExec};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+use crate::logging::safe;
 
 use super::compact::{LimitedReader, State};
 use super::{
@@ -131,6 +132,24 @@ pub fn spawn(
     max_message_bytes: usize,
     max_decompressed_bytes: usize,
 ) -> TailerHandle {
+    let root = default_trusted_root(&path);
+    let trusted_root = crate::filesystem::TrustedRoot::new(&root).expect("valid exec-log root");
+    spawn_beneath(
+        path,
+        trusted_root,
+        not_before,
+        max_message_bytes,
+        max_decompressed_bytes,
+    )
+}
+
+pub(crate) fn spawn_beneath(
+    path: PathBuf,
+    trusted_root: crate::filesystem::TrustedRoot,
+    not_before: Option<SystemTime>,
+    max_message_bytes: usize,
+    max_decompressed_bytes: usize,
+) -> TailerHandle {
     let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_for_task = Arc::clone(&shutdown);
@@ -140,6 +159,7 @@ pub fn spawn(
     let join = tokio::task::spawn_blocking(move || {
         if let Err(err) = run(
             &path,
+            &trusted_root,
             not_before,
             max_message_bytes,
             max_decompressed_bytes,
@@ -147,15 +167,18 @@ pub fn spawn(
             &tx,
         ) {
             warn!(
-                path = %path.display(),
-                error = %err,
+                path = %safe(&path.display().to_string()),
+                error = %safe(&err.to_string()),
                 "Compact exec log tailer aborted",
             );
             if let Ok(mut slot) = last_error_for_task.lock() {
                 *slot = Some(err.to_string());
             }
         } else {
-            debug!(path = %path.display(), "Compact exec log tailer exited cleanly");
+            debug!(
+                path = %safe(&path.display().to_string()),
+                "Compact exec log tailer exited cleanly"
+            );
         }
     });
 
@@ -178,15 +201,27 @@ pub fn spawn_with_defaults(path: PathBuf) -> TailerHandle {
     )
 }
 
+fn default_trusted_root(path: &Path) -> PathBuf {
+    let root = if path.is_absolute() {
+        path.parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    };
+    root
+}
+
 fn run(
     path: &Path,
+    trusted_root: &crate::filesystem::TrustedRoot,
     not_before: Option<SystemTime>,
     max_message_bytes: usize,
     max_decompressed_bytes: usize,
     shutdown: &Arc<AtomicBool>,
     tx: &mpsc::Sender<SpawnExec>,
 ) -> std::io::Result<()> {
-    let file = open_with_backoff(path, not_before, shutdown)?;
+    let file = open_with_backoff(path, trusted_root, not_before, shutdown)?;
     let tailed = TailingReader::new(file, Arc::clone(shutdown));
     let limited = LimitedReader::new(tailed, max_decompressed_bytes);
     let decoder = zstd::Decoder::new(limited)?;
@@ -212,13 +247,14 @@ fn run(
 
 fn open_with_backoff(
     path: &Path,
+    trusted_root: &crate::filesystem::TrustedRoot,
     not_before: Option<SystemTime>,
     shutdown: &Arc<AtomicBool>,
 ) -> std::io::Result<File> {
     let mut tries = 0u32;
     let mut stale = None;
     loop {
-        let not_ready = match File::open(path) {
+        let not_ready = match trusted_root.open_read(path) {
             Ok(f) => {
                 let meta = f.metadata()?;
                 let seen = (meta.modified()?, meta.len());

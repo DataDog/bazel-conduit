@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 use super::super::attributes::*;
 use super::{ExecLogState, OtelMapper};
+use crate::logging::safe;
 use crate::otel::span::{self, Context, KeyValue, SpanContext, SpanId, SpanKind};
 
 impl OtelMapper {
@@ -44,7 +45,7 @@ impl OtelMapper {
         let span = self.tracer.build_with_context(builder, &parent_cx);
         let cx = Context::new().with_span(span);
 
-        info!(trace_id = %trace_id, "Created root span for invocation {uuid}");
+        info!(trace_id = %trace_id, invocation = %safe(uuid), "Created root span");
         self.root_context = Some(cx);
     }
 
@@ -63,12 +64,25 @@ impl OtelMapper {
         if let Some(v) = workspace_dir {
             self.set_root_attr(KeyValue::new(BAZEL_WORKSPACE_DIR, v.to_string()));
             if !v.is_empty() {
-                let path = PathBuf::from(v);
-                if let Some(name) = super::detect_workspace_name(&path) {
-                    self.tracer.set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
+                let requested = PathBuf::from(v);
+                if let Some(path) =
+                    super::resolve_existing_under(&self.workspace_root, &requested)
+                {
+                    if let Some(name) =
+                        super::detect_workspace_name(&path, &self.workspace_root)
+                    {
+                        self.tracer
+                            .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
+                    }
+                    self.set_git_fallback(&path);
+                    self.workspace_directory = Some(path);
+                } else {
+                    warn!(
+                        workspace = %safe(v),
+                        root = %safe(&self.workspace_root.display().to_string()),
+                        "Ignoring workspace outside trusted root"
+                    );
                 }
-                self.set_git_fallback(&path);
-                self.workspace_directory = Some(path);
             }
         }
         if let Some(v) = working_dir {
@@ -112,31 +126,42 @@ impl OtelMapper {
             warn!("on_exec_log_detected called twice; ignoring second");
             return;
         }
-        let resolved = if path.is_absolute() {
+        let candidate = if path.is_absolute() {
             path
         } else {
-            match self.workspace_directory.as_ref() {
-                Some(ws) => ws.join(&path),
-                None => {
-                    warn!(
-                        path = %path.display(),
-                        "Compact exec log path is relative but workspace_directory is unknown; skipping tailer"
-                    );
-                    return;
-                }
-            }
+            let Some(workspace) = self.workspace_directory.as_ref() else {
+                warn!(
+                    path = %safe(&path.display().to_string()),
+                    "Relative compact exec log path has no trusted workspace; skipping tailer"
+                );
+                return;
+            };
+            workspace.join(path)
+        };
+        let Some(resolved) = super::resolve_under(&self.workspace_root, &candidate) else {
+            warn!(
+                path = %safe(&candidate.display().to_string()),
+                root = %safe(&self.workspace_root.display().to_string()),
+                "Compact exec log path is outside trusted root or does not exist; skipping tailer"
+            );
+            return;
         };
         self.start_compact_tailer(resolved);
     }
 
     fn start_compact_tailer(&mut self, path: PathBuf) {
-        let handle = crate::exec_log::tailer::spawn(
+        let Ok(trusted_root) = crate::filesystem::TrustedRoot::new(&self.workspace_root) else {
+            warn!("Trusted workspace root became unavailable; skipping compact exec log tailer");
+            return;
+        };
+        let handle = crate::exec_log::tailer::spawn_beneath(
             path.clone(),
+            trusted_root,
             self.build_start_nanos.map(super::nanos_to_system_time),
             self.exec_log_max_message_bytes,
             self.exec_log_max_decompressed_bytes,
         );
-        info!(path = %path.display(), "Started compact exec log tailer");
+        info!(path = %safe(&path.display().to_string()), "Started compact exec log tailer");
         self.exec_log_state = Some(ExecLogState { path, handle });
         self.compact_streaming_active = true;
     }
@@ -145,7 +170,10 @@ impl OtelMapper {
     /// in BEP `OptionsParsed`. Neither format is supported by conduit's
     /// live streaming pipeline (no dedup table, no zstd framing).
     pub fn on_unsupported_exec_log_flag(&mut self, flags: &str) {
-        warn!(flags, "Unsupported exec log format; only --execution_log_compact_file is tailed");
+        warn!(
+            flags = %safe(flags),
+            "Unsupported exec log format; only --execution_log_compact_file is tailed"
+        );
     }
 
     /// WorkspaceStatus -> add workspace attributes to root span.

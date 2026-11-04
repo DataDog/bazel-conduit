@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
+use crate::logging::safe;
 
 /// Default max records per OTLP export RPC. Sized below gRPC's 4 MiB default
 /// receive limit so conduit works against off-the-shelf receivers.
@@ -346,7 +347,12 @@ fn outcome(
     if retryable && attempt < EXPORT_ATTEMPTS {
         return None;
     }
-    warn!(code = ?status.code(), message = status.message(), attempt, "Dropping {what} batch");
+    warn!(
+        code = ?status.code(),
+        message = %safe(status.message()),
+        attempt,
+        "Dropping {what} batch"
+    );
     Some(0)
 }
 

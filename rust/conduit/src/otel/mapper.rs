@@ -31,6 +31,7 @@
 //! ```
 
 use crate::otel::span::{Context, KeyValue, Logger, Span, SpanContext, SpanKind, Status, Tracer};
+use crate::logging::safe;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -60,7 +61,8 @@ use self::action_attrs::{action_status, build_action_attrs, build_action_span_na
 use self::test_attrs::{build_test_attrs, build_test_span_name, test_status};
 use self::utils::{
     detect_workspace_name, nanos_to_system_time, read_git_info, repository_name_from_url,
-    spawn_time_range, strip_ansi, strip_url_credentials, wall_clock_now_nanos,
+    resolve_existing_under, resolve_under, spawn_time_range, strip_ansi, strip_url_credentials,
+    wall_clock_now_nanos,
     COMMAND_LINE_CAP_BYTES,
 };
 
@@ -354,6 +356,9 @@ pub struct OtelMapper {
     /// Workspace directory from BuildStarted (for resolving relative exec log path).
     workspace_directory: Option<PathBuf>,
 
+    /// Filesystem boundary for all paths supplied by BES clients.
+    workspace_root: PathBuf,
+
     /// Action spans, keyed by (target_label, mnemonic, primary_output). When
     /// the compact exec log is enabled, entries hold a live span that stays
     /// open until `TargetCompleted` or `finish()` forces it to end, allowing
@@ -462,6 +467,7 @@ impl OtelMapper {
             pending_spawn_aliases: HashMap::new(),
             compact_spawns_received: 0,
             workspace_directory: None,
+            workspace_root: PathBuf::from("."),
             trace_policy: crate::state::TracePolicy::new(
                 crate::state::TraceProfile::Full,
                 crate::state::DEFAULT_TRACE_MIN_DURATION_MS,
@@ -492,6 +498,11 @@ impl OtelMapper {
 
     pub fn with_log_mode(mut self, mode: LogMode) -> Self {
         self.log_mode = mode;
+        self
+    }
+
+    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
+        self.workspace_root = root;
         self
     }
 
@@ -693,7 +704,7 @@ impl OtelMapper {
     /// Defaults from the workspace's `.git`; BuildMetadata, which Bazel posts
     /// after BuildStarted, overrides them.
     fn set_git_fallback(&self, workspace_dir: &std::path::Path) {
-        let git = read_git_info(workspace_dir);
+        let git = read_git_info(workspace_dir, &self.workspace_root);
         if let Some(url) = git.url {
             self.set_repository_url(&url);
         }
@@ -917,16 +928,19 @@ impl OtelMapper {
                     cx.span().end();
                 }
                 if is_synthetic {
-                    debug!("Force-ended synthetic target span for {label}");
+                    debug!(label = %safe(&label), "Force-ended synthetic target span");
                 } else {
-                    warn!("Force-ended orphaned target span for {label}");
+                    warn!(label = %safe(&label), "Force-ended orphaned target span");
                 }
             }
         }
 
         // Warn about configured targets that never got a completed/aborted event.
         for label in self.configured_targets.keys() {
-            warn!("Target {label} was configured but never completed or skipped");
+            warn!(
+                label = %safe(label),
+                "Target was configured but never completed or skipped"
+            );
         }
         self.configured_targets.clear();
 

@@ -28,6 +28,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 anyhow = "1"
+libc = "0.2"
 zstd = { version = "0.14", default-features = false }
 
 # Prost toolchain plugins (only needed for Bazel proto gen)

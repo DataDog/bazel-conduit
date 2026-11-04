@@ -15,6 +15,7 @@
 //! and live for the whole conduit process.
 
 use crate::otel::span::{Logger, Tracer};
+use crate::logging::safe;
 use crate::build_event_stream::build_event::Payload as BepPayload;
 use crate::build_event_stream::build_event_id::Id as BepId;
 use crate::build_event_stream::BuildEvent;
@@ -64,7 +65,7 @@ fn extract_exec_log(options: &[&str], mapper: Option<&mut OtelMapper>) -> Option
         for (flag, path) in &unsupported {
             warn!(
                 flag = %flag,
-                path = %path,
+                path = %safe(path),
                 "Unsupported execution log format; only --execution_log_compact_file enables conduit's spawn enrichment",
             );
         }
@@ -154,6 +155,8 @@ pub struct EventRouter {
     exec_log_max_decompressed_bytes: usize,
     /// Tail Bazel's compact exec log when the build writes one (`--exec-log`).
     exec_log: bool,
+    /// Filesystem boundary for paths received from BES clients.
+    workspace_root: PathBuf,
     log_mode: LogMode,
     /// Latest wall time seen in BEP payloads; stands in for the BES event
     /// time when replaying a file, which carries none.
@@ -177,6 +180,7 @@ impl EventRouter {
             exec_log_max_decompressed_bytes:
                 crate::exec_log::DEFAULT_EXECLOG_MAX_DECOMPRESSED_BYTES,
             exec_log: false,
+            workspace_root: PathBuf::from("."),
             log_mode: LogMode::default(),
             bep_clock_nanos: None,
             saw_bes_event_time: false,
@@ -187,6 +191,14 @@ impl EventRouter {
     /// exec log for other reasons must not suddenly emit spawn spans.
     pub fn with_exec_log(mut self, enabled: bool) -> Self {
         self.exec_log = enabled;
+        self
+    }
+
+    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
+        self.workspace_root = root.clone();
+        if let Some(mapper) = self.mapper.take() {
+            self.mapper = Some(mapper.with_workspace_root(root));
+        }
         self
     }
 
@@ -214,6 +226,7 @@ impl EventRouter {
             OtelMapper::new(tracer, Some(logger))
                 .with_redactor(self.redactor.clone())
                 .with_log_mode(self.log_mode)
+                .with_workspace_root(self.workspace_root.clone())
                 .with_exec_log_max_message_bytes(self.exec_log_max_message_bytes)
                 .with_exec_log_max_decompressed_bytes(self.exec_log_max_decompressed_bytes),
         );
@@ -254,7 +267,12 @@ impl EventRouter {
     /// Attach an OTel mapper directly (used by tests; production wires the
     /// mapper through [`Self::with_export`]).
     pub fn with_mapper(mut self, mapper: OtelMapper) -> Self {
-        self.mapper = Some(mapper.with_redactor(self.redactor.clone()).with_log_mode(self.log_mode));
+        self.mapper = Some(
+            mapper
+                .with_redactor(self.redactor.clone())
+                .with_log_mode(self.log_mode)
+                .with_workspace_root(self.workspace_root.clone()),
+        );
         self
     }
 
@@ -660,7 +678,7 @@ impl EventRouter {
                 let label = tr.label.clone();
                 if let Some(BepPayload::TestResult(pr)) = &event.payload {
                     info!(
-                        label = %label,
+                        label = %safe(&label),
                         status = test_status_name(pr.status),
                         attempt = tr.attempt,
                         "Received TestResult (BEP)"
@@ -696,7 +714,7 @@ impl EventRouter {
                     }
                 } else {
                     debug!(
-                        label = %label,
+                        label = %safe(&label),
                         "TestResult id received but payload is not TestResult (payload variant mismatch)"
                     );
                 }

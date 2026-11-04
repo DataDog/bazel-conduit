@@ -2,6 +2,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
 use crate::otel::span::{KeyValue, SpanKind};
+use crate::logging::safe;
 
 use tracing::{debug, info, warn};
 
@@ -42,7 +43,7 @@ impl OtelMapper {
             .target_parent_context(ev.label, start_nanos)
             .or_else(|| self.root_context.clone());
         let Some(parent) = parent else {
-            warn!("TestResult with no parent context for {}", ev.label);
+            warn!(label = %safe(ev.label), "TestResult has no parent context");
             return;
         };
         self.record_target_child_end(ev.label, end_nanos);
@@ -61,7 +62,7 @@ impl OtelMapper {
             end_nanos,
         );
 
-        info!(label = ev.label, status = ?ev.status, "Created test result span");
+        info!(label = %safe(ev.label), status = ?ev.status, "Created test result span");
     }
 
     /// TestSummary -> attributes on the target span, still open because
@@ -98,16 +99,16 @@ impl OtelMapper {
             attrs.push(KeyValue::new(BAZEL_TEST_TOTAL_NUM_CACHED, v as i64));
         }
         if self.closed_targets.contains(label) && !self.target_contexts.contains_key(label) {
-            debug!("Dropping TestSummary for skipped target {label}");
+            debug!(label = %safe(label), "Dropping TestSummary for skipped target");
             return;
         }
         let Some(cx) = self.target_parent_context(label, None) else {
-            warn!("TestSummary with no parent context for {label}");
+            warn!(label = %safe(label), "TestSummary has no parent context");
             return;
         };
         for kv in attrs {
             cx.span().set_attribute(kv);
         }
-        debug!("Added test summary to target span for {label}");
+        debug!(label = %safe(label), "Added test summary to target span");
     }
 }

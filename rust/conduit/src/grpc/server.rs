@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, trace, warn};
+use crate::logging::safe;
 
 /// (BES sequence number, BEP event, BES event time in nanos)
 type RoutedEvent = (i64, crate::build_event_stream::BuildEvent, Option<i64>);
@@ -156,7 +157,11 @@ pub(crate) async fn route_stream(
         router.shutdown();
     }
     router.finish();
-    info!("Routing worker drained ({routed} events routed): {}", router.summary());
+    info!(
+        routed,
+        summary = %safe(&router.summary().to_string()),
+        "Routing worker drained"
+    );
     router
 }
 

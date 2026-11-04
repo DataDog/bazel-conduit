@@ -8,7 +8,10 @@
 
 pub mod bep;
 pub mod exec_log;
+pub(crate) mod filesystem;
 pub mod grpc;
+#[doc(hidden)]
+pub mod logging;
 pub mod otel;
 pub mod state {
     pub use conduit_state::*;

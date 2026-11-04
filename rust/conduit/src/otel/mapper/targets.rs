@@ -2,6 +2,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
 use crate::otel::span::{Context, KeyValue, SpanKind, Status};
+use crate::logging::safe;
 use std::borrow::Cow;
 use std::time::SystemTime;
 
@@ -34,7 +35,7 @@ impl OtelMapper {
         test_size: Option<&str>,
     ) {
         if self.root_context.is_none() {
-            warn!("TargetConfigured before BuildStarted for {label}");
+            warn!(label = %safe(label), "TargetConfigured before BuildStarted");
             return;
         }
         self.closed_targets.remove(label);
@@ -49,7 +50,7 @@ impl OtelMapper {
             },
         );
 
-        debug!("Stored configured target metadata for {label}");
+        debug!(label = %safe(label), "Stored configured target metadata");
     }
 
     /// Create a target span under a given parent context.
@@ -125,7 +126,7 @@ impl OtelMapper {
         }
         if let Some(configured) = self.configured_targets.get(label).cloned() {
             let cx = self.create_target_span(label, &configured, &parent, start_nanos);
-            debug!("Lazily created target span for {label} (action needed parent)");
+            debug!(label = %safe(label), "Lazily created target span (action needed parent)");
             self.target_contexts.insert(label.to_string(), cx.clone());
             return Some(cx);
         }
@@ -244,7 +245,7 @@ impl OtelMapper {
             self.target_child_end_nanos.remove(label);
             self.closed_targets.insert(label.to_string());
             self.suppressed_targets = self.suppressed_targets.saturating_add(1);
-            debug!("Suppressed empty successful target span for {label} (lightweight)");
+            debug!(label = %safe(label), "Suppressed empty successful target span (lightweight)");
             return;
         }
 
@@ -255,14 +256,14 @@ impl OtelMapper {
             let parent = self.root_context.clone();
             if let Some(parent) = parent {
                 let cx = self.create_target_span(label, &configured, &parent, None);
-                debug!("Created target span for {label} at completion time");
+                debug!(label = %safe(label), "Created target span at completion time");
                 cx
             } else {
-                warn!("TargetCompleted before BuildStarted for {label}");
+                warn!(label = %safe(label), "TargetCompleted before BuildStarted");
                 return;
             }
         } else {
-            warn!("TargetCompleted for unknown target {label}");
+            warn!(label = %safe(label), "TargetCompleted for unknown target");
             return;
         };
 
@@ -303,7 +304,7 @@ impl OtelMapper {
         self.synthetic_target_labels.remove(label);
         self.target_child_end_nanos.remove(label);
         self.closed_targets.insert(label.to_string());
-        debug!("Ended target span for {label} (success={success})");
+        debug!(label = %safe(label), success, "Ended target span");
     }
 
     /// TargetCompleted with `aborted` payload -> create a brief span under
@@ -327,7 +328,7 @@ impl OtelMapper {
         let had_span = self.target_contexts.remove(label).map(|existing| {
             existing.span().set_status(Status::Unset);
             existing.span().end();
-            debug!("Ended leaked target span for {label} on skip");
+            debug!(label = %safe(label), "Ended leaked target span on skip");
         });
 
         let failed = is_failure_abort(reason);
@@ -342,7 +343,7 @@ impl OtelMapper {
             self.target_child_end_nanos.remove(label);
             self.closed_targets.insert(label.to_string());
             self.suppressed_targets = self.suppressed_targets.saturating_add(1);
-            debug!("Suppressed skipped target span for {label} (lightweight)");
+            debug!(label = %safe(label), "Suppressed skipped target span (lightweight)");
             return;
         }
 
@@ -413,6 +414,6 @@ impl OtelMapper {
         self.target_child_end_nanos.remove(label);
         self.closed_targets.insert(label.to_string());
 
-        debug!("Created and ended skipped target span for {label}");
+        debug!(label = %safe(label), "Created and ended skipped target span");
     }
 }

@@ -138,8 +138,10 @@ pub fn truncate_to_byte_limit(s: &str, max_bytes: usize, suffix: &str) -> String
 ///
 /// The file is read once per build at `BuildStarted`. It only exists when
 /// conduit shares a filesystem with Bazel; otherwise the basename is used.
-pub(super) fn detect_workspace_name(workspace_dir: &Path) -> Option<String> {
-    if let Some(name) = read_starlark_name(&workspace_dir.join("MODULE.bazel"), "module") {
+pub(super) fn detect_workspace_name(workspace_dir: &Path, trusted_root: &Path) -> Option<String> {
+    if let Some(name) =
+        read_starlark_name(&workspace_dir.join("MODULE.bazel"), "module", trusted_root)
+    {
         return Some(name);
     }
     let basename = workspace_dir.file_name()?.to_str()?;
@@ -148,6 +150,36 @@ pub(super) fn detect_workspace_name(workspace_dir: &Path) -> Option<String> {
     } else {
         Some(basename.to_string())
     }
+}
+
+/// Resolve an existing path beneath `root`, following symlinks only after
+/// canonicalization proves they remain inside the trusted tree.
+pub(super) fn resolve_existing_under(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let candidate = candidate.canonicalize().ok()?;
+    candidate.starts_with(&root).then_some(candidate)
+}
+
+/// Like [`resolve_existing_under`], but permits a missing final path so a
+/// tailer can start before Bazel creates its output file.
+pub(super) fn resolve_under(root: &Path, path: &Path) -> Option<PathBuf> {
+    if let Some(path) = resolve_existing_under(root, path) {
+        return Some(path);
+    }
+    let root = root.canonicalize().ok()?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let name = candidate.file_name()?;
+    let parent = candidate.parent()?.canonicalize().ok()?;
+    parent.starts_with(&root).then(|| parent.join(name))
 }
 
 /// Drop `user:token@` from a `scheme://` URL; CI clone URLs (e.g. GitLab's
@@ -187,51 +219,54 @@ const GIT_FILE_LIMIT: u64 = 64 << 20;
 /// Read [`GitInfo`] from `<workspace_dir>/.git` without running git. Handles
 /// linked worktrees, where `.git` is a `gitdir:` file and config and branch
 /// refs live in the main repository's `commondir`.
-pub(super) fn read_git_info(workspace_dir: &Path) -> GitInfo {
-    let Some(git_dir) = resolve_git_dir(workspace_dir) else {
+pub(super) fn read_git_info(workspace_dir: &Path, trusted_root: &Path) -> GitInfo {
+    let Some(git_dir) = resolve_git_dir(workspace_dir, trusted_root) else {
         return GitInfo::default();
     };
-    let common_dir = read_bounded(&git_dir.join("commondir"))
-        .map(|p| git_dir.join(p.trim()))
+    let common_dir = read_bounded(&git_dir.join("commondir"), trusted_root)
+        .and_then(|p| resolve_existing_under(trusted_root, &git_dir.join(p.trim())))
         .unwrap_or_else(|| git_dir.clone());
-    let head = read_bounded(&git_dir.join("HEAD")).unwrap_or_default();
+    let head = read_bounded(&git_dir.join("HEAD"), trusted_root).unwrap_or_default();
     let head = head.trim();
     let (commit, branch) = match head.strip_prefix("ref: ") {
         Some(refname) if refname.starts_with("refs/") && !refname.split('/').any(|c| c == "..") => (
-            resolve_ref(&common_dir, refname),
+            resolve_ref(&common_dir, refname, trusted_root),
             refname.strip_prefix("refs/heads/").map(str::to_string),
         ),
         Some(_) => (None, None),
         None => (is_object_id(head).then(|| head.to_string()), None),
     };
-    GitInfo { url: origin_url(&common_dir), commit, branch }
+    GitInfo { url: origin_url(&common_dir, trusted_root), commit, branch }
 }
 
-fn resolve_git_dir(workspace_dir: &Path) -> Option<PathBuf> {
+fn resolve_git_dir(workspace_dir: &Path, trusted_root: &Path) -> Option<PathBuf> {
     let dot_git = workspace_dir.join(".git");
     if dot_git.is_dir() {
-        return Some(dot_git);
+        return resolve_existing_under(trusted_root, &dot_git);
     }
-    let gitdir = read_bounded(&dot_git)?;
-    Some(workspace_dir.join(gitdir.trim().strip_prefix("gitdir:")?.trim()))
+    let gitdir = read_bounded(&dot_git, trusted_root)?;
+    resolve_existing_under(
+        trusted_root,
+        &workspace_dir.join(gitdir.trim().strip_prefix("gitdir:")?.trim()),
+    )
 }
 
-fn resolve_ref(common_dir: &Path, refname: &str) -> Option<String> {
-    if let Some(sha) = read_bounded(&common_dir.join(refname)) {
+fn resolve_ref(common_dir: &Path, refname: &str, trusted_root: &Path) -> Option<String> {
+    if let Some(sha) = read_bounded(&common_dir.join(refname), trusted_root) {
         let sha = sha.trim();
         if is_object_id(sha) {
             return Some(sha.to_string());
         }
     }
-    let packed = BufReader::new(open_bounded(&common_dir.join("packed-refs"))?);
+    let packed = BufReader::new(open_bounded(&common_dir.join("packed-refs"), trusted_root)?);
     packed.lines().map_while(Result::ok).find_map(|line| {
         let (sha, name) = line.split_once(' ')?;
         (name == refname && is_object_id(sha)).then(|| sha.to_string())
     })
 }
 
-fn origin_url(common_dir: &Path) -> Option<String> {
-    let config = read_bounded(&common_dir.join("config"))?;
+fn origin_url(common_dir: &Path, trusted_root: &Path) -> Option<String> {
+    let config = read_bounded(&common_dir.join("config"), trusted_root)?;
     let mut in_origin = false;
     for line in config.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -252,16 +287,13 @@ fn is_object_id(s: &str) -> bool {
 
 /// Regular files only: the path comes from the BES client, and opening a
 /// FIFO would block the stream.
-fn open_bounded(path: &Path) -> Option<std::io::Take<std::fs::File>> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    Some(std::fs::File::open(path).ok()?.take(GIT_FILE_LIMIT))
+fn open_bounded(path: &Path, trusted_root: &Path) -> Option<std::io::Take<std::fs::File>> {
+    Some(crate::filesystem::open_read_beneath(trusted_root, path).ok()?.take(GIT_FILE_LIMIT))
 }
 
-fn read_bounded(path: &Path) -> Option<String> {
+fn read_bounded(path: &Path, trusted_root: &Path) -> Option<String> {
     let mut content = String::new();
-    open_bounded(path)?.read_to_string(&mut content).ok()?;
+    open_bounded(path, trusted_root)?.read_to_string(&mut content).ok()?;
     Some(content)
 }
 
@@ -272,8 +304,12 @@ fn read_bounded(path: &Path) -> Option<String> {
 /// the canonical idioms emitted by `bazel new`, `bazel mod tidy`, and
 /// every real-world MODULE.bazel I've seen; degenerate inputs fall
 /// through to the basename in `detect_workspace_name`.
-pub(super) fn read_starlark_name(path: &Path, func: &str) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+pub(super) fn read_starlark_name(
+    path: &Path,
+    func: &str,
+    trusted_root: &Path,
+) -> Option<String> {
+    let content = read_bounded(path, trusted_root)?;
     let needle = format!("{func}(");
     let start = content.find(&needle)?;
     let after = &content[start + needle.len()..];

@@ -36,7 +36,7 @@ fn detect_workspace_name_reads_module_bazel() {
     )
     .unwrap();
     assert_eq!(
-        detect_workspace_name(dir.path()).as_deref(),
+        detect_workspace_name(dir.path(), dir.path()).as_deref(),
         Some("my_repo"),
     );
 }
@@ -48,7 +48,7 @@ fn detect_workspace_name_falls_back_to_basename() {
     std::fs::create_dir(&dir).unwrap();
     // No MODULE.bazel or WORKSPACE -> directory basename.
     assert_eq!(
-        detect_workspace_name(&dir).as_deref(),
+        detect_workspace_name(&dir, parent.path()).as_deref(),
         Some("just_a_dir"),
     );
 }
@@ -64,7 +64,7 @@ fn detect_workspace_name_ignores_bazel_dep_blocks() {
     )
     .unwrap();
     assert_eq!(
-        detect_workspace_name(dir.path()).as_deref(),
+        detect_workspace_name(dir.path(), dir.path()).as_deref(),
         Some("the_one"),
     );
 }
@@ -119,7 +119,7 @@ fn read_git_info_from_checkout() {
          [remote \"origin\"]\n\turl = https://github.com/DataDog/datadog-agent.git\n",
     );
     assert_eq!(
-        read_git_info(ws.path()),
+        read_git_info(ws.path(), ws.path()),
         GitInfo {
             url: Some("https://github.com/DataDog/datadog-agent.git".into()),
             commit: Some(SHA_A.into()),
@@ -143,7 +143,7 @@ fn read_git_info_from_linked_worktree() {
     let ws = root.path().join("wt");
     write(&ws.join(".git"), &format!("gitdir: {}\n", wt_git.display()));
     assert_eq!(
-        read_git_info(&ws),
+        read_git_info(&ws, root.path()),
         GitInfo {
             url: Some("git@github.com:o/r.git".into()),
             commit: Some(SHA_B.into()),
@@ -155,17 +155,17 @@ fn read_git_info_from_linked_worktree() {
 #[test]
 fn read_git_info_detached_missing_and_hostile() {
     let ws = tempfile::tempdir().unwrap();
-    assert_eq!(read_git_info(ws.path()), GitInfo::default());
+    assert_eq!(read_git_info(ws.path(), ws.path()), GitInfo::default());
 
     write(&ws.path().join(".git/HEAD"), &format!("{SHA_A}\n"));
     assert_eq!(
-        read_git_info(ws.path()),
+        read_git_info(ws.path(), ws.path()),
         GitInfo { commit: Some(SHA_A.into()), ..Default::default() },
     );
 
     for head in ["ref: ../../etc/passwd\n", "ref: refs/heads/../../../etc/passwd\n"] {
         write(&ws.path().join(".git/HEAD"), head);
-        assert_eq!(read_git_info(ws.path()), GitInfo::default(), "{head}");
+        assert_eq!(read_git_info(ws.path(), ws.path()), GitInfo::default(), "{head}");
     }
 
     #[cfg(unix)]
@@ -177,7 +177,11 @@ fn read_git_info_detached_missing_and_hostile() {
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(read_git_info(fifo_ws.path()), GitInfo::default(), "FIFO is not opened");
+        assert_eq!(
+            read_git_info(fifo_ws.path(), fifo_ws.path()),
+            GitInfo::default(),
+            "FIFO is not opened"
+        );
     }
 }
 
@@ -191,7 +195,8 @@ fn git_checkout_identifies_spans_until_build_metadata_overrides() {
         &ws_dir.join(".git/config"),
         "[remote \"origin\"]\n\turl = https://u:tok@github.com/DataDog/datadog-agent.git\n",
     );
-    let (mut mapper, collector) = mapper_with_collector();
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
     let root_cx = mapper.root_context.clone().unwrap();
     let mut child = mapper.build_child_span(&root_cx, "child".into(), SpanKind::Internal, vec![], None);
@@ -267,13 +272,13 @@ fn nanos_to_system_time_negative() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_exec_log_detected_resolves_relative_against_workspace() {
     let ws = tempfile::tempdir().unwrap();
-    let mut mapper = test_mapper();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
-    assert_eq!(state.path, ws.path().join("exec.log"));
+    assert_eq!(state.path, ws.path().canonicalize().unwrap().join("exec.log"));
     assert!(mapper.compact_streaming_active);
 
     mapper.drain_and_stop_tailer();
@@ -283,15 +288,28 @@ async fn on_exec_log_detected_resolves_relative_against_workspace() {
 async fn on_exec_log_detected_passes_absolute_path_through() {
     let ws = tempfile::tempdir().unwrap();
     let absolute = ws.path().join("custom_exec.log");
-    let mut mapper = test_mapper();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(absolute.clone());
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
-    assert_eq!(state.path, absolute);
+    assert_eq!(state.path, ws.path().canonicalize().unwrap().join("custom_exec.log"));
 
     mapper.drain_and_stop_tailer();
+}
+
+#[test]
+fn workspace_and_exec_log_must_stay_beneath_trusted_root() {
+    let trusted = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper().with_workspace_root(trusted.path().to_path_buf());
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(outside.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(outside.path().join("exec.log"));
+
+    assert!(mapper.workspace_directory.is_none());
+    assert!(mapper.exec_log_state.is_none());
 }
 
 #[test]
@@ -301,6 +319,17 @@ fn on_exec_log_detected_skips_when_workspace_unknown() {
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
     assert!(mapper.exec_log_state.is_none());
     assert!(!mapper.compact_streaming_active);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absolute_exec_log_uses_trusted_root_without_workspace_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper().with_workspace_root(root.path().to_path_buf());
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_exec_log_detected(root.path().join("exec.log"));
+
+    assert!(mapper.exec_log_state.is_some());
+    mapper.drain_and_stop_tailer();
 }
 
 // ---- Mapper lifecycle tests ----
@@ -1239,7 +1268,8 @@ fn root_events(spans: &[SpanData]) -> Vec<String> {
 async fn exec_log_tailer_open_failure_is_reported() {
     let ws = tempfile::tempdir().unwrap();
 
-    let (mut mapper, collector) = mapper_with_collector();
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(ws.path().join("exec.log"));
     match mapper.drain_and_stop_tailer() {
