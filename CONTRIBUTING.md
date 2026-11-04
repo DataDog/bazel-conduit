@@ -4,8 +4,8 @@ First of all, thanks for contributing! This document provides some basic guideli
 
 ## Submitting Issues
 
-- If you have a feature request, open a [GitHub issue](https://github.com/DataDog/bazel_conduit/issues/new).
-- If you found a bug, open a [GitHub issue](https://github.com/DataDog/bazel_conduit/issues/new) with reproduction steps and environment details.
+- If you have a feature request, open a [GitHub issue](https://github.com/DataDog/bazel-conduit/issues/new).
+- If you found a bug, open a [GitHub issue](https://github.com/DataDog/bazel-conduit/issues/new) with reproduction steps and environment details.
 
 ## Pull Requests
 
