@@ -23,6 +23,9 @@ use crate::logging::safe;
 /// Default max records per OTLP export RPC. Sized below gRPC's 4 MiB default
 /// receive limit so conduit works against off-the-shelf receivers.
 pub const DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE: usize = 512;
+/// Log records are up to 64 KiB each, so log batches are also bounded by size,
+/// with headroom under the same 4 MiB limit.
+const MAX_LOG_BATCH_BYTES: usize = 3 << 20;
 
 const QUEUE_SIZE: usize = 65_536;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
@@ -217,8 +220,18 @@ async fn flush(
         };
         stats.exported_spans.fetch_add(exported, Ordering::Relaxed);
     }
+    let max_bytes = match backend {
+        Backend::Stdout => usize::MAX,
+        Backend::Otlp(_) => MAX_LOG_BATCH_BYTES,
+    };
     while !logs.is_empty() {
-        let batch: Vec<LogData> = logs.drain(..logs.len().min(batch_size)).collect();
+        let n = log_batch_len(logs, batch_size, max_bytes);
+        if n == 0 {
+            warn!(bytes = log_size(&logs[0]), "Dropping log record over the export size limit");
+            logs.remove(0);
+            continue;
+        }
+        let batch: Vec<LogData> = logs.drain(..n).collect();
         let exported = match backend {
             Backend::Stdout => {
                 if write_line(&logs_json(&batch)) {
@@ -231,6 +244,33 @@ async fn flush(
         };
         stats.exported_logs.fetch_add(exported, Ordering::Relaxed);
     }
+}
+
+/// Leading `logs` that fit one request: at most `batch_size` and an estimated
+/// `max_bytes`. 0 when the first record alone is over it; a retry of that
+/// request would fail the same way.
+fn log_batch_len(logs: &[LogData], batch_size: usize, max_bytes: usize) -> usize {
+    let mut bytes = 0usize;
+    logs.iter()
+        .take(batch_size)
+        .take_while(|l| {
+            bytes = bytes.saturating_add(log_size(l));
+            bytes <= max_bytes
+        })
+        .count()
+}
+
+/// Upper bound of the encoded record; the per-attribute allowance covers the
+/// nested KeyValue/AnyValue tags and length prefixes and a fixed64 double.
+fn log_size(l: &LogData) -> usize {
+    const RECORD_OVERHEAD: usize = 128;
+    const ATTRIBUTE_OVERHEAD: usize = 32;
+    let attrs: usize = l
+        .attributes
+        .iter()
+        .map(|kv| kv.key.len() + kv.value.to_string().len() + ATTRIBUTE_OVERHEAD)
+        .sum();
+    l.body.len() + attrs + RECORD_OVERHEAD
 }
 
 fn write_line(line: &str) -> bool {
@@ -748,6 +788,71 @@ mod tests {
         }
         let counts = exporter.shutdown().await;
         assert_eq!((counts.exported_spans, counts.dropped_spans), (2, 1));
+    }
+
+    /// tonic's default 4 MiB receive limit, as on off-the-shelf receivers.
+    #[tokio::test]
+    async fn log_batches_fit_the_receiver_message_limit() {
+        use otlp::collector::logs::v1::logs_service_server::{LogsService, LogsServiceServer};
+        use otlp::collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse};
+
+        struct Accept;
+        #[tonic::async_trait]
+        impl LogsService for Accept {
+            async fn export(
+                &self,
+                _: tonic::Request<ExportLogsServiceRequest>,
+            ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+                Ok(tonic::Response::new(ExportLogsServiceResponse::default()))
+            }
+        }
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(LogsServiceServer::new(Accept))
+                .serve(addr),
+        );
+        let config = ExportConfig::Otlp {
+            endpoint: format!("http://{addr}"),
+            max_export_batch_size: DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+        };
+        let exporter = Exporter::start(&config).unwrap().unwrap();
+        let logger = exporter.logger();
+        let log = |len: usize| LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Error,
+            body: "x".repeat(len),
+            attributes: Vec::new(),
+        };
+        logger.emit(log(5 << 20));
+        // Small payload, but each attribute's protobuf framing adds up past 4 MiB.
+        logger.emit(LogData {
+            attributes: vec![KeyValue::new("k", "v"); 450_000],
+            ..log(0)
+        });
+        for _ in 0..100 {
+            logger.emit(log(64 << 10));
+        }
+        let counts = exporter.shutdown().await;
+        assert_eq!((counts.exported_logs, counts.dropped_logs), (100, 2));
+    }
+
+    #[test]
+    fn stdout_log_batches_have_no_size_limit() {
+        let big = LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Info,
+            body: "x".repeat(5 << 20),
+            attributes: Vec::new(),
+        };
+        assert_eq!(log_batch_len(std::slice::from_ref(&big), 512, MAX_LOG_BATCH_BYTES), 0);
+        assert_eq!(log_batch_len(&[big.clone(), big], 512, usize::MAX), 2);
     }
 
     #[tokio::test]
