@@ -2069,3 +2069,25 @@ fn log_record_body_is_capped() {
     assert!(capped.len() <= LOG_RECORD_CAP_BYTES);
     assert!(capped.ends_with("...(truncated)"));
 }
+
+#[test]
+fn exec_log_spawn_fields_are_logged_escaped() {
+    use crate::logging::{LogCapture, FORGED};
+    let label = format!("//pkg:{FORGED}");
+
+    let capture = LogCapture::start();
+    let (mut mapper, _) = mapper_with_collector();
+    mapper.compact_streaming_active = true;
+    mapper.on_action_completed(action_event_for(&label, FORGED, "bazel-out/f.o"));
+    mapper.on_compact_spawn(spawn_exec_with_metrics(&label, FORGED, "bazel-out/f.o", "local", false));
+    capture.assert_escaped();
+    drop(capture);
+
+    let capture = LogCapture::start();
+    let mut mapper = test_mapper();
+    mapper.compact_streaming_active = true;
+    mapper.on_compact_spawn(spawn_exec_with_metrics(&label, FORGED, "bazel-out/g.o", "local", false));
+    mapper.finish();
+    assert!(capture.output().contains("no parent context"), "{}", capture.output());
+    capture.assert_escaped();
+}

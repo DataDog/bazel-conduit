@@ -192,7 +192,7 @@ impl PublishBuildEvent for BesServer {
     ) -> Result<Response<Empty>, Status> {
         let req = request.into_inner();
         info!(
-            project_id = %req.project_id,
+            project_id = %safe(&req.project_id),
             "Received lifecycle event"
         );
 
@@ -295,7 +295,7 @@ impl PublishBuildEvent for BesServer {
                         break true;
                     }
                     Err(e) => {
-                        error!(error = %e, "Stream error");
+                        error!(error = %safe(&e.to_string()), "Stream error");
                         let _ = ack_tx
                             .send(Err(Status::internal(format!("Stream error: {e}"))))
                             .await;
@@ -386,7 +386,7 @@ pub(crate) fn decode_bep_event_from_request(
             if !any.type_url.contains("BuildEvent")
                 && !any.type_url.contains("build_event_stream")
             {
-                debug!(type_url = %any.type_url, "Unexpected type_url");
+                debug!(type_url = %safe(&any.type_url), "Unexpected type_url");
                 return None;
             }
             use prost::Message;
@@ -394,7 +394,7 @@ pub(crate) fn decode_bep_event_from_request(
                 Ok(build_event) => Some((build_event, event_time_nanos)),
                 Err(e) => {
                     debug!(
-                        type_url = %any.type_url,
+                        type_url = %safe(&any.type_url),
                         error = %e,
                         "Could not decode BuildEvent"
                     );
@@ -580,6 +580,49 @@ mod tests {
         assert_eq!(router.summary().invocation_id.as_deref(), Some("uuid-a"));
         assert!(tx.is_closed());
         drop(stop_tx);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_project_id_is_logged_escaped() {
+        let capture = crate::logging::LogCapture::start();
+        let server = BesServer { sessions: Arc::new(Sessions::new(EventRouter::new, no_stop())) };
+        let request = PublishLifecycleEventRequest {
+            project_id: crate::logging::FORGED.into(),
+            ..Default::default()
+        };
+        server.publish_lifecycle_event(Request::new(request)).await.unwrap();
+        capture.assert_escaped();
+    }
+
+    #[tokio::test]
+    async fn resumed_session_key_is_logged_escaped() {
+        let capture = crate::logging::LogCapture::start();
+        let sessions = Sessions::new(EventRouter::new, no_stop());
+        let _first = sessions.attach(key(crate::logging::FORGED)).unwrap();
+        let _resumed = sessions.attach(key(crate::logging::FORGED)).unwrap();
+        capture.assert_escaped();
+    }
+
+    #[test]
+    fn bazel_event_type_url_is_logged_escaped() {
+        for (type_url, value) in [
+            (crate::logging::FORGED.to_string(), Vec::new()),
+            (format!("BuildEvent{}", crate::logging::FORGED), vec![0xff, 0xff]),
+        ] {
+            let capture = crate::logging::LogCapture::start();
+            let request = PublishBuildToolEventStreamRequest {
+                ordered_build_event: Some(crate::bes_proto::OrderedBuildEvent {
+                    event: Some(crate::bes_events::BuildEvent {
+                        event: Some(BesEvent::BazelEvent(crate::proto_types::Any { type_url, value })),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(decode_bep_event_from_request(&request).is_none());
+            capture.assert_escaped();
+        }
     }
 
     #[tokio::test]

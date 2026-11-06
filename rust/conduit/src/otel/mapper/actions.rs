@@ -1,6 +1,7 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
+use crate::logging::safe;
 use crate::otel::span::{KeyValue, Span, SpanKind};
 use spawn_proto::tools::protos::SpawnExec;
 use tracing::{debug, warn};
@@ -249,8 +250,8 @@ impl OtelMapper {
             (action.info.clone(), is_first)
         };
         debug!(
-            label = %key.target_label,
-            mnemonic = %key.mnemonic,
+            label = %safe(&key.target_label),
+            mnemonic = %safe(&key.mnemonic),
             first = is_first,
             "Applied compact spawn to action span",
         );

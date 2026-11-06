@@ -111,6 +111,7 @@ rust_test(
     version = VERSION,
     deps = [
         "@crates//:tempfile",
+        "@crates//:tracing-subscriber",
     ],
 )
 

@@ -326,7 +326,8 @@ fn outcome(
         Ok(Ok(Some((rejected, message)))) if rejected > 0 => {
             warn!(
                 rejected,
-                message, "Receiver rejected part of a {what} batch"
+                message = %safe(&message),
+                "Receiver rejected part of a {what} batch"
             );
             return Some(n.saturating_sub(rejected as u64));
         }
@@ -667,6 +668,19 @@ mod tests {
         assert!(!json.contains("parentSpanId"));
         assert!(json.contains("\"flags\":1,"));
         assert!(json.ends_with("]}]}]}"));
+    }
+
+    #[test]
+    fn receiver_messages_are_logged_escaped() {
+        let forged = crate::logging::FORGED;
+        let capture = crate::logging::LogCapture::start();
+        assert_eq!(outcome("log", 1, 2, Ok(Ok(Some((1, forged.into()))))), Some(1));
+        capture.assert_escaped();
+
+        let capture = crate::logging::LogCapture::start();
+        let status = tonic::Status::internal(forged);
+        assert_eq!(outcome("log", EXPORT_ATTEMPTS, 2, Ok(Err(status))), Some(0));
+        capture.assert_escaped();
     }
 
     #[tokio::test]
