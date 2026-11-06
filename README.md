@@ -276,7 +276,7 @@ list. They are a de-facto schema and may change between releases.
   `bazel.metrics.wall_time_ms`, `bazel.metrics.action_cache_hits`,
   `bazel.metrics.runner.remote_cache_hit`, `bazel.fetch.count`, `bazel.trace.suppressed_*`, ...
 - **Target**: `bazel.target.label`, `bazel.target.kind`, `bazel.target.success`,
-  `bazel.target.cached`, and for tests the summary (`bazel.test.overall_status`, run, attempt,
+  `bazel.target.cached` (when an action reports its cache state), and for tests the summary (`bazel.test.overall_status`, run, attempt,
   shard, and cached counts).
 - **Action**: `bazel.target.label`, `bazel.action.mnemonic`, `bazel.action.exit_code`,
   `bazel.action.cache_hit` and `bazel.action.runner` (Bazel 10+), `bazel.action.spawn.runner`,

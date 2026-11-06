@@ -19,10 +19,8 @@ impl OtelMapper {
     /// profile) become spans now; successful ones under lightweight compete
     /// for the span budget and the slowest are emitted at [`Self::finish`].
     pub fn on_action_completed(&mut self, ev: ActionCompletedEvent) {
-        if let Some(l) = &ev.label {
-            if ev.cached == Some(false) {
-                self.target_has_non_cached_action.insert(l.clone(), true);
-            }
+        if let (Some(l), Some(cached)) = (&ev.label, ev.cached) {
+            *self.target_cached.entry(l.clone()).or_insert(true) &= cached;
         }
         if !ev.success || self.trace_policy.is_full() {
             self.emit_action(&ev);

@@ -701,6 +701,37 @@ fn every_span_has_an_operation_name() {
 }
 
 #[test]
+fn target_cached_is_omitted_without_a_definite_cache_bit() {
+    let (mut mapper, collector) = mapper_with_collector();
+    for (label, bits) in [
+        ("//pkg:unknown", &[None, None][..]),
+        ("//pkg:hit", &[Some(true), None]),
+        ("//pkg:ran", &[Some(true), Some(false), None]),
+        ("//pkg:no_actions", &[]),
+    ] {
+        mapper.on_target_configured(label, Some("cc_library"), &[], Some(1_100_000_000), None);
+        for cached in bits {
+            mapper.on_action_completed(ActionCompletedEvent {
+                cached: *cached,
+                ..action_event_for(label, "CppCompile", "bazel-out/x.o")
+            });
+        }
+        mapper.on_target_completed(label, true, &[], Some(1_600_000_000));
+    }
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let cached = |label: &str| {
+        let span = find_span(&spans, |s| s.name == format!("target {label}")).expect(label);
+        attr_value(&span, BAZEL_TARGET_CACHED)
+    };
+    assert_eq!(cached("//pkg:unknown"), None);
+    assert_eq!(cached("//pkg:hit").as_deref(), Some("true"));
+    assert_eq!(cached("//pkg:ran").as_deref(), Some("false"));
+    assert_eq!(cached("//pkg:no_actions"), None);
+}
+
+#[test]
 fn skipped_target_with_open_span_ends_on_recorded_clock() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_test_result(&TestResultEvent {

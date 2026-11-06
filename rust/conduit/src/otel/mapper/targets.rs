@@ -270,13 +270,9 @@ impl OtelMapper {
         cx.span()
             .set_attribute(KeyValue::new(BAZEL_TARGET_SUCCESS, success));
 
-        let is_cached = !self
-            .target_has_non_cached_action
-            .get(label)
-            .copied()
-            .unwrap_or(false);
-        cx.span()
-            .set_attribute(KeyValue::new(BAZEL_TARGET_CACHED, is_cached));
+        if let Some(&cached) = self.target_cached.get(label) {
+            cx.span().set_attribute(KeyValue::new(BAZEL_TARGET_CACHED, cached));
+        }
 
         if !tags.is_empty() {
             cx.span()

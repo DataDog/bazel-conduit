@@ -307,8 +307,9 @@ pub struct OtelMapper {
     /// Cached build patterns (for root span name).
     cached_patterns: Vec<String>,
 
-    /// Tracks whether any action for a target was NOT a cache hit.
-    target_has_non_cached_action: HashMap<String, bool>,
+    /// Whether every action of a target with a known cache bit was a hit;
+    /// absent when none was known (Bazel 9 omits `strategy_details`).
+    target_cached: HashMap<String, bool>,
 
     /// Receives BEP `Progress` output as log records; `None` drops it.
     logger: Option<Logger>,
@@ -449,7 +450,7 @@ impl OtelMapper {
             configurations: HashMap::new(),
             cached_command: None,
             cached_patterns: Vec::new(),
-            target_has_non_cached_action: HashMap::new(),
+            target_cached: HashMap::new(),
             logger,
             log_mode: LogMode::default(),
             error_logs: progress::ErrorLogParser::default(),
@@ -796,7 +797,7 @@ impl OtelMapper {
         self.configurations.clear();
         self.cached_command = None;
         self.cached_patterns.clear();
-        self.target_has_non_cached_action.clear();
+        self.target_cached.clear();
         self.error_logs = progress::ErrorLogParser::default();
         self.all_logs = progress::AllLogs::default();
         self.log_records = 0;
