@@ -116,6 +116,13 @@ impl Redactor {
         if !self.is_enabled() {
             return Cow::Borrowed(arg);
         }
+        match self.scrub_env_flag(arg) {
+            Cow::Borrowed(arg) => strip_url_credentials(arg),
+            redacted => redacted,
+        }
+    }
+
+    fn scrub_env_flag<'a>(&self, arg: &'a str) -> Cow<'a, str> {
         let Some((flag_prefix, rest)) = SCRUBBED_FLAG_PREFIXES
             .iter()
             .find_map(|p| arg.strip_prefix(p).map(|r| (*p, r)))
@@ -211,6 +218,34 @@ impl Default for Redactor {
     fn default() -> Self {
         Self::default_enabled()
     }
+}
+
+/// Drop `user:token@` from every `scheme://` URL in `text`; CI clone URLs
+/// (e.g. GitLab's `CI_REPOSITORY_URL`) embed a job token there. Only the
+/// authority is searched, so `@` in a path, query or later word is kept.
+pub fn strip_url_credentials(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(tail.len());
+        rest = match tail[..authority_end].rfind('@') {
+            Some(at) if at > 0 => {
+                changed = true;
+                &tail[at + 1..]
+            }
+            _ => tail,
+        };
+    }
+    if !changed {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -373,6 +408,45 @@ mod tests {
         let r = Redactor::default_enabled();
         let input = vec!["bazel".to_string(), "build".to_string(), "//x:y".to_string()];
         assert_eq!(r.scrub_args(&input), input);
+    }
+
+    #[test]
+    fn strips_url_credentials_from_args() {
+        let r = Redactor::default_enabled();
+        for (arg, expected) in [
+            (
+                "--build_metadata=REPO_URL=https://gitlab-ci-token:s3cr3t@gitlab.example.com/g/p.git",
+                "--build_metadata=REPO_URL=https://gitlab.example.com/g/p.git",
+            ),
+            ("--remote_cache=grpcs://user:pw@cache.example.com:443", "--remote_cache=grpcs://cache.example.com:443"),
+            ("--bes_backend=grpc://tok@a?b=c@d", "--bes_backend=grpc://a?b=c@d"),
+            ("--client_env=REPO=https://u:p@h/r", "--client_env=REPO=https://h/r"),
+            ("https://a:b@one/x,https://c:d@two/y", "https://one/x,https://two/y"),
+        ] {
+            assert_eq!(r.scrub_arg(arg), expected);
+        }
+        for arg in [
+            "--build_metadata=REPO_URL=git@github.com:o/r.git",
+            "--override_repository=r=https://github.com/o/r@v1",
+            "://@",
+            "curl https://host && echo dev@example.com",
+            "fetch https://host\tdev@example.com",
+        ] {
+            assert!(matches!(r.scrub_arg(arg), Cow::Borrowed(_)), "{arg}");
+        }
+        assert_eq!(
+            Redactor::disabled().scrub_arg("--remote_cache=https://u:p@h"),
+            "--remote_cache=https://u:p@h"
+        );
+    }
+
+    #[test]
+    fn scrub_text_strips_url_credentials() {
+        let r = Redactor::default_enabled();
+        assert_eq!(
+            r.scrub_text("ERROR: fetch https://u:t0ken@host/r.git failed\n"),
+            "ERROR: fetch https://host/r.git failed\n"
+        );
     }
 
     #[test]

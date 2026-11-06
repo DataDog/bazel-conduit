@@ -2071,6 +2071,21 @@ fn log_record_body_is_capped() {
 }
 
 #[test]
+fn explicit_cmd_line_drops_url_credentials() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_options_parsed(&[
+        "--build_metadata=REPO_URL=https://gitlab-ci-token:s3cr3t@gitlab.example.com/g/p.git".into(),
+    ]);
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, BAZEL_EXPLICIT_CMD_LINE).as_deref(),
+        Some("--build_metadata=REPO_URL=https://gitlab.example.com/g/p.git"),
+    );
+}
+
+#[test]
 fn exec_log_spawn_fields_are_logged_escaped() {
     use crate::logging::{LogCapture, FORGED};
     let label = format!("//pkg:{FORGED}");

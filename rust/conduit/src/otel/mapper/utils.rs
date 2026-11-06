@@ -182,17 +182,8 @@ pub(super) fn resolve_under(root: &Path, path: &Path) -> Option<PathBuf> {
     parent.starts_with(&root).then(|| parent.join(name))
 }
 
-/// Drop `user:token@` from a `scheme://` URL; CI clone URLs (e.g. GitLab's
-/// `CI_REPOSITORY_URL`) embed a job token there.
 pub(super) fn strip_url_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
-        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-        None => url.to_string(),
-    }
+    crate::otel::redact::strip_url_credentials(url).into_owned()
 }
 
 /// `https://github.com/DataDog/datadog-agent.git` and
