@@ -325,9 +325,14 @@ impl OtelMapper {
         // Consume the configured metadata (if any).
         let configured = self.configured_targets.remove(label);
         // End any open span from target_contexts to avoid leaks.
+        let end = event_time_nanos.max(self.target_child_end_nanos.get(label).copied());
+        let (_, end) = self.clamp_to_invocation(end, end);
         let had_span = self.target_contexts.remove(label).map(|existing| {
             existing.span().set_status(Status::Unset);
-            existing.span().end();
+            match end {
+                Some(nanos) => existing.span().end_with_timestamp(super::nanos_to_system_time(nanos)),
+                None => existing.span().end(),
+            }
             debug!(label = %safe(label), "Ended leaked target span on skip");
         });
 

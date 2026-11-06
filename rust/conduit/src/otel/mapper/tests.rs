@@ -701,6 +701,34 @@ fn every_span_has_an_operation_name() {
 }
 
 #[test]
+fn skipped_target_with_open_span_ends_on_recorded_clock() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_test_result(&TestResultEvent {
+        label: "//pkg:t",
+        status: Some("PASSED"),
+        attempt: Some(1),
+        run: None,
+        shard: None,
+        cached: Some(false),
+        strategy: None,
+        start_time_nanos: Some(1_200_000_000),
+        duration_nanos: Some(100_000_000),
+        hostname: None,
+        cached_remotely: None,
+    });
+    mapper.on_target_skipped("//pkg:t", Some("USER_INTERRUPTED"), None, Some(1_500_000_000));
+    mapper.on_build_finished(Some(8), Some(2_000_000_000), None);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    for span in spans.iter().filter(|s| s.name == "target //pkg:t") {
+        assert!(span.end_time <= root.end_time, "{span:#?} ends after the root");
+        assert!(span.end_time >= nanos_to_system_time(1_300_000_000), "{span:#?} ends before its test");
+    }
+}
+
+#[test]
 fn skipped_target_before_build_start_stays_inside_root() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_target_skipped("//pkg:early", Some("SKIPPED"), None, Some(500_000_000));
