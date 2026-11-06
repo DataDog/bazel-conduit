@@ -630,6 +630,36 @@ fn lightweight_drops_never_built_targets() {
 }
 
 #[test]
+fn earlier_test_shard_reported_later_starts_within_its_target() {
+    let (mut mapper, collector) = mapper_with_collector();
+    for (shard, start) in [(2, 1_500_000_000), (1, 1_200_000_000)] {
+        mapper.on_test_result(&TestResultEvent {
+            label: "//pkg:t",
+            status: Some("PASSED"),
+            attempt: Some(1),
+            run: None,
+            shard: Some(shard),
+            cached: Some(false),
+            strategy: None,
+            start_time_nanos: Some(start),
+            duration_nanos: Some(100_000_000),
+            hostname: None,
+            cached_remotely: None,
+        });
+    }
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let target = find_span(&spans, |s| s.name == "target //pkg:t").expect("target span");
+    let tests: Vec<_> = spans.iter().filter(|s| s.parent_span_id == target.span_context.span_id()).collect();
+    assert_eq!(tests.len(), 2);
+    for test in tests {
+        assert!(test.start_time >= target.start_time, "{} starts before its target", test.name);
+        assert!(test.end_time >= test.start_time, "{}", test.name);
+    }
+}
+
+#[test]
 fn every_span_has_an_operation_name() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.compact_streaming_active = true;
