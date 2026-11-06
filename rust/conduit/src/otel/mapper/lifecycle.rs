@@ -77,6 +77,12 @@ impl OtelMapper {
                     self.set_git_fallback(&path);
                     self.workspace_directory = Some(path);
                 } else {
+                    if let Some(name) = requested.file_name().and_then(|n| n.to_str()) {
+                        self.tracer.set_shared_attribute(KeyValue::new(
+                            VCS_REPOSITORY_NAME,
+                            name.to_string(),
+                        ));
+                    }
                     warn!(
                         workspace = %safe(v),
                         root = %safe(&self.workspace_root.display().to_string()),

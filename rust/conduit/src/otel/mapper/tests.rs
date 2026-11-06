@@ -313,6 +313,23 @@ fn workspace_and_exec_log_must_stay_beneath_trusted_root() {
 }
 
 #[test]
+fn untrusted_workspace_is_named_by_basename_without_reading_it() {
+    let trusted = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let ws_dir = outside.path().join("my-repo");
+    write(&ws_dir.join("MODULE.bazel"), "module(name = \"from_module\")\n");
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(trusted.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    assert!(mapper.workspace_directory.is_none());
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, VCS_REPOSITORY_NAME).as_deref(), Some("my-repo"));
+}
+
+#[test]
 fn on_exec_log_detected_skips_when_workspace_unknown() {
     let mut mapper = test_mapper();
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
