@@ -233,6 +233,8 @@ enum SinkInner {
     Discard,
     Export(super::export::Queue),
     Memory(Arc<Mutex<Vec<SpanData>>>),
+    #[cfg(test)]
+    MemoryLogs(Arc<Mutex<Vec<LogData>>>),
 }
 
 impl Sink {
@@ -246,6 +248,12 @@ impl Sink {
         (Sink(SinkInner::Memory(spans.clone())), MemorySpans(spans))
     }
 
+    #[cfg(test)]
+    pub(crate) fn memory_logs() -> (Sink, Arc<Mutex<Vec<LogData>>>) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        (Sink(SinkInner::MemoryLogs(logs.clone())), logs)
+    }
+
     fn send(&self, item: Item) {
         match &self.0 {
             SinkInner::Discard => {}
@@ -253,6 +261,12 @@ impl Sink {
             SinkInner::Memory(spans) => {
                 if let Item::Span(span) = item {
                     spans.lock().unwrap().push(span);
+                }
+            }
+            #[cfg(test)]
+            SinkInner::MemoryLogs(logs) => {
+                if let Item::Log(log) = item {
+                    logs.lock().unwrap().push(log);
                 }
             }
         }

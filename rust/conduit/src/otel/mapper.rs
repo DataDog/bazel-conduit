@@ -314,6 +314,7 @@ pub struct OtelMapper {
     logger: Option<Logger>,
     log_mode: LogMode,
     error_logs: progress::ErrorLogParser,
+    all_logs: progress::AllLogs,
     /// Records emitted this invocation, capped at [`progress::MAX_LOG_RECORDS`].
     log_records: u64,
     suppressed_logs: u64,
@@ -452,6 +453,7 @@ impl OtelMapper {
             logger,
             log_mode: LogMode::default(),
             error_logs: progress::ErrorLogParser::default(),
+            all_logs: progress::AllLogs::default(),
             log_records: 0,
             suppressed_logs: 0,
             exit_code: None,
@@ -796,6 +798,7 @@ impl OtelMapper {
         self.cached_patterns.clear();
         self.target_has_non_cached_action.clear();
         self.error_logs = progress::ErrorLogParser::default();
+        self.all_logs = progress::AllLogs::default();
         self.log_records = 0;
         self.suppressed_logs = 0;
         self.exit_code = None;

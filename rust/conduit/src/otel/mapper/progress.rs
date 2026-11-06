@@ -54,12 +54,12 @@ pub(super) fn handle_progress(mapper: &mut OtelMapper, stderr: Option<&str>, std
         return;
     }
     let clean = |s: Option<&str>| match s {
-        Some(s) if !s.is_empty() => mapper.redactor.scrub_text(&strip_ansi(s)).into_owned(),
+        Some(s) if !s.is_empty() => strip_ansi(s).into_owned(),
         _ => String::new(),
     };
     let (stderr, stdout) = (clean(stderr), clean(stdout));
     let records = match mapper.log_mode {
-        LogMode::All => all_records(stderr, stdout),
+        LogMode::All => mapper.all_logs.feed(&stderr, &stdout),
         _ => mapper.error_logs.feed(&stderr, &stdout),
     };
     emit(mapper, records);
@@ -72,9 +72,10 @@ pub(super) fn handle_test_summary(mapper: &mut OtelMapper, label: &str, failed: 
     }
 }
 
-/// Emit the error block still open when the invocation ends.
+/// Emit the error block or partial lines still open when the invocation ends.
 pub(super) fn flush_progress(mapper: &mut OtelMapper) {
-    let records = mapper.error_logs.flush();
+    let mut records = mapper.all_logs.flush();
+    records.extend(mapper.error_logs.flush());
     mapper.suppressed_logs += std::mem::take(&mut mapper.error_logs.dropped);
     emit(mapper, records);
 }
@@ -94,7 +95,7 @@ fn emit(mapper: &mut OtelMapper, records: Vec<Record>) {
             timestamp: SystemTime::now(),
             span_context,
             severity: record.severity,
-            body: cap(&record.body),
+            body: cap(&mapper.redactor.scrub_text(&record.body)),
             attributes: Vec::new(),
         });
     }
@@ -104,8 +105,29 @@ pub(super) fn cap(s: &str) -> String {
     truncate_to_byte_limit(s, LOG_RECORD_CAP_BYTES - TRUNCATED.len(), TRUNCATED)
 }
 
-fn all_records(stderr: String, stdout: String) -> Vec<Record> {
-    [stderr, stdout]
+/// `--logs=all`: one record per stream and event. An unterminated last line
+/// waits for the next event so a token split across events is scrubbed whole.
+#[derive(Default)]
+pub(super) struct AllLogs {
+    stderr_tail: String,
+    stdout_tail: String,
+}
+
+impl AllLogs {
+    fn feed(&mut self, stderr: &str, stdout: &str) -> Vec<Record> {
+        info_records([
+            complete_lines(&mut self.stderr_tail, stderr).join("\n"),
+            complete_lines(&mut self.stdout_tail, stdout).join("\n"),
+        ])
+    }
+
+    fn flush(&mut self) -> Vec<Record> {
+        info_records([std::mem::take(&mut self.stderr_tail), std::mem::take(&mut self.stdout_tail)])
+    }
+}
+
+fn info_records(bodies: [String; 2]) -> Vec<Record> {
+    bodies
         .into_iter()
         .filter(|body| !body.is_empty())
         .map(|body| Record { severity: Severity::Info, body })

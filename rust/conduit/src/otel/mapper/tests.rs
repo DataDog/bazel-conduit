@@ -2053,13 +2053,50 @@ fn log_records_are_capped_per_invocation() {
 #[test]
 fn log_modes_all_and_none() {
     let (mut all, _) = mapper_with_logger(LogMode::All);
-    all.on_progress(Some("INFO: noise\n"), Some("stdout"));
-    all.on_progress(None, Some("stdout only"));
+    all.on_progress(Some("INFO: noise\n"), Some("stdout\n"));
+    all.on_progress(None, Some("stdout only\n"));
     assert_eq!(all.log_records, 3, "one record per non-empty stream");
+    all.on_progress(None, Some("partial"));
+    assert_eq!(all.log_records, 3, "an unterminated line waits for the next event");
+    all.finish();
+    assert_eq!(all.log_records, 4);
 
     let (mut none, _) = mapper_with_logger(LogMode::None);
     none.on_progress(Some("ERROR: boom\n"), None);
     assert_eq!((none.log_records, none.suppressed_logs), (0, 0));
+}
+
+fn mapper_with_log_bodies(mode: LogMode) -> (OtelMapper, impl Fn() -> Vec<String>) {
+    let (sink, logs) = Sink::memory_logs();
+    let mut mapper =
+        OtelMapper::new(Tracer::new(Sink::default()), Some(Logger::new(sink))).with_log_mode(mode);
+    mapper.on_build_started("test-uuid", "build", Some(1_000_000_000), None);
+    (mapper, move || logs.lock().unwrap().iter().map(|l| l.body.clone()).collect())
+}
+
+#[test]
+fn secrets_split_across_progress_events_are_redacted() {
+    let (mut mapper, bodies) = mapper_with_log_bodies(LogMode::Errors);
+    mapper.on_progress(Some("ERROR: fetch --client_env=GITLAB_TOK"), None);
+    mapper.on_progress(Some("EN=s3cr3t failed\n"), None);
+    mapper.on_progress(None, Some("==================== Test output for //:t:\ngit clone https://u:t0k"));
+    mapper.on_progress(None, Some("en@host/r.git\n"));
+    summarize(&mut mapper, "//:t", "FAILED");
+    mapper.finish();
+    let bodies = bodies();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert_eq!(bodies[0], "ERROR: fetch --client_env=GITLAB_TOKEN=*** failed");
+    assert_eq!(bodies[1], "==================== Test output for //:t:\ngit clone https://host/r.git");
+}
+
+#[test]
+fn secrets_split_across_progress_events_are_redacted_in_all_mode() {
+    let (mut mapper, bodies) = mapper_with_log_bodies(LogMode::All);
+    mapper.on_progress(Some("fetch --client_env=GITLAB_TOK"), None);
+    mapper.on_progress(Some("EN=s3cr3t failed\n"), None);
+    mapper.finish();
+    let bodies = bodies().concat();
+    assert!(!bodies.contains("s3cr3t"), "{bodies}");
 }
 
 #[test]
