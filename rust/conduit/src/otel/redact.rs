@@ -422,6 +422,7 @@ mod tests {
             ("--bes_backend=grpc://tok@a?b=c@d", "--bes_backend=grpc://a?b=c@d"),
             ("--client_env=REPO=https://u:p@h/r", "--client_env=REPO=https://h/r"),
             ("https://a:b@one/x,https://c:d@two/y", "https://one/x,https://two/y"),
+            ("https://u:p@one,https://c:d@two/y", "https://one,https://two/y"),
         ] {
             assert_eq!(r.scrub_arg(arg), expected);
         }
