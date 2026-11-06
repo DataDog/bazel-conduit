@@ -223,9 +223,9 @@ fn run(
 ) -> std::io::Result<()> {
     let file = open_with_backoff(path, trusted_root, not_before, shutdown)?;
     let tailed = TailingReader::new(file, Arc::clone(shutdown));
-    let limited = LimitedReader::new(tailed, max_decompressed_bytes);
-    let decoder = zstd::Decoder::new(limited)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, decoder);
+    let decoder = zstd::Decoder::new(tailed)?;
+    let limited = LimitedReader::new(decoder, max_decompressed_bytes);
+    let mut reader = BufReader::with_capacity(64 * 1024, limited);
 
     let mut state = State::default();
     let mut buf = Vec::new();
@@ -560,5 +560,28 @@ mod tests {
             .expect("tailer should read the rewritten log")
             .expect("tailer should not drop the channel before shutdown");
         assert_eq!(spawn.target_label, "//pkg:fresh");
+    }
+
+    /// A compressible log stays under the cap on disk; the cap must bound
+    /// what the decoder produces.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decompressed_cap_applies_after_zstd() {
+        const CAP: usize = 4096;
+        let f = NamedTempFile::new().unwrap();
+        append_frame(f.path(), &spawn_log(&format!("//pkg:{}", "a".repeat(4 * CAP))));
+        assert!(std::fs::metadata(f.path()).unwrap().len() < CAP as u64);
+
+        let mut handle = spawn(f.path().to_path_buf(), None, DEFAULT_EXECLOG_MAX_MESSAGE_BYTES, CAP);
+        let got = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv()).await;
+        handle.shutdown();
+        let error = loop {
+            if handle.is_finished() {
+                break handle.take_error();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        handle.join().await;
+        assert!(matches!(got, Ok(None)), "oversized spawn must not be delivered");
+        assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }
 }
