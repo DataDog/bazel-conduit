@@ -38,6 +38,18 @@ rust_library(
     srcs = ["src/otel/redact.rs"],
 )
 
+[
+    rust_test(
+        name = name + "_test",
+        crate = ":" + name,
+    )
+    for name in [
+        "conduit_state",
+        "conduit_otel_attributes",
+        "conduit_otel_redact",
+    ]
+]
+
 rust_library(
     name = "conduit_lib",
     srcs = [
