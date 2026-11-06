@@ -358,8 +358,13 @@ pub struct OtelMapper {
     /// Workspace directory from BuildStarted (for resolving relative exec log path).
     workspace_directory: Option<PathBuf>,
 
-    /// Filesystem boundary for all paths supplied by BES clients.
-    workspace_root: PathBuf,
+    /// Bazel client's working directory from BuildStarted; Bazel resolves
+    /// relative output paths against it.
+    working_directory: Option<PathBuf>,
+
+    /// Operator fence (`--workspace-root`) for all paths supplied by BES
+    /// clients. Unset, each trace's own workspace directory is its boundary.
+    workspace_root: Option<PathBuf>,
 
     /// Action spans, keyed by (target_label, mnemonic, primary_output). When
     /// the compact exec log is enabled, entries hold a live span that stays
@@ -475,7 +480,8 @@ impl OtelMapper {
             pending_spawn_aliases: HashMap::new(),
             compact_spawns_received: 0,
             workspace_directory: None,
-            workspace_root: PathBuf::from("."),
+            working_directory: None,
+            workspace_root: None,
             trace_policy: crate::state::TracePolicy::new(
                 crate::state::TraceProfile::Full,
                 crate::state::DEFAULT_TRACE_MIN_DURATION_MS,
@@ -511,9 +517,14 @@ impl OtelMapper {
         self
     }
 
-    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
-        self.workspace_root = root;
+    pub fn with_workspace_root(mut self, root: impl Into<Option<PathBuf>>) -> Self {
+        self.workspace_root = root.into();
         self
+    }
+
+    /// Boundary for reads of client-supplied paths in this trace.
+    fn trusted_root(&self) -> Option<&std::path::Path> {
+        self.workspace_root.as_deref().or(self.workspace_directory.as_deref())
     }
 
     /// Override the per-message cap used when parsing the execution log.
@@ -714,7 +725,7 @@ impl OtelMapper {
     /// Defaults from the workspace's `.git`; BuildMetadata, which Bazel posts
     /// after BuildStarted, overrides them.
     fn set_git_fallback(&self, workspace_dir: &std::path::Path) {
-        let git = read_git_info(workspace_dir, &self.workspace_root);
+        let git = read_git_info(workspace_dir, self.workspace_root.as_deref().unwrap_or(workspace_dir));
         if let Some(url) = git.url {
             self.set_repository_url(&url);
         }
@@ -825,6 +836,7 @@ impl OtelMapper {
         self.pending_spawn_aliases.clear();
         self.compact_spawns_received = 0;
         self.workspace_directory = None;
+        self.working_directory = None;
         self.action_budget.clear();
         self.deferred_tests.clear();
         self.pending_test_summaries.clear();

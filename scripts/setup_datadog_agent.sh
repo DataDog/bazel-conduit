@@ -51,8 +51,9 @@ Usage: setup_datadog_agent.sh [--no-restart] [--no-conduit] [--dry-run]
 
 Env overrides:
   CONDUIT_BES_PORT       Port conduit listens on for BES        (default: 8080)
-  CONDUIT_EXEC_LOG       Opt into per-spawn detail: path for --execution_log_compact_file=
-                         and run conduit with --exec-log (default: unset, off)
+  CONDUIT_EXEC_LOG       Opt into per-spawn detail: workspace-relative path for
+                         --execution_log_compact_file=%workspace%/<path> and run
+                         conduit with --exec-log (default: unset, off)
   CONDUIT_TARGET         Bazel target for the conduit binary    (default: //rust/conduit:conduit)
 EOF
 }
@@ -66,6 +67,11 @@ while [[ $# -gt 0 ]]; do
     *)               err "unknown flag: $1 (try --help)" ;;
   esac
 done
+
+# conduit only reads exec logs inside the build's workspace.
+if [[ "${CONDUIT_EXEC_LOG}" == /* || "/${CONDUIT_EXEC_LOG}/" == */../* ]]; then
+  err "CONDUIT_EXEC_LOG must be a workspace-relative path, e.g. conduit-exec.log"
+fi
 
 # ---------- platform detection ----------------------------------------------
 case "$(uname -s)" in
@@ -192,7 +198,7 @@ fi
 # ---------- step 4: print bazel snippet --------------------------------------
 EXEC_LOG_RC=""
 if [[ -n "${CONDUIT_EXEC_LOG}" ]]; then
-  EXEC_LOG_RC="common --execution_log_compact_file=${CONDUIT_EXEC_LOG}"$'\n'
+  EXEC_LOG_RC="common --execution_log_compact_file=%workspace%/${CONDUIT_EXEC_LOG}"$'\n'
 fi
 cat <<EOF
 

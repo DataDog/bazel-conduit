@@ -284,6 +284,35 @@ async fn on_exec_log_detected_resolves_relative_against_workspace() {
     mapper.drain_and_stop_tailer();
 }
 
+/// Bazel expands `%workspace%` only when it opens the file; BEP keeps the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_log_expands_the_workspace_token() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper();
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(PathBuf::from("%workspace%/exec.log"));
+
+    let state = mapper.exec_log_state.as_ref().expect("tailer should start");
+    assert_eq!(state.path, ws.path().canonicalize().unwrap().join("exec.log"));
+    mapper.drain_and_stop_tailer();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_exec_log_resolves_against_the_working_directory() {
+    let ws = tempfile::tempdir().unwrap();
+    let sub = ws.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut mapper = test_mapper();
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), sub.to_str(), None, None, None);
+    mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+
+    let state = mapper.exec_log_state.as_ref().expect("tailer should start");
+    assert_eq!(state.path, sub.canonicalize().unwrap().join("exec.log"));
+    mapper.drain_and_stop_tailer();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_exec_log_detected_passes_absolute_path_through() {
     let ws = tempfile::tempdir().unwrap();
@@ -327,6 +356,44 @@ fn untrusted_workspace_is_named_by_basename_without_reading_it() {
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(attr_value(&root, VCS_REPOSITORY_NAME).as_deref(), Some("my-repo"));
+}
+
+/// Without `--workspace-root`, each trace trusts its own BEP workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_workspace_is_the_trusted_root_without_a_fence() {
+    let parent = tempfile::tempdir().unwrap();
+    let ws_dir = parent.path().join("my-repo");
+    write(&ws_dir.join("MODULE.bazel"), "module(name = \"from_module\")\n");
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper;
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    assert_eq!(mapper.workspace_directory, Some(ws_dir.canonicalize().unwrap()));
+    mapper.on_exec_log_detected(ws_dir.join("exec.log"));
+    assert!(mapper.exec_log_state.is_some(), "exec log inside the trace's workspace");
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, VCS_REPOSITORY_NAME).as_deref(), Some("from_module"));
+}
+
+#[test]
+fn exec_log_outside_the_trace_workspace_is_rejected_without_a_fence() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper();
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(outside.path().join("exec.log"));
+    assert!(mapper.exec_log_state.is_none());
+}
+
+#[test]
+fn relative_workspace_is_not_trusted_without_a_fence() {
+    let mut mapper = test_mapper();
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(Some("."), None, None, None, None);
+    assert!(mapper.workspace_directory.is_none());
 }
 
 #[test]

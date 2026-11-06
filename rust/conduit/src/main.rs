@@ -94,11 +94,12 @@ struct Common {
     exec_log: bool,
 
     /// Trusted root for local workspace metadata and compact exec-log reads.
-    /// Paths supplied by BES clients must resolve beneath this directory. For
+    /// Paths supplied by BES clients must resolve beneath this directory.
+    /// Unset, each build's own workspace (from BEP) is its trusted root. For
     /// linked worktrees, choose a common ancestor of the worktree and main
     /// checkout to retain Git repository metadata.
-    #[arg(long, value_name = "DIR", default_value = ".")]
-    workspace_root: PathBuf,
+    #[arg(long, value_name = "DIR")]
+    workspace_root: Option<PathBuf>,
 
     /// Per-message cap (in MiB) on length-delimited entries in Bazel's
     /// `--execution_log_{binary,compact}_file`. A malformed varint length
@@ -204,18 +205,18 @@ async fn main() -> anyhow::Result<()> {
         (args.exec_log_max_message_mib as usize).saturating_mul(1024 * 1024);
     let exec_log_max_decompressed_bytes =
         (args.exec_log_max_decompressed_mib as usize).saturating_mul(1024 * 1024);
-    let workspace_root = args.workspace_root.canonicalize().map_err(|err| {
-        anyhow::anyhow!(
-            "invalid --workspace-root '{}': {err}",
-            args.workspace_root.display()
-        )
-    })?;
-    if !workspace_root.is_dir() {
-        anyhow::bail!(
-            "invalid --workspace-root '{}': not a directory",
-            args.workspace_root.display()
-        );
-    }
+    let workspace_root = match &args.workspace_root {
+        Some(dir) => {
+            let root = dir.canonicalize().map_err(|err| {
+                anyhow::anyhow!("invalid --workspace-root '{}': {err}", dir.display())
+            })?;
+            if !root.is_dir() {
+                anyhow::bail!("invalid --workspace-root '{}': not a directory", dir.display());
+            }
+            Some(root)
+        }
+        None => None,
+    };
     if args.exec_log {
         info!(
             "Execution log enrichment: enabled ({} MiB per message, {} MiB decompressed total)",

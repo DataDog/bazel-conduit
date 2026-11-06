@@ -76,10 +76,10 @@ common --bes_backend=grpc://127.0.0.1:8080
 build --build_event_publish_all_actions
 
 # Optional, needs conduit started with --exec-log: per-spawn detail.
-# common --execution_log_compact_file=/tmp/conduit-exec.log
+# common --execution_log_compact_file=%workspace%/conduit-exec.log
 ```
 
-`bes_backend` points at the conduit gRPC server (default port `8080`). For per-spawn detail (commands, cache hits, timing breakdown), also set `execution_log_compact_file` and start conduit with `--exec-log` (`CONDUIT_EXEC_LOG=/tmp/conduit-exec.log` does both in `setup_datadog_agent.sh`).
+`bes_backend` points at the conduit gRPC server (default port `8080`). For per-spawn detail (commands, cache hits, timing breakdown), also set `execution_log_compact_file` and start conduit with `--exec-log` (`CONDUIT_EXEC_LOG=conduit-exec.log` does both in `setup_datadog_agent.sh`). The log must live inside the workspace unless conduit runs with a wider `--workspace-root`.
 
 Bazel builds emit tens of thousands of spans, mostly fast cache hits. By default conduit emits a `lightweight` trace: failed actions plus the 200 slowest successful ones, and only failing, cache-missed, or slow (>= 500 ms) spawns. Use `--trace-profile full` for everything, and tune `--max-action-spans` and `--trace-min-duration-ms`. See the [Trace Profiles](../README.md#trace-profiles) section for the ingestion-reduction rollout (including agent-side sampling and retention filters).
 

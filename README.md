@@ -161,7 +161,7 @@ which are `serve`-only.
 | `--trace-min-duration-ms <MS>` | Lightweight: minimum duration for a successful cache-hit spawn to keep a span. | `500` |
 | `--logs <MODE>` | `errors`, `all`, or `none`. See [Logs](#logs). | `errors` |
 | `--exec-log` | Tail Bazel's compact execution log for per-spawn detail. See [Execution log](#execution-log-enrichment). | off |
-| `--workspace-root <DIR>` | Restrict local workspace metadata and exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | `.` |
+| `--workspace-root <DIR>` | Restrict local workspace metadata and exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | each build's BEP workspace |
 | `--exec-log-max-message-mib <MIB>` | Cap on one length-delimited exec-log entry, so a corrupt length prefix cannot exhaust memory. | `64` |
 | `--exec-log-max-decompressed-mib <MIB>` | Cap on total decompressed exec-log bytes (zstd bomb guard). | `2048` |
 | `--no-redact` | Disable secret scrubbing. See [Secret redaction](#secret-redaction). | scrubbing on |
@@ -341,11 +341,12 @@ common --build_metadata=REPO_URL=https://github.com/DataDog/datadog-agent
 - **Exec-log enrichment needs co-location** and arrives in bursts (see above).
 - **`TestProgress` and `ExecRequest` events are ignored.**
 - **Clients are trusted.** There is no cap on concurrent BES streams or on the memory a stream
-  holds. Local workspace metadata and exec-log reads are confined to `--workspace-root`;
-  expose conduit only to build machines you control.
-- **Linked-worktree Git metadata needs a wider root.** The default `--workspace-root=.` does not
-  follow a worktree's `.git` pointer outside that directory. Set the root to a common ancestor of
-  the worktree and main checkout when repository URL, branch, and commit fallback are required.
+  holds. Local workspace metadata and exec-log reads are confined to the build's own workspace
+  directory (as reported in BEP), or to `--workspace-root` when set; expose conduit only to
+  build machines you control.
+- **Linked-worktree Git metadata needs a wider root.** By default a worktree's `.git` pointer
+  outside its workspace is not followed. Set `--workspace-root` to a common ancestor of the
+  worktree and main checkout when repository URL, branch, and commit fallback are required.
 - **Exec-log draining blocks a runtime thread.** Finalizing an invocation with `--exec-log`
   waits on one of conduit's async threads for up to 2 s for the log's last chunk. With many
   such builds finishing at once, other streams stall meanwhile, and at SIGTERM some may miss

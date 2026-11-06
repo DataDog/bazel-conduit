@@ -155,8 +155,9 @@ pub struct EventRouter {
     exec_log_max_decompressed_bytes: usize,
     /// Tail Bazel's compact exec log when the build writes one (`--exec-log`).
     exec_log: bool,
-    /// Filesystem boundary for paths received from BES clients.
-    workspace_root: PathBuf,
+    /// Operator fence for paths received from BES clients; unset, each
+    /// trace's own workspace is its boundary.
+    workspace_root: Option<PathBuf>,
     log_mode: LogMode,
     /// Latest wall time seen in BEP payloads; stands in for the BES event
     /// time when replaying a file, which carries none.
@@ -180,7 +181,7 @@ impl EventRouter {
             exec_log_max_decompressed_bytes:
                 crate::exec_log::DEFAULT_EXECLOG_MAX_DECOMPRESSED_BYTES,
             exec_log: false,
-            workspace_root: PathBuf::from("."),
+            workspace_root: None,
             log_mode: LogMode::default(),
             bep_clock_nanos: None,
             saw_bes_event_time: false,
@@ -194,12 +195,19 @@ impl EventRouter {
         self
     }
 
-    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
-        self.workspace_root = root.clone();
+    pub fn with_workspace_root(mut self, root: Option<PathBuf>) -> Self {
+        self.workspace_root = root;
         if let Some(mapper) = self.mapper.take() {
-            self.mapper = Some(mapper.with_workspace_root(root));
+            self.mapper = Some(self.configure(mapper));
         }
         self
+    }
+
+    fn configure(&self, mapper: OtelMapper) -> OtelMapper {
+        mapper
+            .with_redactor(self.redactor.clone())
+            .with_log_mode(self.log_mode)
+            .with_workspace_root(self.workspace_root.clone())
     }
 
     pub fn with_trace_policy(mut self, policy: TracePolicy) -> Self {
@@ -222,11 +230,9 @@ impl EventRouter {
         tracer: Tracer,
         logger: Logger,
     ) -> Self {
+        let mapper = self.configure(OtelMapper::new(tracer, Some(logger)));
         self.mapper = Some(
-            OtelMapper::new(tracer, Some(logger))
-                .with_redactor(self.redactor.clone())
-                .with_log_mode(self.log_mode)
-                .with_workspace_root(self.workspace_root.clone())
+            mapper
                 .with_exec_log_max_message_bytes(self.exec_log_max_message_bytes)
                 .with_exec_log_max_decompressed_bytes(self.exec_log_max_decompressed_bytes),
         );
@@ -267,12 +273,7 @@ impl EventRouter {
     /// Attach an OTel mapper directly (used by tests; production wires the
     /// mapper through [`Self::with_export`]).
     pub fn with_mapper(mut self, mapper: OtelMapper) -> Self {
-        self.mapper = Some(
-            mapper
-                .with_redactor(self.redactor.clone())
-                .with_log_mode(self.log_mode)
-                .with_workspace_root(self.workspace_root.clone()),
-        );
+        self.mapper = Some(self.configure(mapper));
         self
     }
 
@@ -1005,6 +1006,44 @@ mod tests {
         assert_eq!((test.start_time, test.end_time), (build_clock, build_clock));
         let root = spans.iter().find(|s| s.name.starts_with("bazel ")).expect("root span");
         assert_eq!(root.end_time, UNIX_EPOCH + Duration::from_secs(105), "no BuildFinished: root ends on the build clock");
+    }
+
+    #[test]
+    fn unsetting_the_workspace_fence_reaches_the_mapper() {
+        use crate::build_event_stream::build_event::Payload;
+        use crate::build_event_stream::{BuildEvent, BuildEventId, BuildStarted};
+        use crate::otel::attributes::VCS_REPOSITORY_NAME;
+        use crate::otel::span::{Sink, Tracer};
+        use crate::otel::OtelMapper;
+
+        let fence = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("MODULE.bazel"), "module(name = \"inside\")\n").unwrap();
+        let started = BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(crate::build_event_stream::build_event_id::Id::Started(Default::default())),
+            }),
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: "u".into(),
+                command: "build".into(),
+                workspace_directory: ws.path().to_str().unwrap().into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let (sink, spans) = Sink::memory();
+        let mut router = super::EventRouter::new()
+            .with_mapper(OtelMapper::new(Tracer::new(sink), None))
+            .with_workspace_root(Some(fence.path().to_path_buf()))
+            .with_workspace_root(None);
+        router.route_build_event(&started, None).unwrap();
+        router.finish();
+
+        let spans = spans.snapshot();
+        let root = spans.iter().find(|s| s.name.starts_with("bazel ")).expect("root span");
+        let name = root.attributes.iter().find(|kv| kv.key.as_ref() == VCS_REPOSITORY_NAME);
+        assert_eq!(name.map(|kv| kv.value.to_string()).as_deref(), Some("inside"));
     }
 
     #[test]

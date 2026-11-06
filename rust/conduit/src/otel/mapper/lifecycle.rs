@@ -65,12 +65,16 @@ impl OtelMapper {
             self.set_root_attr(KeyValue::new(BAZEL_WORKSPACE_DIR, v.to_string()));
             if !v.is_empty() {
                 let requested = PathBuf::from(v);
-                if let Some(path) =
-                    super::resolve_existing_under(&self.workspace_root, &requested)
-                {
-                    if let Some(name) =
-                        super::detect_workspace_name(&path, &self.workspace_root)
-                    {
+                let resolved = match &self.workspace_root {
+                    Some(root) => super::resolve_existing_under(root, &requested),
+                    None if requested.is_absolute() => {
+                        requested.canonicalize().ok().filter(|p| p.is_dir())
+                    }
+                    None => None,
+                };
+                if let Some(path) = resolved {
+                    let root = self.workspace_root.clone().unwrap_or_else(|| path.clone());
+                    if let Some(name) = super::detect_workspace_name(&path, &root) {
                         self.tracer
                             .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
                     }
@@ -83,16 +87,18 @@ impl OtelMapper {
                             name.to_string(),
                         ));
                     }
+                    let root = self.workspace_root.as_deref().unwrap_or(std::path::Path::new(""));
                     warn!(
                         workspace = %safe(v),
-                        root = %safe(&self.workspace_root.display().to_string()),
-                        "Ignoring workspace outside trusted root"
+                        root = %safe(&root.display().to_string()),
+                        "Ignoring workspace that is missing or outside --workspace-root"
                     );
                 }
             }
         }
         if let Some(v) = working_dir {
             self.set_root_attr(KeyValue::new(BAZEL_WORKING_DIR, v.to_string()));
+            self.working_directory = Some(PathBuf::from(v)).filter(|p| p.is_absolute());
         }
         if let Some(v) = build_tool_version {
             self.set_root_attr(KeyValue::new(BAZEL_BUILD_TOOL_VERSION, v.to_string()));
@@ -124,39 +130,54 @@ impl OtelMapper {
     /// Spawns the tail-follow worker; arriving [`SpawnExec`] entries are
     /// drained at every BEP-event boundary via [`Self::pump_compact_spawns`].
     ///
-    /// Bazel resolves `--execution_log_compact_file=<rel>` against the client
-    /// cwd (i.e. the workspace), not against conduit's cwd. We replicate that
-    /// here so the tailer opens the same file Bazel writes.
+    /// Mirrors Bazel's `SpawnLogModule`: `%workspace%` expands to the
+    /// workspace and relative paths resolve against the client's working
+    /// directory, so the tailer opens the same file Bazel writes.
     pub fn on_exec_log_detected(&mut self, path: PathBuf) {
         if self.compact_streaming_active {
             warn!("on_exec_log_detected called twice; ignoring second");
             return;
         }
+        let raw = path.to_string_lossy();
+        let path = match &self.workspace_directory {
+            Some(ws) if raw.contains("%workspace%") => {
+                PathBuf::from(raw.replace("%workspace%", &ws.to_string_lossy()))
+            }
+            _ => path,
+        };
         let candidate = if path.is_absolute() {
             path
         } else {
-            let Some(workspace) = self.workspace_directory.as_ref() else {
+            let Some(base) = self.working_directory.as_ref().or(self.workspace_directory.as_ref())
+            else {
                 warn!(
                     path = %safe(&path.display().to_string()),
                     "Relative compact exec log path has no trusted workspace; skipping tailer"
                 );
                 return;
             };
-            workspace.join(path)
+            base.join(path)
         };
-        let Some(resolved) = super::resolve_under(&self.workspace_root, &candidate) else {
+        let Some(root) = self.trusted_root().map(PathBuf::from) else {
             warn!(
                 path = %safe(&candidate.display().to_string()),
-                root = %safe(&self.workspace_root.display().to_string()),
+                "Compact exec log has no trusted workspace or --workspace-root; skipping tailer"
+            );
+            return;
+        };
+        let Some(resolved) = super::resolve_under(&root, &candidate) else {
+            warn!(
+                path = %safe(&candidate.display().to_string()),
+                root = %safe(&root.display().to_string()),
                 "Compact exec log path is outside trusted root or does not exist; skipping tailer"
             );
             return;
         };
-        self.start_compact_tailer(resolved);
+        self.start_compact_tailer(resolved, &root);
     }
 
-    fn start_compact_tailer(&mut self, path: PathBuf) {
-        let Ok(trusted_root) = crate::filesystem::TrustedRoot::new(&self.workspace_root) else {
+    fn start_compact_tailer(&mut self, path: PathBuf, root: &std::path::Path) {
+        let Ok(trusted_root) = crate::filesystem::TrustedRoot::new(root) else {
             warn!("Trusted workspace root became unavailable; skipping compact exec log tailer");
             return;
         };
