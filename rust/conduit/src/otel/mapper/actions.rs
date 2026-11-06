@@ -8,6 +8,7 @@ use tracing::{debug, warn};
 
 use super::super::attributes::*;
 use super::{action_status, build_action_attrs, build_action_span_name};
+use super::test_results::DeferredTest;
 use super::{
     clamp_time_range, ActionCompletedEvent, ActionSpanInfo, ActionSpanKey, BudgetedAction,
     OpenAction, OtelMapper,
@@ -46,21 +47,36 @@ impl OtelMapper {
         }
     }
 
-    /// Emit the actions that survived the budget, earliest first so each
-    /// target span opens at its first kept action.
-    pub(super) fn emit_budgeted_actions(&mut self) -> usize {
-        let mut kept: Vec<ActionCompletedEvent> = std::mem::take(&mut self.action_budget)
+    /// Emit the actions that survived the budget and the test results,
+    /// earliest first so each target span opens at its first child. Returns
+    /// the number of actions.
+    pub(super) fn emit_deferred_children(&mut self) -> usize {
+        enum Child {
+            Action(ActionCompletedEvent),
+            Test(DeferredTest),
+        }
+        let kept: Vec<ActionCompletedEvent> = std::mem::take(&mut self.action_budget)
             .into_iter()
             .map(|Reverse(b)| b.event)
             .collect();
-        kept.sort_by_key(|ev| {
-            let (start, end) = self.action_time_range(ev);
-            start.or(end)
-        });
-        for ev in &kept {
-            self.emit_action(ev);
+        let actions = kept.len();
+        let tests = std::mem::take(&mut self.deferred_tests);
+        let mut children: Vec<(Option<i64>, Child)> = kept
+            .into_iter()
+            .map(|ev| {
+                let (start, end) = self.action_time_range(&ev);
+                (start.or(end), Child::Action(ev))
+            })
+            .chain(tests.into_values().flatten().map(|t| (t.start_nanos, Child::Test(t))))
+            .collect();
+        children.sort_by_key(|(start, _)| *start);
+        for (_, child) in children {
+            match child {
+                Child::Action(ev) => self.emit_action(&ev),
+                Child::Test(test) => self.emit_test(test),
+            }
         }
-        kept.len()
+        actions
     }
 
     /// Bazel reports a cache hit with the timing of the run that filled the

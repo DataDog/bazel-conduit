@@ -1,7 +1,7 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
-use crate::otel::span::{KeyValue, SpanKind};
+use crate::otel::span::{KeyValue, SpanKind, Status};
 use crate::logging::safe;
 
 use tracing::{debug, info, warn};
@@ -20,55 +20,73 @@ impl OtelMapper {
         }
     }
 
-    /// TestResult -> child span under target span for a single test attempt.
-    /// When timing fields are present, span uses accurate timing.
+    /// TestResult -> child span under target span for a single test attempt,
+    /// emitted at [`OtelMapper::finish`] with the budgeted actions.
     pub fn on_test_result(&mut self, ev: &TestResultEvent<'_>) {
-        let raw_end = match (ev.start_time_nanos, ev.duration_nanos) {
+        let end_nanos = match (ev.start_time_nanos, ev.duration_nanos) {
             (Some(start), Some(dur)) => Some(start + dur),
             _ => None,
         };
-        // Cached test results carry the original execution timestamps; clamp
-        // so they don't escape the current invocation's window.
-        let (start_nanos, end_nanos) = self.clamp_to_invocation(ev.start_time_nanos, raw_end);
         // Pin untimed ends so the deferred target can still cover them.
         let (start_nanos, end_nanos) = match end_nanos {
-            Some(_) => (start_nanos, end_nanos),
+            Some(_) => (ev.start_time_nanos, end_nanos),
             None => {
                 let now = super::utils::wall_clock_now_nanos();
-                (start_nanos.or(now), now)
+                (ev.start_time_nanos.or(now), now)
             }
         };
+        self.deferred_tests.entry(ev.label.to_string()).or_default().push(DeferredTest {
+            label: ev.label.to_string(),
+            name: build_test_span_name(ev),
+            attrs: build_test_attrs(ev),
+            status: test_status(ev),
+            start_nanos,
+            end_nanos,
+        });
+    }
 
+    /// Emit `label`'s deferred tests and summary while its open span can
+    /// still parent them.
+    pub(super) fn flush_deferred_tests_for(&mut self, label: &str) {
+        for test in self.deferred_tests.remove(label).unwrap_or_default() {
+            self.emit_test(test);
+        }
+        if let Some(attrs) = self.pending_test_summaries.remove(label) {
+            self.apply_test_summary(label, attrs);
+        }
+    }
+
+    pub(super) fn emit_test(&mut self, test: DeferredTest) {
+        // Cached test results carry the original execution timestamps; clamp
+        // so they don't escape the current invocation's window.
+        let (start_nanos, end_nanos) = self.clamp_to_invocation(test.start_nanos, test.end_nanos);
+        let label = test.label.as_str();
         let parent = self
-            .target_parent_context(ev.label, start_nanos)
+            .target_parent_context(label, start_nanos)
             .or_else(|| self.root_context.clone());
         let Some(parent) = parent else {
-            warn!(label = %safe(ev.label), "TestResult has no parent context");
+            warn!(label = %safe(label), "TestResult has no parent context");
             return;
         };
         // An earlier shard reported after the target opened keeps its start.
-        let start_nanos = match (start_nanos, self.target_start_for(ev.label)) {
+        let start_nanos = match (start_nanos, self.target_start_for(label)) {
             (Some(start), Some(target_start)) => Some(start.max(target_start)),
             (start, target_start) => start.or(target_start),
         };
         let end_nanos = end_nanos.max(start_nanos);
-        self.record_target_child_end(ev.label, end_nanos);
-
-        let span_name = build_test_span_name(ev);
-        let attrs = build_test_attrs(ev);
-        let status = test_status(ev);
+        self.record_target_child_end(label, end_nanos);
 
         self.build_and_end_child_span(
             &parent,
-            span_name,
+            test.name,
             SpanKind::Internal,
-            attrs,
-            status,
+            test.attrs,
+            test.status,
             start_nanos,
             end_nanos,
         );
 
-        info!(label = %safe(ev.label), status = ?ev.status, "Created test result span");
+        info!(label = %safe(label), "Created test result span");
     }
 
     /// TestSummary -> attributes on the target span, still open because
@@ -104,6 +122,25 @@ impl OtelMapper {
         if let Some(v) = total_num_cached {
             attrs.push(KeyValue::new(BAZEL_TEST_TOTAL_NUM_CACHED, v as i64));
         }
+        if self.target_contexts.contains_key(label) {
+            self.apply_test_summary(label, attrs);
+        } else {
+            // Opening the target now would start it before its deferred tests.
+            self.pending_test_summaries.entry(label.to_string()).or_default().extend(attrs);
+        }
+    }
+
+    /// Summaries held for targets that only open once deferred children are
+    /// emitted at [`OtelMapper::finish`].
+    pub(super) fn apply_pending_test_summaries(&mut self) {
+        let mut pending: Vec<_> = std::mem::take(&mut self.pending_test_summaries).into_iter().collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        for (label, attrs) in pending {
+            self.apply_test_summary(&label, attrs);
+        }
+    }
+
+    fn apply_test_summary(&mut self, label: &str, attrs: Vec<KeyValue>) {
         if self.closed_targets.contains(label) && !self.target_contexts.contains_key(label) {
             debug!(label = %safe(label), "Dropping TestSummary for skipped target");
             return;
@@ -117,4 +154,16 @@ impl OtelMapper {
         }
         debug!(label = %safe(label), "Added test summary to target span");
     }
+}
+
+/// A `TestResult` held until finish like budgeted actions, so its target
+/// opens at the earliest child and cached timings are clamped to the
+/// recorded invocation end.
+pub(super) struct DeferredTest {
+    label: String,
+    name: String,
+    attrs: Vec<KeyValue>,
+    status: Status,
+    pub(super) start_nanos: Option<i64>,
+    pub(super) end_nanos: Option<i64>,
 }

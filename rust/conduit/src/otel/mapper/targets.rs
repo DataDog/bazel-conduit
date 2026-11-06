@@ -118,6 +118,15 @@ impl OtelMapper {
             return Some(existing.clone());
         }
         let parent = self.root_context.clone()?;
+        // A span's start is fixed at creation, so cover the tests still deferred.
+        let start_nanos = self
+            .deferred_tests
+            .get(label)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| self.clamp_to_invocation(t.start_nanos, t.end_nanos).0)
+            .chain(start_nanos)
+            .min();
         if self.closed_targets.contains(label) {
             let cx = self.create_synthetic_target_span(label, &parent, start_nanos);
             self.synthetic_target_labels.insert(label.to_string());
@@ -318,6 +327,8 @@ impl OtelMapper {
         if self.closed_targets.contains(label) {
             return;
         }
+        // Opens (or reuses) the target the tests would have opened on arrival.
+        self.flush_deferred_tests_for(label);
         // Consume the configured metadata (if any).
         let configured = self.configured_targets.remove(label);
         // End any open span from target_contexts to avoid leaks.

@@ -1448,6 +1448,118 @@ fn timed_action(label: &str, success: bool, millis: i64) -> ActionCompletedEvent
     }
 }
 
+fn test_event(label: &str, start: i64, duration: i64) -> TestResultEvent<'_> {
+    TestResultEvent {
+        label,
+        status: Some("PASSED"),
+        attempt: Some(1),
+        run: None,
+        shard: None,
+        cached: Some(false),
+        strategy: None,
+        start_time_nanos: Some(start),
+        duration_nanos: Some(duration),
+        hostname: None,
+        cached_remotely: None,
+    }
+}
+
+/// A budgeted action is emitted at finish; the test that opened the target
+/// earlier must not clamp it to the test's later start.
+#[test]
+fn deferred_action_keeps_its_length_under_a_test_target() {
+    let (mut mapper, collector) = mapper_with_collector();
+    lightweight(&mut mapper);
+    mapper.on_action_completed(ActionCompletedEvent {
+        start_time_nanos: Some(1_100_000_000),
+        end_time_nanos: Some(1_400_000_000),
+        ..action_event_for("//pkg:t", "CppCompile", "bazel-out/t.o")
+    });
+    mapper.on_test_result(&test_event("//pkg:t", 1_500_000_000, 100_000_000));
+    summarize(&mut mapper, "//pkg:t", "PASSED");
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let target = find_span(&spans, |s| s.name == "target //pkg:t").expect("target");
+    let action = find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action");
+    assert_eq!(action.start_time, nanos_to_system_time(1_100_000_000));
+    assert_eq!(action.end_time, nanos_to_system_time(1_400_000_000));
+    assert_eq!(target.start_time, action.start_time);
+    assert_eq!(attr_value(&target, BAZEL_TEST_OVERALL_STATUS).as_deref(), Some("PASSED"));
+}
+
+/// Before BuildFinished the invocation end is unknown; a cached result's
+/// original 60 s must still end inside the recorded 5 s build.
+#[test]
+fn cached_test_result_ends_inside_the_recorded_build() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_test_result(&TestResultEvent {
+        cached: Some(true),
+        ..test_event("//pkg:t", 500_000_000, 60_000_000_000)
+    });
+    mapper.on_build_finished(Some(0), Some(6_000_000_000), None);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
+    assert!(test.end_time <= root.end_time, "{test:#?} ends after the root");
+}
+
+#[test]
+fn deferred_test_keeps_its_target_when_the_target_is_skipped() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_action_completed(ActionCompletedEvent {
+        success: false,
+        ..action_event_for("//pkg:t", "CppCompile", "bazel-out/t.o")
+    });
+    mapper.on_test_result(&test_event("//pkg:t", 1_500_000_000, 100_000_000));
+    mapper.on_target_skipped("//pkg:t", Some("USER_INTERRUPTED"), None, Some(1_700_000_000));
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let action = find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action");
+    let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
+    assert_eq!(test.parent_span_id, action.parent_span_id, "same target as its action");
+}
+
+#[test]
+fn skipped_target_with_only_a_deferred_test_keeps_its_metadata() {
+    let (mut mapper, collector) = mapper_with_collector();
+    lightweight(&mut mapper);
+    mapper.on_target_configured("//pkg:t", Some("cc_test"), &[], Some(1_100_000_000), None);
+    mapper.on_test_result(&test_event("//pkg:t", 1_500_000_000, 100_000_000));
+    summarize(&mut mapper, "//pkg:t", "PASSED");
+    mapper.on_target_skipped("//pkg:t", Some("SKIPPED"), None, Some(1_700_000_000));
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
+    let target = find_span(&spans, |s| s.span_context.span_id() == test.parent_span_id).expect("target");
+    assert_eq!(attr_value(&target, BAZEL_TARGET_KIND).as_deref(), Some("cc_test"));
+    assert_eq!(attr_value(&target, BAZEL_TEST_OVERALL_STATUS).as_deref(), Some("PASSED"));
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_TARGETS).as_deref(), Some("0"));
+}
+
+/// Full profile: actions are emitted on arrival and open the target.
+#[test]
+fn immediate_action_opens_target_no_later_than_a_deferred_test() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_test_result(&test_event("//pkg:t", 1_200_000_000, 100_000_000));
+    mapper.on_action_completed(ActionCompletedEvent {
+        start_time_nanos: Some(1_400_000_000),
+        ..action_event_for("//pkg:t", "CppCompile", "bazel-out/t.o")
+    });
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
+    let action = find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action");
+    assert_eq!(test.start_time, nanos_to_system_time(1_200_000_000));
+    assert_eq!(test.parent_span_id, action.parent_span_id);
+}
+
 fn action_names(spans: &[SpanData]) -> Vec<String> {
     let mut names: Vec<String> = spans
         .iter()
