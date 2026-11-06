@@ -351,6 +351,9 @@ common --build_metadata=REPO_URL=https://github.com/DataDog/datadog-agent
   waits on one of conduit's async threads for up to 2 s for the log's last chunk. With many
   such builds finishing at once, other streams stall meanwhile, and at SIGTERM some may miss
   the 3 s finalize budget.
+- **Test spans are held until the invocation ends.** They are emitted in one burst at
+  finish, so memory grows with the number of test results, and spans beyond the exporter's
+  65,536-entry queue are dropped; the `dropped_spans` count is logged when conduit stops.
 - **`scripts/setup_datadog_agent.sh` detects OTLP shallowly.** Any `otlp_config:` block with an
   `endpoint:` counts as configured, even if traces or logs are off in it.
 
