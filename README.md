@@ -38,14 +38,11 @@ Traces use `service.name=bazel`.
 
 ## Install
 
-[Releases](../../releases) ship single binaries for `linux-x86_64` and `linux-arm64` (glibc
-2.28 or newer, e.g. Debian 10+, RHEL 8+, Ubuntu 20.04+) and `darwin-arm64` (macOS 14+), each with a `.sha256`:
+Build the single `conduit` binary from source:
 
 ```bash
-curl -fsSLO https://github.com/JSGette/bazel_conduit/releases/download/v0.0.1-RC2/conduit-linux-x86_64
-curl -fsSLO https://github.com/JSGette/bazel_conduit/releases/download/v0.0.1-RC2/conduit-linux-x86_64.sha256
-shasum -a 256 -c conduit-linux-x86_64.sha256 && chmod +x conduit-linux-x86_64
-./conduit-linux-x86_64 --version
+bazel build -c opt //rust/conduit:conduit
+./bazel-bin/rust/conduit/conduit --version
 ```
 
 ## Running as a Datadog Agent sidecar
@@ -69,10 +66,9 @@ env:
     value: "true"
 ```
 
-**2. Add conduit as a container in the Agent pod.** Build the image from a
-[release](../../releases) binary (`conduit-linux-x86_64` or `conduit-linux-arm64`) or from
-source. With the Datadog Helm chart or Operator, use their mechanism for extra containers in
-the Agent pod.
+**2. Add conduit as a container in the Agent pod.** Build the image from a Linux binary built
+as in [Install](#install). With the Datadog Helm chart or Operator, use their mechanism for
+extra containers in the Agent pod.
 
 ```yaml
 containers:
@@ -122,7 +118,7 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
 On a developer machine or a single CI host, run conduit next to Bazel:
 
 ```bash
-bazel build -c opt //rust/conduit:conduit     # or download a release binary
+bazel build -c opt //rust/conduit:conduit
 ./bazel-bin/rust/conduit/conduit serve --export otlp --otlp-endpoint http://localhost:4317
 
 bazel build //your:target \
