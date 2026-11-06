@@ -34,27 +34,31 @@ def _attrs(kvs):
     return {kv["key"]: str(next(iter(kv["value"].values()), "")) for kv in kvs}
 
 
-def parse_spans(text):
-    """Collect every span from the `resourceSpans` lines; log lines are skipped."""
-    spans = []
+def _raw_spans(text):
+    """Yield OTLP span objects from the `resourceSpans` lines; log lines are skipped."""
     for line in text.splitlines():
         if not line.startswith("{"):
             continue
         for rs in json.loads(line).get("resourceSpans", []):
             for ss in rs.get("scopeSpans", []):
-                for s in ss.get("spans", []):
-                    status = s.get("status", {})
-                    spans.append({
-                        "name": s["name"],
-                        "trace_id": s["traceId"],
-                        "span_id": s["spanId"],
-                        "parent": s.get("parentSpanId"),
-                        "start": _ts(s.get("startTimeUnixNano")),
-                        "end": _ts(s.get("endTimeUnixNano")),
-                        "status": STATUS.get(status.get("code", 0)),
-                        "attrs": _attrs(s.get("attributes", [])),
-                    })
-    return spans
+                yield from ss.get("spans", [])
+
+
+def _span(s):
+    return {
+        "name": s["name"],
+        "trace_id": s["traceId"],
+        "span_id": s["spanId"],
+        "parent": s.get("parentSpanId"),
+        "start": _ts(s.get("startTimeUnixNano")),
+        "end": _ts(s.get("endTimeUnixNano")),
+        "status": STATUS.get(s.get("status", {}).get("code", 0)),
+        "attrs": _attrs(s.get("attributes", [])),
+    }
+
+
+def parse_spans(text):
+    return [_span(s) for s in _raw_spans(text)]
 
 
 def kind(name):
