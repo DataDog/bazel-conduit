@@ -171,6 +171,12 @@ impl OtelMapper {
                 spawn_count: 0,
             }
         };
+        if open.span.is_some() {
+            self.open_actions_by_target
+                .entry(open.target_label.clone())
+                .or_default()
+                .push(key.clone());
+        }
         self.action_span_cache.insert(key.clone(), open);
 
         // Re-check pending spawns for any spawn that the just-inserted action
@@ -308,7 +314,13 @@ impl OtelMapper {
         target_label: &str,
         target_end_nanos: Option<i64>,
     ) {
-        for action in self.action_span_cache.values_mut() {
+        let Some(keys) = self.open_actions_by_target.get(target_label) else {
+            return;
+        };
+        for key in keys {
+            let Some(action) = self.action_span_cache.get_mut(key) else {
+                continue;
+            };
             if action.span.is_some() && action.target_label == target_label {
                 action.info.end_nanos = match (action.info.end_nanos, target_end_nanos) {
                     (Some(end), Some(bound)) => Some(end.min(bound)),

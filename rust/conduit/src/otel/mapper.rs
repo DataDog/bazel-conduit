@@ -368,6 +368,8 @@ pub struct OtelMapper {
     /// When the compact log is disabled, the span is ended immediately in
     /// `on_action_completed` and the cache entry is informational only.
     action_span_cache: HashMap<ActionSpanKey, OpenAction>,
+    /// Keys of the still-open entries above, by target label.
+    open_actions_by_target: HashMap<String, Vec<ActionSpanKey>>,
 
     /// SpawnExecs that arrived before their parent action reached
     /// [`Self::action_span_cache`], indexed by their deterministic
@@ -466,6 +468,7 @@ impl OtelMapper {
             compact_streaming_active: false,
             exec_log_state: None,
             action_span_cache: HashMap::new(),
+            open_actions_by_target: HashMap::new(),
             pending_spawns: HashMap::new(),
             pending_spawn_aliases: HashMap::new(),
             compact_spawns_received: 0,
@@ -813,6 +816,7 @@ impl OtelMapper {
         }
         self.compact_streaming_active = false;
         self.action_span_cache.clear();
+        self.open_actions_by_target.clear();
         self.pending_spawns.clear();
         self.pending_spawn_aliases.clear();
         self.compact_spawns_received = 0;

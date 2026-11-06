@@ -630,6 +630,28 @@ fn lightweight_drops_never_built_targets() {
 }
 
 #[test]
+fn target_end_bounds_only_its_own_open_actions() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.compact_streaming_active = true;
+    for label in ["//pkg:a", "//pkg:b"] {
+        mapper.on_action_completed(action_event_for(label, "CppCompile", &format!("bazel-out/{label}.o")));
+    }
+    assert_eq!(mapper.open_actions_by_target.get("//pkg:a").map(Vec::len), Some(1));
+    mapper.end_open_actions_for_target("//pkg:a", Some(1_200_000_000));
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let end_of = |label: &str| {
+        find_span(&spans, |s| s.name.starts_with("action CppCompile") && attr_value(s, BAZEL_TARGET_LABEL).as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("{label} action"))
+            .end_time
+    };
+    assert_eq!(end_of("//pkg:a"), nanos_to_system_time(1_200_000_000));
+    assert_eq!(end_of("//pkg:b"), nanos_to_system_time(1_500_000_000));
+    assert!(mapper.open_actions_by_target.is_empty(), "every action ended at finish");
+}
+
+#[test]
 fn earlier_test_shard_reported_later_starts_within_its_target() {
     let (mut mapper, collector) = mapper_with_collector();
     for (shard, start) in [(2, 1_500_000_000), (1, 1_200_000_000)] {

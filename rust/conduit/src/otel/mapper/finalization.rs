@@ -173,6 +173,7 @@ pub(super) fn finalize_and_end_remaining_open_actions(mapper: &mut OtelMapper) {
         };
         mapper.finalize_and_end_action_entry(&key, bound);
     }
+    mapper.open_actions_by_target.clear();
 }
 
 fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spawns: Vec<SpawnExec>) {
