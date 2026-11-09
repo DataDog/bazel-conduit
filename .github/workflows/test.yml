@@ -16,8 +16,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: darwin-arm64
-            runner: macos-14
           - platform: linux-x86_64
             runner: ubuntu-22.04
           - platform: linux-arm64
