@@ -16,9 +16,10 @@
 //! Three scrubbing surfaces are exposed:
 //!
 //! * [`Redactor::scrub_arg`] / [`Redactor::scrub_args`] -- replace the
-//!   VALUE half of a `--flag=NAME=VALUE` token with `***` when NAME
-//!   matches the sensitive-name list. Used for tokenised command-line
-//!   attributes.
+//!   VALUE half of a `--flag=NAME=VALUE` token, or of a bare `NAME=VALUE`
+//!   env assignment, with `***` when NAME matches the sensitive-name list.
+//!   Header flags (`--remote_header=NAME=VALUE` and friends) always lose
+//!   their VALUE. Used for tokenised command-line attributes.
 //! * [`Redactor::scrub_value_by_name`] -- given a `(name, value)` pair
 //!   (e.g. a `workspaceStatus` entry like `STABLE_CI_JOB_TOKEN=abc`),
 //!   replaces VALUE with `***` when NAME matches.
@@ -47,6 +48,20 @@ const SCRUBBED_FLAG_PREFIXES: &[&str] = &[
     "--host_action_env=",
     "--define=",
 ];
+
+/// Bazel flags whose `=NAME=VALUE` half is an HTTP header. The value is a
+/// credential (`Authorization=Bearer ...`, `x-api-key=...`) whatever NAME is.
+const HEADER_FLAG_PREFIXES: &[&str] = &[
+    "--remote_header=",
+    "--remote_cache_header=",
+    "--remote_exec_header=",
+    "--remote_downloader_header=",
+    "--bes_header=",
+];
+
+/// HTTP auth schemes that precede the credential after a space
+/// (`Authorization=Bearer <token>`).
+const AUTH_SCHEMES: &[&str] = &["basic", "bearer", "digest", "negotiate", "oauth", "token"];
 
 /// Default case-insensitive substrings that mark an env-var name as sensitive.
 ///
@@ -116,28 +131,34 @@ impl Redactor {
         if !self.is_enabled() {
             return Cow::Borrowed(arg);
         }
-        match self.scrub_env_flag(arg) {
-            Cow::Borrowed(arg) => strip_url_credentials(arg),
-            redacted => redacted,
+        match scrub_header_flag(arg)
+            .or_else(|| self.scrub_env_flag(arg))
+            .or_else(|| self.scrub_assignment(arg))
+        {
+            Some(redacted) => Cow::Owned(redacted),
+            None => strip_url_credentials(arg),
         }
     }
 
-    fn scrub_env_flag<'a>(&self, arg: &'a str) -> Cow<'a, str> {
-        let Some((flag_prefix, rest)) = SCRUBBED_FLAG_PREFIXES
-            .iter()
-            .find_map(|p| arg.strip_prefix(p).map(|r| (*p, r)))
-        else {
-            return Cow::Borrowed(arg);
-        };
+    fn scrub_env_flag(&self, arg: &str) -> Option<String> {
+        let (flag_prefix, rest) = split_flag(arg, SCRUBBED_FLAG_PREFIXES)?;
         // `rest` is `NAME` or `NAME=VALUE`. Without `=`, no value is on the wire.
-        let Some(eq) = rest.find('=') else {
-            return Cow::Borrowed(arg);
-        };
-        let name = &rest[..eq];
-        if !self.name_matches(name) {
-            return Cow::Borrowed(arg);
-        }
-        Cow::Owned(format!("{flag_prefix}{name}={REDACTED}"))
+        let (name, _) = rest.split_once('=')?;
+        self.name_matches(name)
+            .then(|| format!("{flag_prefix}{name}={REDACTED}"))
+    }
+
+    /// Bare `NAME=VALUE` env assignment, e.g. in `--verbose_failures` output
+    /// (`exec env - API_TOKEN=...`). NAME must be an env identifier, so
+    /// flags such as `--token=x` are never treated as assignments.
+    fn scrub_assignment(&self, arg: &str) -> Option<String> {
+        let (name, _) = arg.split_once('=')?;
+        let mut chars = name.chars();
+        let is_identifier = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        (is_identifier && self.name_matches(name)).then(|| format!("{name}={REDACTED}"))
     }
 
     /// Scrub a slice of args, allocating a new `Vec<String>` only when
@@ -177,6 +198,7 @@ impl Redactor {
         let bytes = text.as_bytes();
         let mut out = String::new();
         let mut any_change = false;
+        let mut credential_next = false;
         let mut i = 0;
         while i < bytes.len() {
             let tok_start = i;
@@ -185,11 +207,18 @@ impl Redactor {
             }
             if tok_start < i {
                 let token = &text[tok_start..i];
-                match self.scrub_arg(token) {
-                    Cow::Borrowed(_) => out.push_str(token),
-                    Cow::Owned(s) => {
-                        out.push_str(&s);
-                        any_change = true;
+                if credential_next {
+                    out.push_str(REDACTED);
+                    any_change = true;
+                    credential_next = false;
+                } else {
+                    match self.scrub_arg(token) {
+                        Cow::Borrowed(_) => out.push_str(token),
+                        Cow::Owned(s) => {
+                            credential_next = redacted_auth_scheme(token, &s);
+                            out.push_str(&s);
+                            any_change = true;
+                        }
                     }
                 }
             }
@@ -198,7 +227,11 @@ impl Redactor {
                 i += 1;
             }
             if ws_start < i {
-                out.push_str(&text[ws_start..i]);
+                let ws = &text[ws_start..i];
+                if ws.contains('\n') {
+                    credential_next = false;
+                }
+                out.push_str(ws);
             }
         }
         if any_change {
@@ -212,6 +245,27 @@ impl Redactor {
         let upper = name.to_uppercase();
         self.name_substrings.iter().any(|s| upper.contains(s))
     }
+}
+
+fn split_flag<'a>(arg: &'a str, prefixes: &[&'static str]) -> Option<(&'static str, &'a str)> {
+    prefixes
+        .iter()
+        .find_map(|p| arg.strip_prefix(p).map(|rest| (*p, rest)))
+}
+
+fn scrub_header_flag(arg: &str) -> Option<String> {
+    let (flag_prefix, rest) = split_flag(arg, HEADER_FLAG_PREFIXES)?;
+    let (name, _) = rest.split_once('=')?;
+    Some(format!("{flag_prefix}{name}={REDACTED}"))
+}
+
+/// True when `redacted` replaced a value of `token` that is only an auth
+/// scheme, so the credential is the next whitespace-separated word.
+fn redacted_auth_scheme(token: &str, redacted: &str) -> bool {
+    redacted
+        .strip_suffix(REDACTED)
+        .and_then(|kept| token.strip_prefix(kept))
+        .is_some_and(|value| AUTH_SCHEMES.iter().any(|s| value.eq_ignore_ascii_case(s)))
 }
 
 impl Default for Redactor {
@@ -448,6 +502,77 @@ mod tests {
             r.scrub_text("ERROR: fetch https://u:t0ken@host/r.git failed\n"),
             "ERROR: fetch https://host/r.git failed\n"
         );
+    }
+
+    #[test]
+    fn redacts_header_values_but_keeps_names() {
+        let r = Redactor::default_enabled();
+        for flag in [
+            "--remote_header",
+            "--remote_cache_header",
+            "--remote_exec_header",
+            "--remote_downloader_header",
+            "--bes_header",
+        ] {
+            assert_eq!(
+                r.scrub_arg(&format!("{flag}=Authorization=Bearer s3cr3t")),
+                format!("{flag}=Authorization=***")
+            );
+            assert_eq!(
+                r.scrub_arg(&format!("{flag}=x-buildbuddy-api-key=abc")),
+                format!("{flag}=x-buildbuddy-api-key=***")
+            );
+        }
+        assert_eq!(r.scrub_arg("--remote_header"), "--remote_header");
+        assert_eq!(
+            Redactor::disabled().scrub_arg("--bes_header=Authorization=Bearer s3cr3t"),
+            "--bes_header=Authorization=Bearer s3cr3t"
+        );
+    }
+
+    #[test]
+    fn scrub_text_redacts_credential_after_auth_scheme() {
+        let r = Redactor::default_enabled();
+        assert_eq!(
+            r.scrub_text("options: --remote_header=Authorization=Bearer s3cr3t --keep_going\n"),
+            "options: --remote_header=Authorization=*** *** --keep_going\n"
+        );
+        assert_eq!(
+            r.scrub_text("--bes_header=Authorization=basic\nINFO: next line"),
+            "--bes_header=Authorization=***\nINFO: next line"
+        );
+        assert_eq!(
+            r.scrub_text("AUTHORIZATION=Bearer s3cr3t --client_env=AUTH_HEADER=Token t0k3n done"),
+            "AUTHORIZATION=*** *** --client_env=AUTH_HEADER=*** *** done"
+        );
+        assert_eq!(
+            r.scrub_text("--client_env=PATH=bearer next"),
+            "--client_env=PATH=bearer next"
+        );
+        assert_eq!(
+            r.scrub_text("--client_env=MY_TOKEN=abc=Bearer next"),
+            "--client_env=MY_TOKEN=*** next"
+        );
+    }
+
+    #[test]
+    fn redacts_bare_env_assignments() {
+        let r = Redactor::default_enabled();
+        assert_eq!(r.scrub_arg("API_TOKEN=s3cr3t"), "API_TOKEN=***");
+        assert_eq!(r.scrub_arg("_db_password=x=y"), "_db_password=***");
+        assert_eq!(r.scrub_arg("PATH=/usr/bin"), "PATH=/usr/bin");
+        assert_eq!(
+            r.scrub_text("  exec env - \\\n    API_TOKEN=s3cr3t \\\n    PATH=/bin \\\n"),
+            "  exec env - \\\n    API_TOKEN=*** \\\n    PATH=/bin \\\n"
+        );
+    }
+
+    #[test]
+    fn bare_assignment_ignores_flags_and_non_identifiers() {
+        let r = Redactor::default_enabled();
+        for arg in ["--token=x", "--author=y", "-Dpassword=z", "1TOKEN=x", "MY-TOKEN=x", "=TOKEN"] {
+            assert_eq!(r.scrub_arg(arg), arg);
+        }
     }
 
     #[test]
