@@ -26,10 +26,11 @@
 //!    [`ExecLogEntry`], forwarding any [`SpawnExec`] it resolves through
 //!    an mpsc to the mapper.
 //!
-//! Cooperative shutdown via [`TailerHandle::shutdown`]: the adapter checks
-//! the flag on every sleep tick. The mapper sets the flag from `finish()`
-//! after giving the tailer a bounded drain window (so the post-`close()`
-//! final chunk + frame terminator can flow through first).
+//! Cooperative shutdown via [`TailerHandle::shutdown`] or dropping the
+//! handle: the adapter checks the flag on every sleep tick. The mapper sets
+//! the flag from `finish()` after giving the tailer a bounded drain window
+//! (so the post-`close()` final chunk + frame terminator can flow through
+//! first).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -55,15 +56,9 @@ use super::{
 const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How long to wait between attempts to open the file when it doesn't exist
-/// yet. Capped at [`MAX_OPEN_RETRIES`] so a typo / missing-file scenario
-/// doesn't hang forever.
+/// yet. There is no retry cap: loading and analysis can run for minutes
+/// before Bazel creates or truncates the log, so only shutdown ends the wait.
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(200);
-
-/// Cap on how many times we retry opening the file before giving up. With
-/// [`OPEN_RETRY_INTERVAL`] of 200 ms this gives a ~30 s budget, which is
-/// plenty for the gap between `OptionsParsed` and `SpawnLogModule` opening
-/// the file (typically milliseconds).
-const MAX_OPEN_RETRIES: u32 = 150;
 
 /// Channel depth between the tailer and the mapper. Sized large enough to
 /// hold the final post-`close()` burst — a 128 KiB chunk holds roughly
@@ -71,15 +66,26 @@ const MAX_OPEN_RETRIES: u32 = 150;
 /// once `close()` has flushed the tail.
 const CHANNEL_DEPTH: usize = 4096;
 
+/// Sets the shutdown flag when dropped. A handle dropped without an explicit
+/// [`TailerHandle::shutdown`] (e.g. its worker task aborted) would otherwise
+/// leave the blocking thread waiting at EOF, and the runtime cannot exit
+/// while it runs.
+struct ShutdownOnDrop(Arc<AtomicBool>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Handle returned by [`spawn`] so the mapper can shut the tailer down and
 /// receive the stream of [`SpawnExec`] records as they're decoded.
 pub struct TailerHandle {
     /// Stream of `SpawnExec` records, in the order they appeared in the
-    /// compact log. Dropping the receiver signals the tailer to terminate
-    /// (via the dropped sender's `send` errors) as a back-stop in addition
-    /// to the explicit shutdown flag.
+    /// compact log. A dropped receiver also stops the tailer at its next
+    /// `send`.
     pub rx: mpsc::Receiver<SpawnExec>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: ShutdownOnDrop,
     /// Terminal error from the worker, populated once `run()` returns Err.
     /// Read by the mapper after shutdown to surface a diagnostic event on
     /// the root span.
@@ -92,7 +98,7 @@ impl TailerHandle {
     /// sleep, observes the flag, returns `Ok(0)` to the decoder, the
     /// decoder finalises the frame, and the task exits cleanly.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.0.store(true, Ordering::SeqCst);
     }
 
     /// Take the worker's terminal error, if any. Called by the mapper after
@@ -184,7 +190,7 @@ pub(crate) fn spawn_beneath(
 
     TailerHandle {
         rx,
-        shutdown,
+        shutdown: ShutdownOnDrop(shutdown),
         last_error,
         join,
     }
@@ -251,7 +257,6 @@ fn open_with_backoff(
     not_before: Option<SystemTime>,
     shutdown: &Arc<AtomicBool>,
 ) -> std::io::Result<File> {
-    let mut tries = 0u32;
     let mut stale = None;
     loop {
         let not_ready = match trusted_root.open_read(path) {
@@ -270,8 +275,7 @@ fn open_with_backoff(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not found",
             Err(e) => return Err(e),
         };
-        tries += 1;
-        if tries > MAX_OPEN_RETRIES || shutdown.load(Ordering::SeqCst) {
+        if shutdown.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("compact exec log {not_ready}"),
@@ -560,6 +564,29 @@ mod tests {
             .expect("tailer should read the rewritten log")
             .expect("tailer should not drop the channel before shutdown");
         assert_eq!(spawn.target_label, "//pkg:fresh");
+    }
+
+    /// A routing worker aborted on shutdown drops its handle without calling
+    /// `shutdown()`; the runtime must still be able to exit.
+    #[test]
+    fn dropping_the_handle_stops_the_blocked_worker() {
+        let f = NamedTempFile::new().unwrap();
+        let path = f.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let handle = rt.block_on(async { spawn_with_defaults(path) });
+            rt.spawn(async move {
+                let _owned = handle;
+                std::future::pending::<()>().await
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("runtime drop must not wait on an orphaned tailer");
     }
 
     /// A compressible log stays under the cap on disk; the cap must bound
