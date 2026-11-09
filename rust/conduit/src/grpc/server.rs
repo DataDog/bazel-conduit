@@ -178,7 +178,7 @@ fn route_event(
     }
     *last_sequence = Some(sequence);
     if let Err(e) = router.route_build_event(&build_event, event_time_nanos) {
-        warn!(error = %e, "Failed to route BEP event");
+        warn!(error = %safe(&e.to_string()), "Failed to route BEP event");
     }
     true
 }
