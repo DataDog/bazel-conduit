@@ -47,9 +47,9 @@ fn extract_exec_log(options: &[&str], mapper: Option<&mut OtelMapper>) -> Option
             .strip_prefix(EXEC_LOG_COMPACT_PREFIX)
             .or_else(|| opt.strip_prefix(EXEC_LOG_COMPACT_EXPERIMENTAL_PREFIX))
         {
-            if !p.is_empty() && compact.is_none() {
-                compact = Some(PathBuf::from(p));
-            }
+            // Bazel keeps repeated flags in BEP and the last value wins; an
+            // empty one unsets the log.
+            compact = (!p.is_empty()).then(|| PathBuf::from(p));
         } else if let Some(p) = opt.strip_prefix(EXEC_LOG_BINARY_PREFIX) {
             if !p.is_empty() {
                 unsupported.push(("--execution_log_binary_file", p.to_string()));
@@ -339,14 +339,16 @@ impl EventRouter {
     }
 
     fn apply_options_parsed_event(&mut self, args: OptionsParsedArgs) {
-        let all_options: Vec<&str> = args
-            .cmd_line
-            .iter()
-            .chain(&args.explicit_cmd_line)
-            .map(String::as_str)
-            .collect();
+        // `cmd_line` includes `--config` expansions that `explicit_cmd_line`
+        // lacks, so its last value is the one Bazel uses.
+        let options = if args.cmd_line.is_empty() {
+            &args.explicit_cmd_line
+        } else {
+            &args.cmd_line
+        };
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
         if self.exec_log {
-            if let Some(path) = extract_exec_log(&all_options, self.mapper.as_mut()) {
+            if let Some(path) = extract_exec_log(&options, self.mapper.as_mut()) {
                 self.summary.exec_log = Some(path.clone());
                 if let Some(mapper) = &mut self.mapper {
                     mapper.on_exec_log_detected(path);
@@ -845,12 +847,31 @@ fn bep_event_type_name(id: &crate::build_event_stream::build_event_id::Id) -> &'
 
 #[cfg(test)]
 mod tests {
-    use super::{spawn_strategy, test_status_name};
+    use super::{extract_exec_log, spawn_strategy, test_status_name};
     use prost::Message;
     use spawn_proto::tools::protos::SpawnExec;
+    use std::path::PathBuf;
 
     const SPAWN_URL: &str = "type.googleapis.com/tools.protos.SpawnExec";
 
+    #[test]
+    fn exec_log_last_flag_wins() {
+        let options = [
+            "--execution_log_compact_file=a.zst",
+            "--experimental_execution_log_compact_file=b.zst",
+            "--execution_log_compact_file=c.zst",
+        ];
+        assert_eq!(extract_exec_log(&options, None), Some(PathBuf::from("c.zst")));
+    }
+
+    #[test]
+    fn exec_log_empty_override_unsets() {
+        let options = [
+            "--execution_log_compact_file=a.zst",
+            "--execution_log_compact_file=",
+        ];
+        assert_eq!(extract_exec_log(&options, None), None);
+    }
     fn spawn(runner: &str, cache_hit: bool) -> Vec<u8> {
         SpawnExec {
             runner: runner.into(),
