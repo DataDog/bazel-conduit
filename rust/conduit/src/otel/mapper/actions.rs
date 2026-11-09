@@ -133,6 +133,9 @@ impl OtelMapper {
         // clamp up to the parent target's start: a cache-hit target span may be
         // created at TargetComplete (later) than an action that really began
         // near the build start, which would push the child before its parent.
+        // Known limitation: a target span starts at its first child to arrive
+        // and cannot move, so a sibling that began earlier but arrives later
+        // is reported as starting with the target (issue #2).
         let target_start = label.and_then(|l| self.target_start_for(l));
         let clamped_start = match (clamped_start.or(clamped_end), target_start) {
             (Some(start), Some(parent_start)) => Some(start.max(parent_start)),
