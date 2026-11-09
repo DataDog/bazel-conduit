@@ -12,7 +12,7 @@
 #   2. Ensures an OTLP receiver is configured (gRPC + HTTP, traces + logs).
 #      - If `otlp_config:` already exists, its gRPC port is reused.
 #      - Otherwise a `# >>> conduit-managed >>>` block is appended, using
-#        the first free port from {4317, 14317, 24317, ...}.
+#        the first free port pair (p, p+1) with p from {4317, 14317, 24317, ...}.
 #   3. Restarts the agent (skip with --no-restart).
 #   4. Prints what to add to user.bazelrc.
 #   5. Execs `bazel run //rust/conduit:conduit` so the terminal becomes
@@ -107,12 +107,17 @@ run_priv() {
   if (( WRITE_AS_SUDO )); then sudo "$@"; else "$@"; fi
 }
 
+# Linux config is typically 0640 dd-agent; sudo only when we can't read it.
+read_priv() {
+  if [[ -r "$DD_YAML" ]]; then "$@"; else sudo "$@"; fi
+}
+
 # ---------- step 1: discover/pick OTLP gRPC port -----------------------------
 extract_existing_grpc_port() {
   # Look for the first `endpoint: <host>:<port>` under an `otlp_config:` block.
   # KISS: assume the first `endpoint:` after `otlp_config:` is the gRPC one
   # (Datadog's own example yaml lists grpc before http).
-  awk '
+  read_priv awk '
     /^otlp_config:/        { in_otlp=1; next }
     in_otlp && /^[^[:space:]#]/ { in_otlp=0 }
     in_otlp && /^[[:space:]]+endpoint:[[:space:]]*/ {
@@ -132,7 +137,7 @@ port_in_use() {
   fi
 }
 
-EXISTING_PORT="$(extract_existing_grpc_port || true)"
+EXISTING_PORT="$(extract_existing_grpc_port)" || err "cannot read $DD_YAML"
 if [[ -n "$EXISTING_PORT" ]]; then
   OTLP_GRPC_PORT="$EXISTING_PORT"
   HAS_OTLP=1
@@ -141,9 +146,9 @@ else
   HAS_OTLP=0
   OTLP_GRPC_PORT=""
   for p in "${PORT_CANDIDATES[@]}"; do
-    if ! port_in_use "$p"; then OTLP_GRPC_PORT="$p"; break; fi
+    if ! port_in_use "$p" && ! port_in_use "$((p + 1))"; then OTLP_GRPC_PORT="$p"; break; fi
   done
-  [[ -n "$OTLP_GRPC_PORT" ]] || err "no free port among ${PORT_CANDIDATES[*]}"
+  [[ -n "$OTLP_GRPC_PORT" ]] || err "no free gRPC/HTTP port pair starting at ${PORT_CANDIDATES[*]}"
   log "no otlp_config in $DD_YAML; will add one on port $OTLP_GRPC_PORT"
 fi
 OTLP_HTTP_PORT=$((OTLP_GRPC_PORT + 1))
