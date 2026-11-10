@@ -208,7 +208,7 @@ impl OtelMapper {
 
         debug!(
             success = ev.success,
-            label = ?label,
+            label = %safe(label.unwrap_or_default()),
             defer_end,
             "Recorded action span",
         );
