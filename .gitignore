@@ -1,0 +1,12 @@
+bazel-*
+.oss-readiness/
+.cursor/
+trace.json
+target/
+docs/
+security-report/
+.vscode/
+user.bazelrc
+.DS_Store
+proto/.DS_Store
+__pycache__/

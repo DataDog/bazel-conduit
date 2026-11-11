@@ -1,0 +1,40 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
+
+# Integration tests for conduit: BEP -> trace, no performance regression.
+# Uses a generated binary BEP sample (no live Bazel build) for a hermetic, fast test.
+
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rust_binary(
+    name = "gen_bep_sample",
+    srcs = ["gen_bep_sample.rs"],
+    deps = [
+        "//proto/build_event_stream:build_event_stream_rust_proto",
+        "@crates//:prost",
+    ],
+)
+
+genrule(
+    name = "bep_sample",
+    outs = ["bep_sample.bin"],
+    cmd = "$(execpath :gen_bep_sample) $@",
+    tools = [":gen_bep_sample"],
+)
+
+sh_test(
+    name = "trace_test",
+    srcs = ["trace_test.sh"],
+    data = [
+        ":bep_sample",
+        "//rust/conduit:conduit",
+        "analyze_trace.py",
+    ],
+    args = [
+        "$(location //rust/conduit:conduit)",
+        "$(location :bep_sample)",
+        "$(location analyze_trace.py)",
+    ],
+    tags = ["integration"],
+)
