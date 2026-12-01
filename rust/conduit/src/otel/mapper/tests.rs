@@ -416,6 +416,257 @@ async fn absolute_exec_log_uses_trusted_root_without_workspace_metadata() {
     mapper.drain_and_stop_tailer();
 }
 
+/// Write a minimal valid zstd-compressed compact execution log with a single
+/// spawn entry to `path`.
+fn write_compact_exec_log(path: &std::path::Path, target_label: &str) {
+    use prost::Message;
+    use spawn_proto::tools::protos::exec_log_entry::{
+        Invocation, Spawn as SpawnEntry, Type as EntryType,
+    };
+    use spawn_proto::tools::protos::ExecLogEntry;
+    use std::io::Write;
+
+    let entries = [
+        ExecLogEntry {
+            id: 0,
+            r#type: Some(EntryType::Invocation(Invocation {
+                hash_function_name: "SHA256".into(),
+                workspace_runfiles_directory: "_main".into(),
+                sibling_repository_layout: false,
+                id: "inv".into(),
+            })),
+        },
+        ExecLogEntry {
+            id: 1,
+            r#type: Some(EntryType::Spawn(SpawnEntry {
+                target_label: target_label.into(),
+                mnemonic: "Genrule".into(),
+                runner: "local".into(),
+                ..Default::default()
+            })),
+        },
+    ];
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = zstd::Encoder::new(file, 0).unwrap();
+    for entry in &entries {
+        let mut len = entry.encoded_len() as u64;
+        let mut varint = [0u8; 10];
+        let mut i = 0;
+        while len >= 0x80 {
+            varint[i] = (len as u8) | 0x80;
+            len >>= 7;
+            i += 1;
+        }
+        varint[i] = len as u8;
+        enc.write_all(&varint[..=i]).unwrap();
+        let mut buf = Vec::with_capacity(entry.encoded_len());
+        entry.encode(&mut buf).unwrap();
+        enc.write_all(&buf).unwrap();
+    }
+    enc.finish().unwrap();
+}
+
+#[test]
+fn resolve_under_allows_missing_nested_parent_directories() {
+    let ws = tempfile::tempdir().unwrap();
+    let canonical = ws.path().canonicalize().unwrap();
+
+    assert_eq!(
+        resolve_under(ws.path(), std::path::Path::new("a/b/exec.log")),
+        Some(canonical.join("a").join("b").join("exec.log")),
+    );
+    assert_eq!(
+        resolve_under(ws.path(), &ws.path().join("a/b/exec.log")),
+        Some(canonical.join("a").join("b").join("exec.log")),
+    );
+    // Leading `.` resolves against the existing root, leaving only normal missing parts.
+    assert_eq!(
+        resolve_under(ws.path(), std::path::Path::new("./a/b/exec.log")),
+        Some(canonical.join("a").join("b").join("exec.log")),
+    );
+    // Existing directory followed by `..` canonicalizes back to root before missing parts.
+    let sub = ws.path().join("existing");
+    std::fs::create_dir(&sub).unwrap();
+    assert_eq!(
+        resolve_under(ws.path(), std::path::Path::new("existing/../a/b/exec.log")),
+        Some(canonical.join("a").join("b").join("exec.log")),
+    );
+}
+
+#[test]
+fn resolve_under_rejects_traversal_and_cur_dir_in_missing_suffix() {
+    let ws = tempfile::tempdir().unwrap();
+
+    for bad in [
+        std::path::PathBuf::from("missing/../../etc/x"),
+        ws.path().join("missing/../../etc/x"),
+        std::path::PathBuf::from("a/b/../exec.log"),
+        ws.path().join("a/b/../exec.log"),
+        std::path::PathBuf::from("missing/.."),
+        std::path::PathBuf::from("missing/./exec.log"),
+        ws.path().join("missing/./exec.log"),
+        std::path::PathBuf::from("missing/."),
+        ws.path().join("missing/"),
+    ] {
+        assert_eq!(
+            resolve_under(ws.path(), &bad),
+            None,
+            "expected rejection for {}",
+            bad.display(),
+        );
+    }
+}
+
+#[test]
+fn resolve_under_rejects_outside_root_and_non_directory_ancestors() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    assert_eq!(
+        resolve_under(ws.path(), &outside.path().join("a/b/exec.log")),
+        None,
+    );
+    assert_eq!(
+        resolve_under(ws.path(), std::path::Path::new("../outside_missing/exec.log")),
+        None,
+    );
+
+    let file_ancestor = ws.path().join("not_a_dir");
+    std::fs::write(&file_ancestor, b"x").unwrap();
+    assert_eq!(
+        resolve_under(ws.path(), &file_ancestor.join("b/exec.log")),
+        None,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_under_rejects_symlink_and_dangling_symlink_ancestors() {
+    use std::os::unix::fs::symlink;
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    let outside_link = ws.path().join("escape");
+    symlink(outside.path(), &outside_link).unwrap();
+    assert_eq!(
+        resolve_under(ws.path(), &outside_link.join("missing/exec.log")),
+        None,
+    );
+
+    let dangling = ws.path().join("dangling");
+    symlink(outside.path().join("not_yet"), &dangling).unwrap();
+    assert_eq!(
+        resolve_under(ws.path(), &dangling.join("missing/exec.log")),
+        None,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_exec_log_detected_tails_log_under_missing_nested_parents() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+
+    let rel = PathBuf::from("missing_a/missing_b/exec.log");
+    mapper.on_exec_log_detected(rel);
+
+    let expected = ws
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("missing_a")
+        .join("missing_b")
+        .join("exec.log");
+    let state = mapper
+        .exec_log_state
+        .as_ref()
+        .expect("tailer should start when parent dirs do not exist yet");
+    assert_eq!(state.path, expected);
+    assert!(mapper.compact_streaming_active);
+
+    // Let open_with_backoff observe NotFound with missing intermediate dirs.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+    write_compact_exec_log(&expected, "//pkg:delayed");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mapper.compact_spawns_received == 0 && tokio::time::Instant::now() < deadline {
+        mapper.pump_compact_spawns();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(mapper.drain_and_stop_tailer(), Some(Ok(())));
+    assert_eq!(mapper.compact_spawns_received, 1);
+}
+
+#[test]
+fn on_exec_log_detected_rejects_traversal_in_missing_suffix() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+
+    mapper.on_exec_log_detected(ws.path().join("missing/../../etc/x"));
+    assert!(mapper.exec_log_state.is_none());
+    assert!(!mapper.compact_streaming_active);
+}
+
+#[test]
+fn on_exec_log_detected_skips_missing_nested_path_outside_trusted_root() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+
+    mapper.on_exec_log_detected(outside.path().join("missing_a/missing_b/exec.log"));
+    assert!(mapper.exec_log_state.is_none());
+    assert!(!mapper.compact_streaming_active);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_exec_log_detected_refuses_symlink_escape_created_after_start() {
+    use std::os::unix::fs::symlink;
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_log = outside.path().join("missing_b").join("exec.log");
+    std::fs::create_dir_all(outside_log.parent().unwrap()).unwrap();
+    write_compact_exec_log(&outside_log, "//pkg:escaped");
+
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+
+    mapper.on_exec_log_detected(PathBuf::from("missing_a/missing_b/exec.log"));
+    assert!(mapper.exec_log_state.is_some());
+
+    // Replace the missing intermediate directory with a symlink outside root.
+    symlink(outside.path(), ws.path().join("missing_a")).unwrap();
+
+    // Wait for open_with_backoff to observe PermissionDenied and abort.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !mapper.exec_log_state.as_ref().unwrap().handle.is_finished()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    match mapper.drain_and_stop_tailer() {
+        Some(Err(err)) => assert!(
+            err.contains("escapes trusted root") || err.contains("Permission denied"),
+            "unexpected tailer error: {err}",
+        ),
+        other => panic!("expected symlink escape rejection, got {other:?}"),
+    }
+    assert_eq!(mapper.compact_spawns_received, 0);
+}
+
 // ---- Mapper lifecycle tests ----
 
 fn test_mapper() -> OtelMapper {
