@@ -68,11 +68,9 @@ impl OtelMapper {
             warn!(label = %safe(label), "TestResult has no parent context");
             return;
         };
-        // An earlier shard reported after the target opened keeps its start.
-        let start_nanos = match (start_nanos, self.target_start_for(label)) {
-            (Some(start), Some(target_start)) => Some(start.max(target_start)),
-            (start, target_start) => start.or(target_start),
-        };
+        // Widen an open target span backward to include an earlier shard,
+        // falling back to the target's start when untimed or no live span exists.
+        let start_nanos = self.expand_target_start(label, start_nanos);
         let end_nanos = end_nanos.max(start_nanos);
         self.record_target_child_end(label, end_nanos);
 
