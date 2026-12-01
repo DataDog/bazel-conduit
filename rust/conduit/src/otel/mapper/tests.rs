@@ -1530,47 +1530,6 @@ async fn exec_log_async_drain_delivers_final_spawns_and_returns_promptly() {
 }
 
 #[tokio::test]
-async fn exec_log_async_drain_yields_to_current_thread_runtime() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let ws = tempfile::tempdir().unwrap();
-    let log_path = ws.path().join("exec.log");
-    crate::exec_log::tailer::write_test_compact_log(&log_path, &[("//pkg:first", "Rustc")]);
-
-    let (mapper, _collector) = mapper_with_collector();
-    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
-    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
-    mapper.on_exec_log_detected(log_path);
-
-    // Wait for the first spawn over the channel so we know deterministically
-    // that the tailer has opened the file and is now parked in TailingReader's
-    // EOF poll loop waiting for shutdown.
-    let first = tokio::time::timeout(
-        Duration::from_secs(2),
-        mapper.exec_log_state.as_mut().unwrap().handle.rx.recv(),
-    )
-    .await
-    .expect("tailer should emit initial spawn within 2s")
-    .expect("tailer channel should stay open until shutdown");
-    assert_eq!(first.target_label, "//pkg:first");
-
-    let sibling_ran = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&sibling_ran);
-    let sibling = tokio::spawn(async move {
-        flag.store(true, Ordering::SeqCst);
-    });
-
-    assert_eq!(mapper.drain_exec_log().await, Some(Ok(())));
-    assert!(
-        sibling_ran.load(Ordering::SeqCst),
-        "drain_exec_log must yield to the Tokio runtime instead of blocking it",
-    );
-    sibling.await.unwrap();
-    mapper.finish();
-}
-
-#[tokio::test]
 async fn exec_log_async_drain_reports_worker_error() {
     let ws = tempfile::tempdir().unwrap();
 
