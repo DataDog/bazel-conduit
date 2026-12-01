@@ -731,12 +731,13 @@ mod tests {
             let start = std::time::Instant::now();
             let _router = route_stream(router, rx, no_stop()).await;
             let elapsed = start.elapsed();
+            let ran_during_drain = sibling_ran.load(Ordering::SeqCst);
 
             let _ = release_tx.send(());
             blocker.await.unwrap();
 
             assert!(
-                sibling_ran.load(Ordering::SeqCst),
+                ran_during_drain,
                 "route_stream must yield to Tokio while draining the exec-log tailer",
             );
             sibling.await.unwrap();
