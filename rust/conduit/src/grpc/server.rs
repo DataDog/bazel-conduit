@@ -642,59 +642,18 @@ mod tests {
 
     #[tokio::test]
     async fn route_stream_drains_exec_log_on_current_thread_runtime() {
-        use crate::build_event_stream::build_event_id::OptionsParsedId;
         use crate::build_event_stream::OptionsParsed;
-        use crate::otel::span::{Sink, Tracer};
+        use crate::build_event_stream::build_event_id::OptionsParsedId;
         use crate::otel::OtelMapper;
-        use prost::Message;
-        use spawn_proto::tools::protos::exec_log_entry::{
-            Invocation, Spawn as SpawnEntry, Type as EntryType,
-        };
-        use spawn_proto::tools::protos::ExecLogEntry;
-        use std::io::Write;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let ws = tempfile::tempdir().unwrap();
         let log_path = ws.path().join("exec.log");
-        {
-            let file = std::fs::File::create(&log_path).unwrap();
-            let mut enc = zstd::Encoder::new(file, 0).unwrap();
-            let entries = [
-                ExecLogEntry {
-                    id: 0,
-                    r#type: Some(EntryType::Invocation(Invocation {
-                        hash_function_name: "SHA256".into(),
-                        workspace_runfiles_directory: "_main".into(),
-                        sibling_repository_layout: false,
-                        id: "inv".into(),
-                    })),
-                },
-                ExecLogEntry {
-                    id: 1,
-                    r#type: Some(EntryType::Spawn(SpawnEntry {
-                        target_label: "//pkg:stream_final".into(),
-                        mnemonic: "Rustc".into(),
-                        runner: "linux-sandbox".into(),
-                        ..Default::default()
-                    })),
-                },
-            ];
-            for entry in &entries {
-                let mut len = entry.encoded_len() as u64;
-                let mut varint = [0u8; 10];
-                let mut n = 0;
-                while len >= 0x80 {
-                    varint[n] = (len as u8) | 0x80;
-                    len >>= 7;
-                    n += 1;
-                }
-                varint[n] = len as u8;
-                enc.write_all(&varint[..=n]).unwrap();
-                let mut buf = Vec::with_capacity(entry.encoded_len());
-                entry.encode(&mut buf).unwrap();
-                enc.write_all(&buf).unwrap();
-            }
-            enc.finish().unwrap();
-        }
+        crate::exec_log::tailer::write_test_compact_log(
+            &log_path,
+            &[("//pkg:stream_final", "Rustc")],
+        );
 
         let (sink, collector) = Sink::memory();
         let router = EventRouter::new()
@@ -707,6 +666,9 @@ mod tests {
             .with_workspace_root(Some(ws.path().to_path_buf()))
             .with_mapper(OtelMapper::new(Tracer::new(sink), None));
 
+        // Pre-fill and close the channel before calling route_stream so the
+        // select! loop never returns Poll::Pending; drain_exec_log().await is
+        // therefore the only yield point where a sibling task can run.
         let (tx, rx) = mpsc::channel(8);
         let started_event = BuildEvent {
             id: Some(BuildEventId {
@@ -725,7 +687,10 @@ mod tests {
                 id: Some(Id::OptionsParsed(OptionsParsedId {})),
             }),
             payload: Some(Payload::OptionsParsed(OptionsParsed {
-                cmd_line: vec![format!("--execution_log_compact_file={}", log_path.display())],
+                cmd_line: vec![format!(
+                    "--execution_log_compact_file={}",
+                    log_path.display()
+                )],
                 ..Default::default()
             })),
             ..Default::default()
@@ -734,10 +699,21 @@ mod tests {
         tx.send((2, options_event, None)).await.unwrap();
         drop(tx);
 
+        let sibling_ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&sibling_ran);
+        let sibling = tokio::spawn(async move {
+            flag.store(true, Ordering::SeqCst);
+        });
+
         let start = std::time::Instant::now();
         let _router = route_stream(router, rx, no_stop()).await;
         let elapsed = start.elapsed();
 
+        assert!(
+            sibling_ran.load(Ordering::SeqCst),
+            "route_stream must yield to Tokio while draining the exec-log tailer",
+        );
+        sibling.await.unwrap();
         assert!(
             elapsed < Duration::from_secs(1),
             "route_stream should drain promptly, took {elapsed:?}",

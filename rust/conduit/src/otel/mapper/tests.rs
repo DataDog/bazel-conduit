@@ -1486,59 +1486,14 @@ fn exec_log_tailer_is_skipped_without_workspace() {
     assert!(root_events(&collector.snapshot()).is_empty());
 }
 
-fn write_compact_exec_log(path: &std::path::Path, spawns: &[(&str, &str)]) {
-    use prost::Message;
-    use spawn_proto::tools::protos::exec_log_entry::{
-        Invocation, Spawn as SpawnEntry, Type as EntryType,
-    };
-    use spawn_proto::tools::protos::ExecLogEntry;
-    use std::io::Write;
-
-    let file = std::fs::File::create(path).unwrap();
-    let mut enc = zstd::Encoder::new(file, 0).unwrap();
-    let mut entries = vec![ExecLogEntry {
-        id: 0,
-        r#type: Some(EntryType::Invocation(Invocation {
-            hash_function_name: "SHA256".into(),
-            workspace_runfiles_directory: "_main".into(),
-            sibling_repository_layout: false,
-            id: "inv".into(),
-        })),
-    }];
-    for (idx, (label, mnemonic)) in spawns.iter().enumerate() {
-        entries.push(ExecLogEntry {
-            id: (idx + 1) as u32,
-            r#type: Some(EntryType::Spawn(SpawnEntry {
-                target_label: (*label).into(),
-                mnemonic: (*mnemonic).into(),
-                runner: "linux-sandbox".into(),
-                ..Default::default()
-            })),
-        });
-    }
-    for entry in &entries {
-        let mut len = entry.encoded_len() as u64;
-        let mut varint = [0u8; 10];
-        let mut n = 0;
-        while len >= 0x80 {
-            varint[n] = (len as u8) | 0x80;
-            len >>= 7;
-            n += 1;
-        }
-        varint[n] = len as u8;
-        enc.write_all(&varint[..=n]).unwrap();
-        let mut buf = Vec::with_capacity(entry.encoded_len());
-        entry.encode(&mut buf).unwrap();
-        enc.write_all(&buf).unwrap();
-    }
-    enc.finish().unwrap();
-}
-
 #[tokio::test]
 async fn exec_log_async_drain_delivers_final_spawns_and_returns_promptly() {
     let ws = tempfile::tempdir().unwrap();
     let log_path = ws.path().join("exec.log");
-    write_compact_exec_log(&log_path, &[("//pkg:first", "Rustc"), ("//pkg:final", "CppLink")]);
+    crate::exec_log::tailer::write_test_compact_log(
+        &log_path,
+        &[("//pkg:first", "Rustc"), ("//pkg:final", "CppLink")],
+    );
 
     let (mapper, collector) = mapper_with_collector();
     let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
@@ -1561,31 +1516,44 @@ async fn exec_log_async_drain_delivers_final_spawns_and_returns_promptly() {
     mapper.finish();
     let spans = collector.snapshot();
     assert!(
-        find_span(&spans, |s| s.name.contains("Rustc") && s.name.contains("first")).is_some(),
+        find_span(&spans, |s| s.name.contains("Rustc")
+            && s.name.contains("first"))
+        .is_some(),
         "expected span for //pkg:first",
     );
     assert!(
-        find_span(&spans, |s| s.name.contains("CppLink") && s.name.contains("final")).is_some(),
+        find_span(&spans, |s| s.name.contains("CppLink")
+            && s.name.contains("final"))
+        .is_some(),
         "expected span for //pkg:final",
     );
 }
 
 #[tokio::test]
 async fn exec_log_async_drain_yields_to_current_thread_runtime() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let ws = tempfile::tempdir().unwrap();
     let log_path = ws.path().join("exec.log");
-    // Empty file keeps TailingReader in its 100 ms EOF sleep so the drain
-    // genuinely has to wait for worker exit.
-    std::fs::File::create(&log_path).unwrap();
+    crate::exec_log::tailer::write_test_compact_log(&log_path, &[("//pkg:first", "Rustc")]);
 
     let (mapper, _collector) = mapper_with_collector();
     let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(log_path);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Wait for the first spawn over the channel so we know deterministically
+    // that the tailer has opened the file and is now parked in TailingReader's
+    // EOF poll loop waiting for shutdown.
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        mapper.exec_log_state.as_mut().unwrap().handle.rx.recv(),
+    )
+    .await
+    .expect("tailer should emit initial spawn within 2s")
+    .expect("tailer channel should stay open until shutdown");
+    assert_eq!(first.target_label, "//pkg:first");
 
     let sibling_ran = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&sibling_ran);
@@ -1593,7 +1561,7 @@ async fn exec_log_async_drain_yields_to_current_thread_runtime() {
         flag.store(true, Ordering::SeqCst);
     });
 
-    let _ = mapper.drain_exec_log().await;
+    assert_eq!(mapper.drain_exec_log().await, Some(Ok(())));
     assert!(
         sibling_ran.load(Ordering::SeqCst),
         "drain_exec_log must yield to the Tokio runtime instead of blocking it",

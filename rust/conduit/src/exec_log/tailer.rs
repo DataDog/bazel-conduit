@@ -120,17 +120,20 @@ impl TailerHandle {
     /// Await the worker's exit without consuming the handle, so
     /// [`Self::take_error`] can still be read afterwards. Safe to wrap in
     /// `tokio::time::timeout` and idempotent once the worker has exited.
-    pub async fn wait(&mut self) {
+    pub async fn wait(&mut self) -> Result<(), tokio::task::JoinError> {
         if let Some(join) = &mut self.join {
-            let _ = join.await;
+            let res = join.await;
             self.join = None;
+            res
+        } else {
+            Ok(())
         }
     }
 
     /// Await the worker's exit. The mapper calls this after [`Self::shutdown`]
     /// (with a timeout) to clean up the blocking thread on `finish()`.
     pub async fn join(mut self) {
-        self.wait().await;
+        let _ = self.wait().await;
     }
 }
 
@@ -332,6 +335,42 @@ impl Read for TailingReader {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_compact_log(path: &Path, spawns: &[(&str, &str)]) {
+    use spawn_proto::tools::protos::exec_log_entry::{
+        Invocation, Spawn as SpawnEntry, Type as EntryType,
+    };
+    use std::io::Write;
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = zstd::Encoder::new(file, 0).unwrap();
+    let mut entries = vec![ExecLogEntry {
+        id: 0,
+        r#type: Some(EntryType::Invocation(Invocation {
+            hash_function_name: "SHA256".into(),
+            workspace_runfiles_directory: "_main".into(),
+            sibling_repository_layout: false,
+            id: "inv".into(),
+        })),
+    }];
+    for (idx, (label, mnemonic)) in spawns.iter().enumerate() {
+        entries.push(ExecLogEntry {
+            id: (idx + 1) as u32,
+            r#type: Some(EntryType::Spawn(SpawnEntry {
+                target_label: (*label).into(),
+                mnemonic: (*mnemonic).into(),
+                runner: "linux-sandbox".into(),
+                ..Default::default()
+            })),
+        });
+    }
+    for entry in &entries {
+        enc.write_all(&entry.encode_length_delimited_to_vec())
+            .unwrap();
+    }
+    enc.finish().unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use spawn_proto::tools::protos::exec_log_entry::{
@@ -430,7 +469,7 @@ mod tests {
         assert_eq!(spawn.target_label, "//pkg:foo");
         assert_eq!(spawn.runner, "linux-sandbox");
         handle.shutdown();
-        handle.join().await;
+        handle.wait().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -512,7 +551,7 @@ mod tests {
             .expect("tailer should not drop the channel before shutdown");
         assert_eq!(spawn.target_label, "//pkg:late");
         handle.shutdown();
-        handle.join().await;
+        handle.wait().await.unwrap();
     }
 
     fn spawn_log(label: &str) -> Vec<ExecLogEntry> {
