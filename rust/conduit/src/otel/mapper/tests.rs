@@ -449,21 +449,11 @@ fn write_compact_exec_log(path: &std::path::Path, target_label: &str) {
 
     let file = std::fs::File::create(path).unwrap();
     let mut enc = zstd::Encoder::new(file, 0).unwrap();
+    let mut buf = Vec::new();
     for entry in &entries {
-        let mut len = entry.encoded_len() as u64;
-        let mut varint = [0u8; 10];
-        let mut i = 0;
-        while len >= 0x80 {
-            varint[i] = (len as u8) | 0x80;
-            len >>= 7;
-            i += 1;
-        }
-        varint[i] = len as u8;
-        enc.write_all(&varint[..=i]).unwrap();
-        let mut buf = Vec::with_capacity(entry.encoded_len());
-        entry.encode(&mut buf).unwrap();
-        enc.write_all(&buf).unwrap();
+        entry.encode_length_delimited(&mut buf).unwrap();
     }
+    enc.write_all(&buf).unwrap();
     enc.finish().unwrap();
 }
 
@@ -538,6 +528,13 @@ fn resolve_under_rejects_outside_root_and_non_directory_ancestors() {
         resolve_under(ws.path(), &file_ancestor.join("b/exec.log")),
         None,
     );
+
+    // Non-NotFound filesystem errors (such as InvalidInput from an embedded NUL
+    // byte) must fail closed instead of walking upward to an existing ancestor.
+    assert_eq!(
+        resolve_under(ws.path(), std::path::Path::new("a/b\0c/exec.log")),
+        None,
+    );
 }
 
 #[cfg(unix)]
@@ -559,6 +556,15 @@ fn resolve_under_rejects_symlink_and_dangling_symlink_ancestors() {
     symlink(outside.path().join("not_yet"), &dangling).unwrap();
     assert_eq!(
         resolve_under(ws.path(), &dangling.join("missing/exec.log")),
+        None,
+    );
+
+    let loop_a = ws.path().join("loop_a");
+    let loop_b = ws.path().join("loop_b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    assert_eq!(
+        resolve_under(ws.path(), &loop_a.join("missing/exec.log")),
         None,
     );
 }
@@ -599,6 +605,10 @@ async fn on_exec_log_detected_tails_log_under_missing_nested_parents() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    assert_eq!(
+        mapper.compact_spawns_received, 1,
+        "tailer should deliver spawn live before shutdown",
+    );
     assert_eq!(mapper.drain_and_stop_tailer(), Some(Ok(())));
     assert_eq!(mapper.compact_spawns_received, 1);
 }

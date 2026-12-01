@@ -185,8 +185,13 @@ mod tests {
         let link = trusted.path().join("a");
         symlink(outside.path(), &link).unwrap();
 
-        let err = trusted.open_read(&link.join("b").join("exec.log")).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        // Pass a relative path so `open_read` skips absolute canonicalization
+        // and directly exercises the per-component `openat(O_NOFOLLOW)` walk.
+        let err = trusted.open_read(Path::new("a/b/exec.log")).unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "expected ELOOP/ENOTDIR from openat(O_NOFOLLOW), got {err:?}",
+        );
     }
 }
 

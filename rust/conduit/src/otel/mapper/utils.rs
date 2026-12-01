@@ -188,13 +188,16 @@ pub(super) fn resolve_under(root: &Path, path: &Path) -> Option<PathBuf> {
     let mut cur = candidate.as_path();
     let mut missing = Vec::new();
     let ancestor = loop {
-        if let Ok(canonical) = cur.canonicalize() {
-            break canonical;
+        match cur.canonicalize() {
+            Ok(canonical) => break canonical,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
-        // Do not walk past an existing entry (such as a dangling symlink) that
-        // failed to canonicalize.
-        if cur.symlink_metadata().is_ok() {
-            return None;
+        // Only walk upward when the entry is genuinely absent; fail closed on
+        // existing entries (e.g. dangling symlinks) or any other filesystem error.
+        match cur.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
         }
         let (parent, segment) = split_last_raw_segment(cur)?;
         // Check each raw segment on its own: `Path::components()` strips
