@@ -880,6 +880,16 @@ impl OtelMapper {
         finalization::drain_and_stop_tailer(self)
     }
 
+    /// Asynchronously shut down and drain the compact-log tailer channel with
+    /// the same bounded budget as [`Self::drain_and_stop_tailer`], yielding
+    /// to Tokio instead of blocking an async worker thread.
+    ///
+    /// Call before [`Self::finish`] from async contexts; `finish()` then sees
+    /// no active tailer and skips the synchronous fallback.
+    pub async fn drain_exec_log(&mut self) -> Option<Result<(), String>> {
+        finalization::drain_and_stop_tailer_async(self).await
+    }
+
     /// Build synthetic parent action spans for spawns left in
     /// [`Self::pending_spawns`] after `drain_and_stop_tailer`. These are
     /// spawns whose `ActionExecuted` never arrived on BEP — most commonly

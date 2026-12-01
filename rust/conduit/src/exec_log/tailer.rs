@@ -90,7 +90,7 @@ pub struct TailerHandle {
     /// Read by the mapper after shutdown to surface a diagnostic event on
     /// the root span.
     last_error: Arc<Mutex<Option<String>>>,
-    join: tokio::task::JoinHandle<()>,
+    join: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TailerHandle {
@@ -112,13 +112,25 @@ impl TailerHandle {
     /// will reflect the final state — without it, a worker mid-sleep at
     /// shutdown time can race the error-slot write against the read.
     pub fn is_finished(&self) -> bool {
-        self.join.is_finished()
+        self.join
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Await the worker's exit without consuming the handle, so
+    /// [`Self::take_error`] can still be read afterwards. Safe to wrap in
+    /// `tokio::time::timeout` and idempotent once the worker has exited.
+    pub async fn wait(&mut self) {
+        if let Some(join) = &mut self.join {
+            let _ = join.await;
+            self.join = None;
+        }
     }
 
     /// Await the worker's exit. The mapper calls this after [`Self::shutdown`]
     /// (with a timeout) to clean up the blocking thread on `finish()`.
-    pub async fn join(self) {
-        let _ = self.join.await;
+    pub async fn join(mut self) {
+        self.wait().await;
     }
 }
 
@@ -192,7 +204,7 @@ pub(crate) fn spawn_beneath(
         rx,
         shutdown: ShutdownOnDrop(shutdown),
         last_error,
-        join,
+        join: Some(join),
     }
 }
 
@@ -418,7 +430,7 @@ mod tests {
         assert_eq!(spawn.target_label, "//pkg:foo");
         assert_eq!(spawn.runner, "linux-sandbox");
         handle.shutdown();
-        handle.join.await.unwrap();
+        handle.join().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -500,7 +512,7 @@ mod tests {
             .expect("tailer should not drop the channel before shutdown");
         assert_eq!(spawn.target_label, "//pkg:late");
         handle.shutdown();
-        handle.join.await.unwrap();
+        handle.join().await;
     }
 
     fn spawn_log(label: &str) -> Vec<ExecLogEntry> {

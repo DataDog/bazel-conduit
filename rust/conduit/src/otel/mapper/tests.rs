@@ -1486,6 +1486,140 @@ fn exec_log_tailer_is_skipped_without_workspace() {
     assert!(root_events(&collector.snapshot()).is_empty());
 }
 
+fn write_compact_exec_log(path: &std::path::Path, spawns: &[(&str, &str)]) {
+    use prost::Message;
+    use spawn_proto::tools::protos::exec_log_entry::{
+        Invocation, Spawn as SpawnEntry, Type as EntryType,
+    };
+    use spawn_proto::tools::protos::ExecLogEntry;
+    use std::io::Write;
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = zstd::Encoder::new(file, 0).unwrap();
+    let mut entries = vec![ExecLogEntry {
+        id: 0,
+        r#type: Some(EntryType::Invocation(Invocation {
+            hash_function_name: "SHA256".into(),
+            workspace_runfiles_directory: "_main".into(),
+            sibling_repository_layout: false,
+            id: "inv".into(),
+        })),
+    }];
+    for (idx, (label, mnemonic)) in spawns.iter().enumerate() {
+        entries.push(ExecLogEntry {
+            id: (idx + 1) as u32,
+            r#type: Some(EntryType::Spawn(SpawnEntry {
+                target_label: (*label).into(),
+                mnemonic: (*mnemonic).into(),
+                runner: "linux-sandbox".into(),
+                ..Default::default()
+            })),
+        });
+    }
+    for entry in &entries {
+        let mut len = entry.encoded_len() as u64;
+        let mut varint = [0u8; 10];
+        let mut n = 0;
+        while len >= 0x80 {
+            varint[n] = (len as u8) | 0x80;
+            len >>= 7;
+            n += 1;
+        }
+        varint[n] = len as u8;
+        enc.write_all(&varint[..=n]).unwrap();
+        let mut buf = Vec::with_capacity(entry.encoded_len());
+        entry.encode(&mut buf).unwrap();
+        enc.write_all(&buf).unwrap();
+    }
+    enc.finish().unwrap();
+}
+
+#[tokio::test]
+async fn exec_log_async_drain_delivers_final_spawns_and_returns_promptly() {
+    let ws = tempfile::tempdir().unwrap();
+    let log_path = ws.path().join("exec.log");
+    write_compact_exec_log(&log_path, &[("//pkg:first", "Rustc"), ("//pkg:final", "CppLink")]);
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(log_path);
+
+    let start = std::time::Instant::now();
+    let result = mapper.drain_exec_log().await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(result, Some(Ok(())));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "async drain should return promptly once tailer finishes, took {elapsed:?}",
+    );
+    assert_eq!(mapper.compact_spawns_received, 2);
+    assert!(mapper.exec_log_state.is_none());
+    assert_eq!(mapper.drain_exec_log().await, None);
+
+    mapper.finish();
+    let spans = collector.snapshot();
+    assert!(
+        find_span(&spans, |s| s.name.contains("Rustc") && s.name.contains("first")).is_some(),
+        "expected span for //pkg:first",
+    );
+    assert!(
+        find_span(&spans, |s| s.name.contains("CppLink") && s.name.contains("final")).is_some(),
+        "expected span for //pkg:final",
+    );
+}
+
+#[tokio::test]
+async fn exec_log_async_drain_yields_to_current_thread_runtime() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let ws = tempfile::tempdir().unwrap();
+    let log_path = ws.path().join("exec.log");
+    // Empty file keeps TailingReader in its 100 ms EOF sleep so the drain
+    // genuinely has to wait for worker exit.
+    std::fs::File::create(&log_path).unwrap();
+
+    let (mapper, _collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(log_path);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let sibling_ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&sibling_ran);
+    let sibling = tokio::spawn(async move {
+        flag.store(true, Ordering::SeqCst);
+    });
+
+    let _ = mapper.drain_exec_log().await;
+    assert!(
+        sibling_ran.load(Ordering::SeqCst),
+        "drain_exec_log must yield to the Tokio runtime instead of blocking it",
+    );
+    sibling.await.unwrap();
+    mapper.finish();
+}
+
+#[tokio::test]
+async fn exec_log_async_drain_reports_worker_error() {
+    let ws = tempfile::tempdir().unwrap();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(ws.path().join("missing.log"));
+
+    match mapper.drain_exec_log().await {
+        Some(Err(error)) => assert!(!error.is_empty()),
+        other => panic!("expected a tailer error, got {other:?}"),
+    }
+    assert_eq!(mapper.compact_spawns_received, 0);
+    mapper.finish();
+    assert!(root_events(&collector.snapshot()).is_empty());
+}
+
 // =====================================================================
 // Trace profile: lightweight suppression.
 //

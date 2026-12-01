@@ -156,6 +156,7 @@ pub(crate) async fn route_stream(
     if *stop.borrow() {
         router.shutdown();
     }
+    router.drain_exec_log().await;
     router.finish();
     info!(
         routed,
@@ -637,5 +638,117 @@ mod tests {
         let drained = sessions.drain(Duration::from_secs(1)).await;
         assert_eq!(drained.ok(), Some(1), "live stream must not block shutdown");
         assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn route_stream_drains_exec_log_on_current_thread_runtime() {
+        use crate::build_event_stream::build_event_id::OptionsParsedId;
+        use crate::build_event_stream::OptionsParsed;
+        use crate::otel::span::{Sink, Tracer};
+        use crate::otel::OtelMapper;
+        use prost::Message;
+        use spawn_proto::tools::protos::exec_log_entry::{
+            Invocation, Spawn as SpawnEntry, Type as EntryType,
+        };
+        use spawn_proto::tools::protos::ExecLogEntry;
+        use std::io::Write;
+
+        let ws = tempfile::tempdir().unwrap();
+        let log_path = ws.path().join("exec.log");
+        {
+            let file = std::fs::File::create(&log_path).unwrap();
+            let mut enc = zstd::Encoder::new(file, 0).unwrap();
+            let entries = [
+                ExecLogEntry {
+                    id: 0,
+                    r#type: Some(EntryType::Invocation(Invocation {
+                        hash_function_name: "SHA256".into(),
+                        workspace_runfiles_directory: "_main".into(),
+                        sibling_repository_layout: false,
+                        id: "inv".into(),
+                    })),
+                },
+                ExecLogEntry {
+                    id: 1,
+                    r#type: Some(EntryType::Spawn(SpawnEntry {
+                        target_label: "//pkg:stream_final".into(),
+                        mnemonic: "Rustc".into(),
+                        runner: "linux-sandbox".into(),
+                        ..Default::default()
+                    })),
+                },
+            ];
+            for entry in &entries {
+                let mut len = entry.encoded_len() as u64;
+                let mut varint = [0u8; 10];
+                let mut n = 0;
+                while len >= 0x80 {
+                    varint[n] = (len as u8) | 0x80;
+                    len >>= 7;
+                    n += 1;
+                }
+                varint[n] = len as u8;
+                enc.write_all(&varint[..=n]).unwrap();
+                let mut buf = Vec::with_capacity(entry.encoded_len());
+                entry.encode(&mut buf).unwrap();
+                enc.write_all(&buf).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        let (sink, collector) = Sink::memory();
+        let router = EventRouter::new()
+            .with_exec_log(true)
+            .with_trace_policy(crate::state::TracePolicy::new(
+                crate::state::TraceProfile::Full,
+                0,
+                200,
+            ))
+            .with_workspace_root(Some(ws.path().to_path_buf()))
+            .with_mapper(OtelMapper::new(Tracer::new(sink), None));
+
+        let (tx, rx) = mpsc::channel(8);
+        let started_event = BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(Id::Started(BuildStartedId {})),
+            }),
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: "uuid-stream".into(),
+                command: "build".into(),
+                workspace_directory: ws.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let options_event = BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(Id::OptionsParsed(OptionsParsedId {})),
+            }),
+            payload: Some(Payload::OptionsParsed(OptionsParsed {
+                cmd_line: vec![format!("--execution_log_compact_file={}", log_path.display())],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        tx.send((1, started_event, None)).await.unwrap();
+        tx.send((2, options_event, None)).await.unwrap();
+        drop(tx);
+
+        let start = std::time::Instant::now();
+        let _router = route_stream(router, rx, no_stop()).await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "route_stream should drain promptly, took {elapsed:?}",
+        );
+        let spans = collector.snapshot();
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.name.contains("Rustc") && s.name.contains("stream_final")),
+            "expected compact-log spawn span from route_stream, got: {:?}",
+            spans.iter().map(|s| s.name.as_ref()).collect::<Vec<_>>(),
+        );
     }
 }

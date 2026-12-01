@@ -9,6 +9,35 @@ use spawn_proto::tools::protos::SpawnExec;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+const TAILER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const TAILER_WORKER_EXIT_TIMEOUT: Duration = Duration::from_millis(300);
+
+fn finish_tailer_drain(
+    mapper: &mut OtelMapper,
+    handle: &crate::exec_log::tailer::TailerHandle,
+    drained: Vec<SpawnExec>,
+) -> Result<(), String> {
+    debug!(
+        count = drained.len(),
+        "Drained compact exec log tailer at finish()",
+    );
+    for spawn in drained {
+        mapper.on_compact_spawn(spawn);
+    }
+
+    let spawns_received = mapper.compact_spawns_received;
+    match handle.take_error() {
+        Some(error) => {
+            warn!(spawns_received, error, "Compact exec log tailer failed");
+            Err(error)
+        }
+        None => {
+            info!(spawns_received, "Compact exec log tailer finished");
+            Ok(())
+        }
+    }
+}
+
 /// `None` when no tailer ran, otherwise its outcome (`Err` carries the
 /// worker error).
 pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<(), String>> {
@@ -16,7 +45,7 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
         return None;
     };
     state.handle.shutdown();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + TAILER_DRAIN_TIMEOUT;
     let mut drained = Vec::new();
     loop {
         let mut got_any = false;
@@ -33,32 +62,43 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let worker_exit_deadline = std::time::Instant::now() + Duration::from_millis(300);
+    let worker_exit_deadline = std::time::Instant::now() + TAILER_WORKER_EXIT_TIMEOUT;
     while !state.handle.is_finished() && std::time::Instant::now() < worker_exit_deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     while let Ok(spawn) = state.handle.rx.try_recv() {
         drained.push(spawn);
     }
-    debug!(
-        count = drained.len(),
-        "Drained compact exec log tailer at finish()",
-    );
-    for spawn in drained {
-        mapper.on_compact_spawn(spawn);
+
+    Some(finish_tailer_drain(mapper, &state.handle, drained))
+}
+
+/// Async equivalent of [`drain_and_stop_tailer`] for gRPC stream finalization.
+/// Yields to Tokio while awaiting the final burst and worker exit instead of
+/// sleeping on an async worker thread.
+pub(super) async fn drain_and_stop_tailer_async(
+    mapper: &mut OtelMapper,
+) -> Option<Result<(), String>> {
+    let Some(mut state) = mapper.exec_log_state.take() else {
+        return None;
+    };
+    state.handle.shutdown();
+
+    let mut drained = Vec::new();
+    let _ = tokio::time::timeout(TAILER_DRAIN_TIMEOUT, async {
+        while let Some(spawn) = state.handle.rx.recv().await {
+            drained.push(spawn);
+        }
+    })
+    .await;
+
+    let _ = tokio::time::timeout(TAILER_WORKER_EXIT_TIMEOUT, state.handle.wait()).await;
+
+    while let Ok(spawn) = state.handle.rx.try_recv() {
+        drained.push(spawn);
     }
 
-    let spawns_received = mapper.compact_spawns_received;
-    match state.handle.take_error() {
-        Some(error) => {
-            warn!(spawns_received, error, "Compact exec log tailer failed");
-            Some(Err(error))
-        }
-        None => {
-            info!(spawns_received, "Compact exec log tailer finished");
-            Some(Ok(()))
-        }
-    }
+    Some(finish_tailer_drain(mapper, &state.handle, drained))
 }
 
 /// `budget` is how many successful actions may still get a span under the
