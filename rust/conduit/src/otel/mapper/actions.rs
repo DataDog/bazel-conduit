@@ -86,8 +86,8 @@ impl OtelMapper {
     fn action_time_range(&self, ev: &ActionCompletedEvent) -> (Option<i64>, Option<i64>) {
         let cached = ev.cached.unwrap_or_else(|| {
             matches!(
-                (ev.start_time_nanos, self.root_span_start_nanos),
-                (Some(start), Some(root_start)) if start < root_start
+                (ev.start_time_nanos, self.build_start_nanos),
+                (Some(start), Some(build_start)) if start < build_start
             )
         });
         if cached {

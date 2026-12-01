@@ -700,12 +700,13 @@ fn untimed_build_started_still_floors_expanded_target_at_root_start() {
         end_time_nanos: Some(root_start + 3_000_000_000),
         ..action_event_for("//pkg:lib", "CppCompile", "bazel-out/a.o")
     });
-    // Sibling starting before the untimed BuildStarted wall-clock start must
-    // expand the target only back to the emitted root start, never earlier.
+    // Sibling with unknown cache status starting before the untimed
+    // BuildStarted wall-clock start must not be misclassified as a cache hit,
+    // and must expand the target only back to the emitted root start.
     mapper.on_action_completed(ActionCompletedEvent {
         start_time_nanos: Some(root_start - 5_000_000_000),
         end_time_nanos: Some(root_start + 4_000_000_000),
-        cached: Some(false),
+        cached: None,
         ..action_event_for("//pkg:lib", "CppCompile", "bazel-out/b.o")
     });
     mapper.on_target_completed("//pkg:lib", true, &[], Some(root_start + 4_000_000_000));
@@ -726,6 +727,11 @@ fn untimed_build_started_still_floors_expanded_target_at_root_start() {
 
     assert_eq!(target.start_time, root.start_time);
     assert_eq!(action_b.start_time, root.start_time);
+    assert_eq!(
+        action_b.end_time,
+        nanos_to_system_time(root_start + 4_000_000_000)
+    );
+    assert!(action_b.start_time < action_b.end_time);
     assert!(target.start_time < action_a.start_time);
     assert!(action_a.end_time <= target.end_time);
     assert!(action_b.end_time <= target.end_time);
@@ -1614,6 +1620,7 @@ fn cached_spawn_chain_is_nested_inside_root_window() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos() as i64;
+    mapper.build_start_nanos = Some(invocation_start);
     mapper.root_span_start_nanos = Some(invocation_start);
     mapper.root_span_end_from_wall_nanos = Some(invocation_start + 2_000_000_000);
     mapper.compact_streaming_active = true;
