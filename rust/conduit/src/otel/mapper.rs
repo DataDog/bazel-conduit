@@ -611,7 +611,10 @@ impl OtelMapper {
         let Some(start) = child_start else {
             return self.target_start_for(label);
         };
-        let start = self.clamp_to_invocation(Some(start), None).0.unwrap_or(start);
+        let start = self
+            .clamp_to_invocation(Some(start), None)
+            .0
+            .unwrap_or(start);
         if let Some(cx) = self.target_contexts.get(label) {
             cx.span().expand_start(nanos_to_system_time(start));
             self.record_target_start(label, Some(start));

@@ -118,7 +118,8 @@ impl OtelMapper {
             return Some(existing.clone());
         }
         let parent = self.root_context.clone()?;
-        // A span's start is fixed at creation, so cover the tests still deferred.
+        // Seed the target's initial start from any deferred tests already
+        // queued for this label so it covers them as soon as it opens.
         let start_nanos = self
             .deferred_tests
             .get(label)

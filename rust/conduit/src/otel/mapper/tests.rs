@@ -593,7 +593,13 @@ fn untimed_late_action_stays_inside_its_target() {
 #[test]
 fn earlier_sibling_action_expands_target_start() {
     let (mut mapper, collector) = mapper_with_collector();
-    mapper.on_target_configured("//pkg:lib", Some("cc_library"), &[], Some(1_500_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:lib",
+        Some("cc_library"),
+        &[],
+        Some(1_500_000_000),
+        None,
+    );
     // Action A (3-4 s) arrives first and opens the target span at 3 s.
     mapper.on_action_completed(ActionCompletedEvent {
         start_time_nanos: Some(3_000_000_000),
@@ -637,7 +643,13 @@ fn earlier_sibling_action_expands_target_start() {
 #[test]
 fn earlier_sibling_does_not_expand_target_before_root_start() {
     let (mut mapper, collector) = mapper_with_collector();
-    mapper.on_target_configured("//pkg:lib", Some("cc_library"), &[], Some(2_000_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:lib",
+        Some("cc_library"),
+        &[],
+        Some(2_000_000_000),
+        None,
+    );
     mapper.on_action_completed(ActionCompletedEvent {
         start_time_nanos: Some(3_000_000_000),
         end_time_nanos: Some(4_000_000_000),
@@ -668,10 +680,69 @@ fn earlier_sibling_does_not_expand_target_before_root_start() {
 }
 
 #[test]
+fn untimed_build_started_still_floors_expanded_target_at_root_start() {
+    let (sink, collector) = Sink::memory();
+    let mut mapper = OtelMapper::new(Tracer::new(sink), None);
+    mapper.on_build_started("test-uuid", "build", None, None);
+    let root_start = mapper
+        .root_span_start_nanos
+        .expect("untimed BuildStarted should record its wall-clock start");
+
+    mapper.on_target_configured(
+        "//pkg:lib",
+        Some("cc_library"),
+        &[],
+        Some(root_start + 1_000_000_000),
+        None,
+    );
+    mapper.on_action_completed(ActionCompletedEvent {
+        start_time_nanos: Some(root_start + 2_000_000_000),
+        end_time_nanos: Some(root_start + 3_000_000_000),
+        ..action_event_for("//pkg:lib", "CppCompile", "bazel-out/a.o")
+    });
+    // Sibling starting before the untimed BuildStarted wall-clock start must
+    // expand the target only back to the emitted root start, never earlier.
+    mapper.on_action_completed(ActionCompletedEvent {
+        start_time_nanos: Some(root_start - 5_000_000_000),
+        end_time_nanos: Some(root_start + 4_000_000_000),
+        cached: Some(false),
+        ..action_event_for("//pkg:lib", "CppCompile", "bazel-out/b.o")
+    });
+    mapper.on_target_completed("//pkg:lib", true, &[], Some(root_start + 4_000_000_000));
+    mapper.on_build_finished(Some(0), Some(root_start + 5_000_000_000), None);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    let target = find_span(&spans, |s| s.name == "target //pkg:lib").expect("target span");
+    let action_a = find_span(&spans, |s| {
+        attr_value(s, BAZEL_ACTION_PRIMARY_OUTPUT).as_deref() == Some("bazel-out/a.o")
+    })
+    .expect("action A");
+    let action_b = find_span(&spans, |s| {
+        attr_value(s, BAZEL_ACTION_PRIMARY_OUTPUT).as_deref() == Some("bazel-out/b.o")
+    })
+    .expect("action B");
+
+    assert_eq!(target.start_time, root.start_time);
+    assert_eq!(action_b.start_time, root.start_time);
+    assert!(target.start_time < action_a.start_time);
+    assert!(action_a.end_time <= target.end_time);
+    assert!(action_b.end_time <= target.end_time);
+    assert!(target.end_time <= root.end_time);
+}
+
+#[test]
 fn lightweight_deferred_earlier_success_expands_failed_target_start() {
     let (mut mapper, collector) = mapper_with_collector();
     lightweight(&mut mapper);
-    mapper.on_target_configured("//pkg:lib", Some("cc_library"), &[], Some(1_100_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:lib",
+        Some("cc_library"),
+        &[],
+        Some(1_100_000_000),
+        None,
+    );
     // Successful action (2-5 s) is deferred into the lightweight action budget.
     mapper.on_action_completed(ActionCompletedEvent {
         success: true,
@@ -743,11 +814,15 @@ fn earlier_orphan_action_and_test_expand_open_target_start() {
     mapper.finish();
 
     let spans = collector.snapshot();
-    let orphan_target = find_span(&spans, |s| s.name == "target //pkg:orphan_t").expect("orphan target");
+    let orphan_target =
+        find_span(&spans, |s| s.name == "target //pkg:orphan_t").expect("orphan target");
     let synth = find_span(&spans, |s| s.name.contains("(synth)")).expect("synth action");
     assert_eq!(synth.parent_span_id, orphan_target.span_context.span_id());
     assert_eq!(synth.start_time, nanos_to_system_time(1_100_000_000));
-    assert_eq!(orphan_target.start_time, nanos_to_system_time(1_100_000_000));
+    assert_eq!(
+        orphan_target.start_time,
+        nanos_to_system_time(1_100_000_000)
+    );
 
     let test_target = find_span(&spans, |s| s.name == "target //pkg:test_t").expect("test target");
     let test = find_span(&spans, |s| s.name.starts_with("test //pkg:test_t")).expect("test span");

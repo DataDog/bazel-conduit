@@ -635,8 +635,8 @@ mod tests {
             tracer.span_builder("target").with_start_time(t(3)),
             &Context::new(),
         ));
-        cx.span().expand_start(t(5)); // later: ignored
         cx.span().expand_start(t(2)); // earlier: applied
+        cx.span().expand_start(t(5)); // later: ignored
         cx.span().end_with_timestamp(t(8));
         cx.span().expand_start(t(1)); // already ended: ignored
 

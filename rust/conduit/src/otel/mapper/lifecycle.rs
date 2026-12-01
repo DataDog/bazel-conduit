@@ -38,7 +38,10 @@ impl OtelMapper {
                 KeyValue::new(BAZEL_COMMAND, command.to_string()),
             ]);
 
-        if let Some(nanos) = start_time_nanos.or(event_time_nanos) {
+        if let Some(nanos) = start_time_nanos
+            .or(event_time_nanos)
+            .or_else(super::utils::wall_clock_now_nanos)
+        {
             builder = builder.with_start_time(super::nanos_to_system_time(nanos));
             self.root_span_start_nanos = Some(nanos);
         }
