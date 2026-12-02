@@ -288,6 +288,18 @@ impl EventRouter {
         }
     }
 
+    /// Asynchronously shut down and drain the compact execution-log tailer.
+    ///
+    /// Call before [`Self::finish`] from async contexts so waiting on the
+    /// tailer's final burst yields to Tokio instead of blocking a worker
+    /// thread. [`Self::finish`] then sees no active tailer and skips its
+    /// synchronous drain.
+    pub async fn drain_exec_log(&mut self) {
+        if let Some(mapper) = &mut self.mapper {
+            mapper.drain_exec_log().await;
+        }
+    }
+
     /// Finalize: end all open spans on the current invocation.
     pub fn finish(&mut self) {
         if let Some(mapper) = &mut self.mapper {

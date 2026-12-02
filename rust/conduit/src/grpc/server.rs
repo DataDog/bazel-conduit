@@ -156,6 +156,7 @@ pub(crate) async fn route_stream(
     if *stop.borrow() {
         router.shutdown();
     }
+    router.drain_exec_log().await;
     router.finish();
     info!(
         routed,
@@ -637,5 +638,121 @@ mod tests {
         let drained = sessions.drain(Duration::from_secs(1)).await;
         assert_eq!(drained.ok(), Some(1), "live stream must not block shutdown");
         assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn route_stream_drains_exec_log_on_current_thread_runtime() {
+        use crate::build_event_stream::OptionsParsed;
+        use crate::build_event_stream::build_event_id::OptionsParsedId;
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let ws = tempfile::tempdir().unwrap();
+            let log_path = ws.path().join("exec.log");
+            crate::exec_log::tailer::write_test_compact_log(
+                &log_path,
+                &[("//pkg:stream_final", "Rustc")],
+            );
+
+            // Occupy the single blocking thread so the tailer cannot start
+            // until the sibling Tokio task runs and releases it. Bounded
+            // recv_timeout keeps teardown finite if a failure occurs.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("blocking slot should start");
+
+            let (sink, collector) = Sink::memory();
+            let router = EventRouter::new()
+                .with_exec_log(true)
+                .with_trace_policy(crate::state::TracePolicy::new(
+                    crate::state::TraceProfile::Full,
+                    0,
+                    200,
+                ))
+                .with_workspace_root(Some(ws.path().to_path_buf()))
+                .with_mapper(OtelMapper::new(Tracer::new(sink), None));
+
+            // Pre-fill and close the channel before calling route_stream so
+            // the select! loop never returns Poll::Pending;
+            // drain_exec_log().await is therefore the only yield point that
+            // can run the sibling task and unblock the tailer.
+            let (tx, rx) = mpsc::channel(8);
+            let started_event = BuildEvent {
+                id: Some(BuildEventId {
+                    id: Some(Id::Started(BuildStartedId {})),
+                }),
+                payload: Some(Payload::Started(BuildStarted {
+                    uuid: "uuid-stream".into(),
+                    command: "build".into(),
+                    workspace_directory: ws.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let options_event = BuildEvent {
+                id: Some(BuildEventId {
+                    id: Some(Id::OptionsParsed(OptionsParsedId {})),
+                }),
+                payload: Some(Payload::OptionsParsed(OptionsParsed {
+                    cmd_line: vec![format!(
+                        "--execution_log_compact_file={}",
+                        log_path.display()
+                    )],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            tx.send((1, started_event, None)).await.unwrap();
+            tx.send((2, options_event, None)).await.unwrap();
+            drop(tx);
+
+            let sibling_ran = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&sibling_ran);
+            let sibling_release = release_tx.clone();
+            let sibling = tokio::spawn(async move {
+                flag.store(true, Ordering::SeqCst);
+                let _ = sibling_release.send(());
+            });
+
+            let start = std::time::Instant::now();
+            let _router = route_stream(router, rx, no_stop()).await;
+            let elapsed = start.elapsed();
+            let ran_during_drain = sibling_ran.load(Ordering::SeqCst);
+
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+
+            assert!(
+                ran_during_drain,
+                "route_stream must yield to Tokio while draining the exec-log tailer",
+            );
+            sibling.await.unwrap();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "route_stream should drain promptly, took {elapsed:?}",
+            );
+            let spans = collector.snapshot();
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.name.contains("Rustc") && s.name.contains("stream_final")),
+                "expected compact-log spawn span from route_stream, got: {:?}",
+                spans.iter().map(|s| s.name.as_ref()).collect::<Vec<_>>(),
+            );
+        });
     }
 }

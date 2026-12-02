@@ -1995,6 +1995,90 @@ fn exec_log_tailer_is_skipped_without_workspace() {
     assert!(root_events(&collector.snapshot()).is_empty());
 }
 
+#[tokio::test]
+async fn exec_log_async_drain_delivers_final_spawns_and_returns_promptly() {
+    let ws = tempfile::tempdir().unwrap();
+    let log_path = ws.path().join("exec.log");
+    crate::exec_log::tailer::write_test_compact_log(
+        &log_path,
+        &[("//pkg:first", "Rustc"), ("//pkg:final", "CppLink")],
+    );
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(log_path);
+
+    let start = std::time::Instant::now();
+    let result = mapper.drain_exec_log().await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(result, Some(Ok(())));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "async drain should return promptly once tailer finishes, took {elapsed:?}",
+    );
+    assert_eq!(mapper.compact_spawns_received, 2);
+    assert!(mapper.exec_log_state.is_none());
+    assert_eq!(mapper.drain_exec_log().await, None);
+
+    mapper.finish();
+    let spans = collector.snapshot();
+    assert!(
+        find_span(&spans, |s| s.name.contains("Rustc")
+            && s.name.contains("first"))
+        .is_some(),
+        "expected span for //pkg:first",
+    );
+    assert!(
+        find_span(&spans, |s| s.name.contains("CppLink")
+            && s.name.contains("final"))
+        .is_some(),
+        "expected span for //pkg:final",
+    );
+}
+
+#[tokio::test]
+async fn exec_log_async_drain_reports_worker_error() {
+    let ws = tempfile::tempdir().unwrap();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
+    mapper.on_exec_log_detected(ws.path().join("missing.log"));
+
+    match mapper.drain_exec_log().await {
+        Some(Err(error)) => assert!(!error.is_empty()),
+        other => panic!("expected a tailer error, got {other:?}"),
+    }
+    assert_eq!(mapper.compact_spawns_received, 0);
+    mapper.finish();
+    assert!(root_events(&collector.snapshot()).is_empty());
+}
+
+#[tokio::test]
+async fn exec_log_async_drain_reports_worker_panic() {
+    let (mut mapper, _collector) = mapper_with_collector();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let join = tokio::task::spawn_blocking(move || {
+        let _tx = tx;
+        panic!("simulated tailer panic");
+    });
+    mapper.exec_log_state = Some(ExecLogState {
+        path: PathBuf::from("panicking.log"),
+        handle: crate::exec_log::tailer::TailerHandle::from_test_worker(rx, join),
+    });
+
+    match mapper.drain_exec_log().await {
+        Some(Err(error)) => assert!(
+            error.contains("tailer worker failed"),
+            "expected JoinError message, got: {error}",
+        ),
+        other => panic!("expected Some(Err(_)) on worker panic, got {other:?}"),
+    }
+    mapper.finish();
+}
+
 // =====================================================================
 // Trace profile: lightweight suppression.
 //

@@ -90,7 +90,7 @@ pub struct TailerHandle {
     /// Read by the mapper after shutdown to surface a diagnostic event on
     /// the root span.
     last_error: Arc<Mutex<Option<String>>>,
-    join: tokio::task::JoinHandle<()>,
+    join: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TailerHandle {
@@ -112,13 +112,35 @@ impl TailerHandle {
     /// will reflect the final state — without it, a worker mid-sleep at
     /// shutdown time can race the error-slot write against the read.
     pub fn is_finished(&self) -> bool {
-        self.join.is_finished()
+        self.join
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
-    /// Await the worker's exit. The mapper calls this after [`Self::shutdown`]
-    /// (with a timeout) to clean up the blocking thread on `finish()`.
-    pub async fn join(self) {
-        let _ = self.join.await;
+    /// Await the worker's exit without consuming the handle, so
+    /// [`Self::take_error`] can still be read afterwards. Safe to wrap in
+    /// `tokio::time::timeout` and idempotent once the worker has exited.
+    pub async fn wait(&mut self) -> Result<(), tokio::task::JoinError> {
+        if let Some(join) = &mut self.join {
+            let res = join.await;
+            self.join = None;
+            res
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_worker(
+        rx: mpsc::Receiver<SpawnExec>,
+        join: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            rx,
+            shutdown: ShutdownOnDrop(Arc::new(AtomicBool::new(false))),
+            last_error: Arc::new(Mutex::new(None)),
+            join: Some(join),
+        }
     }
 }
 
@@ -192,7 +214,7 @@ pub(crate) fn spawn_beneath(
         rx,
         shutdown: ShutdownOnDrop(shutdown),
         last_error,
-        join,
+        join: Some(join),
     }
 }
 
@@ -320,6 +342,42 @@ impl Read for TailingReader {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_compact_log(path: &Path, spawns: &[(&str, &str)]) {
+    use spawn_proto::tools::protos::exec_log_entry::{
+        Invocation, Spawn as SpawnEntry, Type as EntryType,
+    };
+    use std::io::Write;
+
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = zstd::Encoder::new(file, 0).unwrap();
+    let mut entries = vec![ExecLogEntry {
+        id: 0,
+        r#type: Some(EntryType::Invocation(Invocation {
+            hash_function_name: "SHA256".into(),
+            workspace_runfiles_directory: "_main".into(),
+            sibling_repository_layout: false,
+            id: "inv".into(),
+        })),
+    }];
+    for (idx, (label, mnemonic)) in spawns.iter().enumerate() {
+        entries.push(ExecLogEntry {
+            id: (idx + 1) as u32,
+            r#type: Some(EntryType::Spawn(SpawnEntry {
+                target_label: (*label).into(),
+                mnemonic: (*mnemonic).into(),
+                runner: "linux-sandbox".into(),
+                ..Default::default()
+            })),
+        });
+    }
+    for entry in &entries {
+        enc.write_all(&entry.encode_length_delimited_to_vec())
+            .unwrap();
+    }
+    enc.finish().unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use spawn_proto::tools::protos::exec_log_entry::{
@@ -418,7 +476,7 @@ mod tests {
         assert_eq!(spawn.target_label, "//pkg:foo");
         assert_eq!(spawn.runner, "linux-sandbox");
         handle.shutdown();
-        handle.join.await.unwrap();
+        handle.wait().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -455,7 +513,7 @@ mod tests {
             .expect("tailer should stop within 2s")
             .expect("record already on disk must survive shutdown");
         assert_eq!(spawn.target_label, "//pkg:final");
-        handle.join().await;
+        handle.wait().await.unwrap();
     }
 
     /// File doesn't exist at spawn time. Tailer retries the open until
@@ -500,7 +558,7 @@ mod tests {
             .expect("tailer should not drop the channel before shutdown");
         assert_eq!(spawn.target_label, "//pkg:late");
         handle.shutdown();
-        handle.join.await.unwrap();
+        handle.wait().await.unwrap();
     }
 
     fn spawn_log(label: &str) -> Vec<ExecLogEntry> {
@@ -559,7 +617,7 @@ mod tests {
         let got = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv()).await;
         // Stop the blocking worker before asserting, or a failure hangs runtime drop.
         handle.shutdown();
-        handle.join().await;
+        handle.wait().await.unwrap();
         let spawn = got
             .expect("tailer should read the rewritten log")
             .expect("tailer should not drop the channel before shutdown");
@@ -607,7 +665,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        handle.join().await;
+        handle.wait().await.unwrap();
         assert!(matches!(got, Ok(None)), "oversized spawn must not be delivered");
         assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }
