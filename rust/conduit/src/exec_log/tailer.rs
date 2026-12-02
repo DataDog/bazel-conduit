@@ -129,12 +129,6 @@ impl TailerHandle {
             Ok(())
         }
     }
-
-    /// Await the worker's exit. The mapper calls this after [`Self::shutdown`]
-    /// (with a timeout) to clean up the blocking thread on `finish()`.
-    pub async fn join(mut self) {
-        let _ = self.wait().await;
-    }
 }
 
 /// Spawn a tailer worker. Returns a handle the mapper drives.
@@ -506,7 +500,7 @@ mod tests {
             .expect("tailer should stop within 2s")
             .expect("record already on disk must survive shutdown");
         assert_eq!(spawn.target_label, "//pkg:final");
-        handle.join().await;
+        handle.wait().await.unwrap();
     }
 
     /// File doesn't exist at spawn time. Tailer retries the open until
@@ -610,7 +604,7 @@ mod tests {
         let got = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv()).await;
         // Stop the blocking worker before asserting, or a failure hangs runtime drop.
         handle.shutdown();
-        handle.join().await;
+        handle.wait().await.unwrap();
         let spawn = got
             .expect("tailer should read the rewritten log")
             .expect("tailer should not drop the channel before shutdown");
@@ -658,7 +652,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        handle.join().await;
+        handle.wait().await.unwrap();
         assert!(matches!(got, Ok(None)), "oversized spawn must not be delivered");
         assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }

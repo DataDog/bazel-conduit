@@ -16,6 +16,7 @@ fn finish_tailer_drain(
     mapper: &mut OtelMapper,
     handle: &crate::exec_log::tailer::TailerHandle,
     drained: Vec<SpawnExec>,
+    join_error: Option<String>,
 ) -> Result<(), String> {
     debug!(
         count = drained.len(),
@@ -26,7 +27,7 @@ fn finish_tailer_drain(
     }
 
     let spawns_received = mapper.compact_spawns_received;
-    match handle.take_error() {
+    match handle.take_error().or(join_error) {
         Some(error) => {
             warn!(spawns_received, error, "Compact exec log tailer failed");
             Err(error)
@@ -70,7 +71,7 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
         drained.push(spawn);
     }
 
-    Some(finish_tailer_drain(mapper, &state.handle, drained))
+    Some(finish_tailer_drain(mapper, &state.handle, drained, None))
 }
 
 /// Async equivalent of [`drain_and_stop_tailer`] for gRPC stream finalization.
@@ -92,13 +93,22 @@ pub(super) async fn drain_and_stop_tailer_async(
     })
     .await;
 
-    let _ = tokio::time::timeout(TAILER_WORKER_EXIT_TIMEOUT, state.handle.wait()).await;
+    let join_error =
+        match tokio::time::timeout(TAILER_WORKER_EXIT_TIMEOUT, state.handle.wait()).await {
+            Ok(Err(join_err)) => Some(format!("tailer worker failed: {join_err}")),
+            Ok(Ok(())) | Err(_) => None,
+        };
 
     while let Ok(spawn) = state.handle.rx.try_recv() {
         drained.push(spawn);
     }
 
-    Some(finish_tailer_drain(mapper, &state.handle, drained))
+    Some(finish_tailer_drain(
+        mapper,
+        &state.handle,
+        drained,
+        join_error,
+    ))
 }
 
 /// `budget` is how many successful actions may still get a span under the
