@@ -159,5 +159,39 @@ mod tests {
 
         assert!(open_read_beneath(root.path(), &link).is_err());
     }
+
+    #[test]
+    fn open_read_returns_not_found_for_missing_nested_dirs_and_opens_once_created() {
+        let root = tempfile::tempdir().unwrap();
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let nested = trusted.path().join("a").join("b").join("exec.log");
+
+        let err = trusted.open_read(&nested).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"ok").unwrap();
+        assert!(trusted.open_read(&nested).is_ok());
+    }
+
+    #[test]
+    fn open_read_rejects_intermediate_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("b")).unwrap();
+        std::fs::write(outside.path().join("b").join("exec.log"), b"secret").unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let link = trusted.path().join("a");
+        symlink(outside.path(), &link).unwrap();
+
+        // Pass a relative path so `open_read` skips absolute canonicalization
+        // and directly exercises the per-component `openat(O_NOFOLLOW)` walk.
+        let err = trusted.open_read(Path::new("a/b/exec.log")).unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "expected ELOOP/ENOTDIR from openat(O_NOFOLLOW), got {err:?}",
+        );
+    }
 }
 

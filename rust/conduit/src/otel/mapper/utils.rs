@@ -2,8 +2,9 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spawn_proto::tools::protos::SpawnExec;
@@ -165,8 +166,14 @@ pub(super) fn resolve_existing_under(root: &Path, path: &Path) -> Option<PathBuf
     candidate.starts_with(&root).then_some(candidate)
 }
 
-/// Like [`resolve_existing_under`], but permits a missing final path so a
-/// tailer can start before Bazel creates its output file.
+/// Like [`resolve_existing_under`], but permits missing intermediate
+/// directories and final filename so a tailer can start before Bazel creates
+/// its output path.
+///
+/// Walks up from `candidate` to its deepest existing ancestor, canonicalizes
+/// that ancestor, verifies it stays within `root`, and requires every missing
+/// suffix segment to be [`Component::Normal`] (rejecting `..`, `.`,
+/// root/prefix components, trailing separators, and dangling symlinks).
 pub(super) fn resolve_under(root: &Path, path: &Path) -> Option<PathBuf> {
     if let Some(path) = resolve_existing_under(root, path) {
         return Some(path);
@@ -177,9 +184,89 @@ pub(super) fn resolve_under(root: &Path, path: &Path) -> Option<PathBuf> {
     } else {
         root.join(path)
     };
-    let name = candidate.file_name()?;
-    let parent = candidate.parent()?.canonicalize().ok()?;
-    parent.starts_with(&root).then(|| parent.join(name))
+
+    let mut cur = candidate.as_path();
+    let mut missing = Vec::new();
+    let ancestor = loop {
+        match cur.canonicalize() {
+            Ok(canonical) => break canonical,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        // Only walk upward when the entry is genuinely absent; fail closed on
+        // existing entries (e.g. dangling symlinks) or any other filesystem error.
+        match cur.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        let (parent, segment) = split_last_raw_segment(cur)?;
+        // Check each raw segment on its own: `Path::components()` strips
+        // non-leading `.` segments from multi-component paths, so inspecting
+        // the isolated segment catches `.`, `..`, root/prefix, and empty parts.
+        let mut comps = Path::new(segment).components();
+        let Component::Normal(name) = comps.next()? else {
+            return None;
+        };
+        if comps.next().is_some() {
+            return None;
+        }
+        missing.push(name);
+        cur = parent;
+    };
+
+    if !ancestor.starts_with(&root) || (!missing.is_empty() && !ancestor.is_dir()) {
+        return None;
+    }
+
+    let mut resolved = ancestor;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    Some(resolved)
+}
+
+#[cfg(unix)]
+fn split_last_raw_segment(path: &Path) -> Option<(&Path, &OsStr)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let sep = bytes.iter().rposition(|&b| b == b'/')?;
+    let segment = &bytes[sep + 1..];
+    if segment.is_empty() {
+        return None;
+    }
+    let mut parent_end = sep;
+    while parent_end > 1 && bytes[parent_end - 1] == b'/' {
+        parent_end -= 1;
+    }
+    let parent = if parent_end == 0 {
+        &bytes[..1]
+    } else {
+        &bytes[..parent_end]
+    };
+    Some((
+        Path::new(OsStr::from_bytes(parent)),
+        OsStr::from_bytes(segment),
+    ))
+}
+
+#[cfg(not(unix))]
+fn split_last_raw_segment(path: &Path) -> Option<(&Path, &OsStr)> {
+    let text = path.to_str()?;
+    let sep = text.rfind(std::path::is_separator)?;
+    let segment = &text[sep + 1..];
+    if segment.is_empty() {
+        return None;
+    }
+    let prefix = text[..sep].trim_end_matches(std::path::is_separator);
+    let parent = if prefix.is_empty() {
+        &text[..=sep]
+    } else if prefix.ends_with(':') {
+        &text[..=prefix.len()]
+    } else {
+        prefix
+    };
+    Some((Path::new(parent), OsStr::new(segment)))
 }
 
 pub(super) fn strip_url_credentials(url: &str) -> String {
