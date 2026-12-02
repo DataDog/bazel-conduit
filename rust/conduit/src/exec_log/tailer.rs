@@ -129,6 +129,19 @@ impl TailerHandle {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_worker(
+        rx: mpsc::Receiver<SpawnExec>,
+        join: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            rx,
+            shutdown: ShutdownOnDrop(Arc::new(AtomicBool::new(false))),
+            last_error: Arc::new(Mutex::new(None)),
+            join: Some(join),
+        }
+    }
 }
 
 /// Spawn a tailer worker. Returns a handle the mapper drives.

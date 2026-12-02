@@ -1547,6 +1547,29 @@ async fn exec_log_async_drain_reports_worker_error() {
     assert!(root_events(&collector.snapshot()).is_empty());
 }
 
+#[tokio::test]
+async fn exec_log_async_drain_reports_worker_panic() {
+    let (mut mapper, _collector) = mapper_with_collector();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let join = tokio::task::spawn_blocking(move || {
+        let _tx = tx;
+        panic!("simulated tailer panic");
+    });
+    mapper.exec_log_state = Some(ExecLogState {
+        path: PathBuf::from("panicking.log"),
+        handle: crate::exec_log::tailer::TailerHandle::from_test_worker(rx, join),
+    });
+
+    match mapper.drain_exec_log().await {
+        Some(Err(error)) => assert!(
+            error.contains("tailer worker failed"),
+            "expected JoinError message, got: {error}",
+        ),
+        other => panic!("expected Some(Err(_)) on worker panic, got {other:?}"),
+    }
+    mapper.finish();
+}
+
 // =====================================================================
 // Trace profile: lightweight suppression.
 //
