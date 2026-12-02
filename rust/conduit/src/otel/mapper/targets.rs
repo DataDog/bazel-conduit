@@ -118,7 +118,8 @@ impl OtelMapper {
             return Some(existing.clone());
         }
         let parent = self.root_context.clone()?;
-        // A span's start is fixed at creation, so cover the tests still deferred.
+        // Seed the target's initial start from any deferred tests already
+        // queued for this label so it covers them as soon as it opens.
         let start_nanos = self
             .deferred_tests
             .get(label)
@@ -252,6 +253,7 @@ impl OtelMapper {
         {
             self.synthetic_target_labels.remove(label);
             self.target_child_end_nanos.remove(label);
+            self.target_start_nanos.remove(label);
             self.closed_targets.insert(label.to_string());
             self.suppressed_targets = self.suppressed_targets.saturating_add(1);
             debug!(label = %safe(label), "Suppressed empty successful target span (lightweight)");
@@ -308,6 +310,7 @@ impl OtelMapper {
         }
         self.synthetic_target_labels.remove(label);
         self.target_child_end_nanos.remove(label);
+        self.target_start_nanos.remove(label);
         self.closed_targets.insert(label.to_string());
         debug!(label = %safe(label), success, "Ended target span");
     }
@@ -353,6 +356,7 @@ impl OtelMapper {
         {
             self.synthetic_target_labels.remove(label);
             self.target_child_end_nanos.remove(label);
+            self.target_start_nanos.remove(label);
             self.closed_targets.insert(label.to_string());
             self.suppressed_targets = self.suppressed_targets.saturating_add(1);
             debug!(label = %safe(label), "Suppressed skipped target span (lightweight)");
@@ -424,6 +428,7 @@ impl OtelMapper {
         cx.span().end_with_timestamp(instant);
         self.synthetic_target_labels.remove(label);
         self.target_child_end_nanos.remove(label);
+        self.target_start_nanos.remove(label);
         self.closed_targets.insert(label.to_string());
 
         debug!(label = %safe(label), "Created and ended skipped target span");

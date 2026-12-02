@@ -328,6 +328,13 @@ impl Span {
         }
     }
 
+    /// Moves the span's start earlier while it is still open.
+    pub fn expand_start(&mut self, start: SystemTime) {
+        if let Some(data) = &mut self.data {
+            data.start_time = data.start_time.min(start);
+        }
+    }
+
     pub fn end(&mut self) {
         self.end_with_timestamp(SystemTime::now());
     }
@@ -420,6 +427,12 @@ impl SpanRef<'_> {
     pub fn update_name(&mut self, name: impl Into<Cow<'static, str>>) {
         if let Some(s) = &mut self.guard {
             s.update_name(name);
+        }
+    }
+
+    pub fn expand_start(&mut self, start: SystemTime) {
+        if let Some(s) = &mut self.guard {
+            s.expand_start(start);
         }
     }
 
@@ -608,5 +621,28 @@ mod tests {
             vec![KeyValue::new("own", "span"), KeyValue::new("repo", "new")],
         );
         assert!(spans[1].attributes.is_empty());
+    }
+
+    #[test]
+    fn expand_start_moves_open_span_earlier_only() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (sink, spans) = Sink::memory();
+        let tracer = Tracer::new(sink);
+        let t = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+
+        let cx = Context::new().with_span(tracer.build_with_context(
+            tracer.span_builder("target").with_start_time(t(3)),
+            &Context::new(),
+        ));
+        cx.span().expand_start(t(2)); // earlier: applied
+        cx.span().expand_start(t(5)); // later: ignored
+        cx.span().end_with_timestamp(t(8));
+        cx.span().expand_start(t(1)); // already ended: ignored
+
+        let spans = spans.snapshot();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start_time, t(2));
+        assert_eq!(spans[0].end_time, t(8));
     }
 }

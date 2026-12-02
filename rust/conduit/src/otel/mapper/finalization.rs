@@ -199,13 +199,13 @@ fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spa
         );
         return;
     };
-    // Keep the synth action inside its parent target: the target span may have
-    // been created earlier (from another spawn) with a later start than this
-    // orphan's spawn timestamps, which would push the child before its parent.
-    let clamped_start = match (clamped_start, mapper.target_start_for(&parent_label)) {
-        (Some(start), Some(target_start)) => Some(start.max(target_start)),
-        (None, target_start) => target_start,
-        (start, None) => start,
+    // Keep the synth action inside its parent target: widen an open target
+    // span backward to cover this orphan's start, falling back to the target's
+    // start when the orphan is untimed or no live target span exists.
+    let clamped_start = if parent_label.is_empty() {
+        clamped_start
+    } else {
+        mapper.expand_target_start(&parent_label, clamped_start)
     };
     let clamped_end = match (clamped_start, clamped_end) {
         (Some(start), Some(end)) => Some(end.max(start)),

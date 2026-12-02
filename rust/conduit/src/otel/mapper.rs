@@ -580,18 +580,48 @@ impl OtelMapper {
         )
     }
 
-    /// Remember a target span's start so late children can be kept inside it.
-    /// Overwrites: the value tracks the currently-open span for `label` (a
-    /// synthetic span may be recreated after the original target closed).
+    /// Remember the earliest start of the currently-open target span for
+    /// `label`, so untimed children can still be anchored inside it.
     pub(super) fn record_target_start(&mut self, label: &str, start_nanos: Option<i64>) {
         if let Some(nanos) = start_nanos {
-            self.target_start_nanos.insert(label.to_string(), nanos);
+            self.target_start_nanos
+                .entry(label.to_string())
+                .and_modify(|current| *current = (*current).min(nanos))
+                .or_insert(nanos);
         }
     }
 
     /// Start of the target span a child hangs under, if known.
     pub(super) fn target_start_for(&self, label: &str) -> Option<i64> {
         self.target_start_nanos.get(label).copied()
+    }
+
+    /// Anchor a child span's start against `label`'s target span.
+    ///
+    /// When the child has a timestamp and `label` has a live target span in
+    /// `target_contexts`, expands both the live span and the recorded start
+    /// backward to cover the child, never earlier than the invocation root's
+    /// start. Falls back to the recorded target start when the child has no
+    /// timestamp, or clamps to it when no live target span exists.
+    pub(super) fn expand_target_start(
+        &mut self,
+        label: &str,
+        child_start: Option<i64>,
+    ) -> Option<i64> {
+        let Some(start) = child_start else {
+            return self.target_start_for(label);
+        };
+        let start = self
+            .clamp_to_invocation(Some(start), None)
+            .0
+            .unwrap_or(start);
+        if let Some(cx) = self.target_contexts.get(label) {
+            cx.span().expand_start(nanos_to_system_time(start));
+            self.record_target_start(label, Some(start));
+            Some(start)
+        } else {
+            Some(self.target_start_for(label).map_or(start, |t| start.max(t)))
+        }
     }
 
     /// End of the (synthetic) target span a child hangs under, if known.
@@ -944,6 +974,7 @@ impl OtelMapper {
             if let Some(cx) = self.target_contexts.remove(&label) {
                 cx.span().set_status(Status::Unset);
                 let is_synthetic = self.synthetic_target_labels.remove(&label);
+                self.target_start_nanos.remove(&label);
                 let target_end = if is_synthetic {
                     self.target_child_end_nanos.remove(&label).or(effective_end)
                 } else {
