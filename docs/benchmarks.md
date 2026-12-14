@@ -75,7 +75,7 @@ Captured on `DataDog/datadog-agent` (`e32cf892a4f`, Bazel 9.3.3):
 
 ### Live BES Streaming (`conduit serve`)
 
-- `//cmd/agent:agent //comp/core/...` (330s Bazel build, 8,421 actions, 7,284 spawns): streamed 18,581 BEP events and exported **19,912 spans** (46.1 MB OTLP) + **256 logs** with zero drops.
+- `//cmd/agent:agent //comp/core/...` (330s Bazel build, 8,421 actions, 7,284 spawns): streamed 18,581 BEP events and exported **19,912 spans** (43.9 MiB OTLP) + **256 logs** with zero drops.
 - `//pkg/collector/corechecks/system/...` (7.2s Bazel build, 32 targets, 156 actions, 95 spawns): `conduit serve` used **0.105s user / 0.048s sys (1.64% avg CPU)** and **24.9 MiB peak RSS**, exporting 290 spans + 10 logs with zero drops.
 
 ## Synthetic Scale Sweep (1k–250k Actions)

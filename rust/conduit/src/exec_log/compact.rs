@@ -34,9 +34,8 @@ use super::read_message_len;
 /// read back through `output_id` are kept; digests, `input_set_id`, and
 /// symlink-entry sets are dropped because conduit only uses output paths.
 enum Stored {
-    File(String),
+    Path(String),
     Dir(String, Vec<String>),
-    RunfilesTree(String),
 }
 
 impl Stored {
@@ -44,7 +43,7 @@ impl Stored {
     /// trees this is the tree root, not the contained files.
     fn primary_path(&self) -> &str {
         match self {
-            Stored::File(path) | Stored::Dir(path, _) | Stored::RunfilesTree(path) => path,
+            Stored::Path(path) | Stored::Dir(path, _) => path,
         }
     }
 }
@@ -147,7 +146,7 @@ impl State {
                 Ok(None)
             }
             exec_log_entry::Type::File(f) => {
-                self.put(id, Stored::File(f.path));
+                self.put(id, Stored::Path(f.path));
                 Ok(None)
             }
             exec_log_entry::Type::Directory(d) => {
@@ -160,7 +159,7 @@ impl State {
                 Ok(None)
             }
             exec_log_entry::Type::UnresolvedSymlink(s) => {
-                self.put(id, Stored::File(s.path));
+                self.put(id, Stored::Path(s.path));
                 Ok(None)
             }
             exec_log_entry::Type::InputSet(_) => {
@@ -170,7 +169,7 @@ impl State {
                 Ok(None)
             }
             exec_log_entry::Type::RunfilesTree(tree) => {
-                self.put(id, Stored::RunfilesTree(tree.path));
+                self.put(id, Stored::Path(tree.path));
                 Ok(None)
             }
             exec_log_entry::Type::SymlinkEntrySet(_) => {
@@ -207,7 +206,7 @@ impl State {
                     })?;
                     listed_outputs.push(stored.primary_path().to_string());
                     match stored {
-                        Stored::File(path) | Stored::RunfilesTree(path) => {
+                        Stored::Path(path) => {
                             actual_outputs.push(ProtoFile {
                                 path: path.clone(),
                                 ..Default::default()

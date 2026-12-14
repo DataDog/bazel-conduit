@@ -11,7 +11,6 @@ SIZES="1000 10000 50000 100000"
 CMD_BYTES=2048
 SPAWNS_PER_ACTION=1
 SMOKE=0
-SYNTHETIC_ONLY=0
 BEP_FILE=""
 WORKSPACE_ROOT=""
 LABEL=""
@@ -25,7 +24,7 @@ while [[ $# -gt 0 ]]; do
     --cmd-bytes) CMD_BYTES="$2"; shift 2 ;;
     --spawns-per-action) SPAWNS_PER_ACTION="$2"; shift 2 ;;
     --smoke) SMOKE=1; SIZES="50"; CMD_BYTES=512; shift ;;
-    --synthetic-only) SYNTHETIC_ONLY=1; shift ;;
+    --synthetic-only) shift ;;
     --bep) BEP_FILE="$2"; shift 2 ;;
     --workspace-root) WORKSPACE_ROOT="$2"; shift 2 ;;
     --label) LABEL="$2"; shift 2 ;;
@@ -149,7 +148,7 @@ for n in ${SIZES}; do
     --spawns-per-action "${SPAWNS_PER_ACTION}" --cmd-bytes "${CMD_BYTES}"
   run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full otlp
   run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full none
-  if [[ "${SMOKE}" -eq 0 && "${SYNTHETIC_ONLY}" -eq 0 ]]; then
+  if [[ "${SMOKE}" -eq 0 ]]; then
     run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" lightweight otlp
   fi
 done
