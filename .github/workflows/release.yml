@@ -149,7 +149,7 @@ jobs:
           cp -L bazel-bin/rust/conduit/conduit "$stage/conduit"
           chmod 0755 "$stage/conduit"
           cp LICENSE NOTICE LICENSE-3rdparty.csv "$stage/"
-          cp licenses/*.txt "$stage/licenses/"
+          cp -R licenses/. "$stage/licenses/"
 
           archive="out/${pkg}.tar.gz"
           tar -C stage -czf "$archive" "$pkg"
@@ -168,12 +168,12 @@ jobs:
               exit 1
             fi
           done
-          for lic in licenses/*.txt; do
+          while IFS= read -r lic; do
             if ! grep -Fxq "${pkg}/${lic}" <<<"$contents"; then
               echo "::error::Missing '${pkg}/${lic}' in $archive"
               exit 1
             fi
-          done
+          done < <(find licenses -type f | LC_ALL=C sort)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -238,11 +238,17 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          release_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --title "$TAG_NAME"
+            --draft
+            --verify-tag
+            --generate-notes
+          )
+          if [[ "$TAG_NAME" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
           gh release create "$TAG_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$TAG_NAME" \
-            --draft \
-            --verify-tag \
-            --generate-notes \
+            "${release_args[@]}" \
             artifacts/conduit-*.tar.gz \
             artifacts/SHA256SUMS
