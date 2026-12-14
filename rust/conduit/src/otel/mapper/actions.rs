@@ -285,10 +285,13 @@ impl OtelMapper {
     /// Move buffered spawns for `key` from [`Self::pending_spawns`] into the
     /// action cache once ActionExecuted has arrived.
     fn flush_pending_spawns_for_action(&mut self, key: &ActionSpanKey) {
-        let matched = match self.pending_spawns.remove(key) {
-            Some(matched) => matched,
+        let (bucket_key, matched) = match self.pending_spawns.remove(key) {
+            Some(matched) => (key.clone(), matched),
             None => match self.pending_spawn_aliases.remove(key) {
-                Some(filed) => self.pending_spawns.remove(&filed).unwrap_or_default(),
+                Some(filed) => {
+                    let matched = self.pending_spawns.remove(&filed).unwrap_or_default();
+                    (filed, matched)
+                }
                 None => return,
             },
         };
@@ -297,7 +300,9 @@ impl OtelMapper {
                 .into_iter()
                 .skip(1)
             {
-                self.pending_spawn_aliases.remove(&alias);
+                if self.pending_spawn_aliases.get(&alias) == Some(&bucket_key) {
+                    self.pending_spawn_aliases.remove(&alias);
+                }
             }
         }
         for spawn in matched {

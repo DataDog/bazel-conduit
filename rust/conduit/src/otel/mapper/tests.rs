@@ -3088,3 +3088,55 @@ fn flushing_pending_spawn_clears_all_its_aliases() {
     assert!(mapper.pending_spawns.is_empty());
     assert!(mapper.pending_spawn_aliases.is_empty());
 }
+
+#[test]
+fn flushing_pending_spawn_preserves_aliases_owned_by_other_buckets() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.compact_streaming_active = true;
+
+    let mut spawn1 =
+        spawn_exec_with_metrics("//pkg:gen", "Genrule", "bazel-out/a.h", "local", false);
+    spawn1.listed_outputs.push("bazel-out/shared.h".into());
+    mapper.on_compact_spawn(spawn1);
+
+    let mut spawn2 =
+        spawn_exec_with_metrics("//pkg:gen", "Genrule", "bazel-out/b.h", "remote", false);
+    spawn2.listed_outputs.push("bazel-out/shared.h".into());
+    mapper.on_compact_spawn(spawn2);
+
+    // Flushing spawn1 must not drop the shared alias now pointing to spawn2's bucket.
+    mapper.on_action_completed(action_event_for("//pkg:gen", "Genrule", "bazel-out/a.h"));
+    assert_eq!(mapper.pending_spawns.len(), 1);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 1);
+
+    // Second action reports the shared alternate output and must still attach spawn2.
+    mapper.on_action_completed(action_event_for(
+        "//pkg:gen",
+        "Genrule",
+        "bazel-out/shared.h",
+    ));
+    assert!(mapper.pending_spawns.is_empty());
+    assert!(mapper.pending_spawn_aliases.is_empty());
+
+    mapper.finish();
+    let spans = collector.snapshot();
+    let action2 = find_span(&spans, |s| {
+        s.name.starts_with("action Genrule")
+            && attr_value(s, BAZEL_ACTION_SPAWN_RUNNER).as_deref() == Some("remote")
+    })
+    .expect("second action span should be backfilled with spawn2's runner");
+    assert_eq!(
+        attr_value(&action2, BAZEL_ACTION_SPAWN_COUNT).as_deref(),
+        Some("1")
+    );
+    let spawn2_span = find_span(&spans, |s| {
+        s.name.starts_with("spawn Genrule")
+            && attr_value(s, BAZEL_SPAWN_RUNNER).as_deref() == Some("remote")
+    })
+    .expect("second spawn span");
+    assert_eq!(
+        spawn2_span.parent_span_id,
+        action2.span_context.span_id(),
+        "spawn2 should attach to action2 instead of becoming an orphan"
+    );
+}
