@@ -8,17 +8,19 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 python3 - "${REPO_ROOT}" "$@" <<'PY'
 import csv
+import hashlib
+import io
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 root = pathlib.Path(sys.argv[1])
 args = sys.argv[2:]
 mode = args[0] if args else ""
-mode_arg = args[1] if len(args) > 1 else ""
 
 # Linked crates whose published crate archives contain no license/notice file;
 # their license is covered by the corresponding SPDX text in licenses/.
@@ -33,6 +35,7 @@ SKIP_SUBDIRS = {"src", "tests", "benches", "examples"}
 OPERATORS = {"OR", "AND", "WITH", "(", ")"}
 SPDX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*\+?$")
 SPDX_EXC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+RUST_TC_VER_RE = re.compile(r"_(\d+)_(\d+)_(\d+)$")
 
 deny_toml = (root / "rust/conduit/deny.toml").read_text(encoding="utf-8")
 m = re.search(r"allow\s*=\s*\[(.*?)\]", deny_toml, re.S)
@@ -42,6 +45,21 @@ allowed_set = set(allowed)
 
 def lic_filename(spdx: str) -> str:
     return spdx.replace(" ", "-") + ".txt"
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_stream(stream) -> str:
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(65536), b""):
+        h.update(chunk)
+    return h.hexdigest()
 
 
 def tokenize(expr: str) -> list[str]:
@@ -141,6 +159,37 @@ def is_satisfied(expr: str, allowed_ids: set[str] = allowed_set) -> bool:
     return res and pos == len(toks)
 
 
+def verify_archive_against_manifest(
+    archive_path: pathlib.Path, manifest: list[tuple[str, str]]
+) -> list[str]:
+    errors: list[str] = []
+    if not manifest:
+        return ["license manifest is empty"]
+    pkg = archive_path.name.removesuffix(".tar.gz")
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = {mem.name: mem for mem in tf.getmembers() if mem.isfile()}
+        bin_member = members.get(f"{pkg}/conduit")
+        if bin_member is None or bin_member.size == 0:
+            errors.append(f"archive {archive_path.name} missing or empty member: {pkg}/conduit")
+        for archive_rel, expected_sha in manifest:
+            full = f"{pkg}/{archive_rel}"
+            mem = members.get(full)
+            if mem is None or mem.size == 0:
+                errors.append(f"archive {archive_path.name} missing or empty member: {full}")
+                continue
+            extracted = tf.extractfile(mem)
+            if extracted is None:
+                errors.append(f"archive {archive_path.name} unreadable member: {full}")
+                continue
+            actual_sha = sha256_stream(extracted)
+            if actual_sha != expected_sha:
+                errors.append(
+                    f"archive {archive_path.name} sha256 mismatch for {full}: "
+                    f"got {actual_sha}, expected {expected_sha}"
+                )
+    return errors
+
+
 def run_self_tests() -> None:
     valid = [
         "MIT",
@@ -172,6 +221,51 @@ def run_self_tests() -> None:
         assert is_satisfied(expr), f"expected valid expression to pass: {expr!r}"
     for expr in invalid:
         assert not is_satisfied(expr), f"expected invalid expression to fail: {expr!r}"
+
+    def make_tar(path: pathlib.Path, files: dict[str, bytes]) -> None:
+        with tarfile.open(path, "w:gz") as tf:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+    notice_rel = "licenses/third_party/matchit-0.8.4/LICENSE.httprouter"
+    good_lic = b"Apache License 2.0\n"
+    good_notice = b"Copyright (c) 2013 Julien Schmidt. All rights reserved.\n"
+    manifest = [
+        ("LICENSE", hashlib.sha256(good_lic).hexdigest()),
+        (notice_rel, hashlib.sha256(good_notice).hexdigest()),
+    ]
+    pkg = "conduit-0.0.1-test"
+    with tempfile.TemporaryDirectory() as td:
+        tdir = pathlib.Path(td)
+        base = {
+            f"{pkg}/conduit": b"\x7fELF",
+            f"{pkg}/LICENSE": good_lic,
+            f"{pkg}/{notice_rel}": good_notice,
+        }
+        good_tar = tdir / f"{pkg}.tar.gz"
+        make_tar(good_tar, base)
+        assert not verify_archive_against_manifest(good_tar, manifest), (
+            "expected valid archive to pass verification"
+        )
+
+        # Corrupted 1-byte stand-in notice must fail sha256 verification.
+        corrupt_tar = tdir / f"{pkg}.tar.gz"
+        make_tar(corrupt_tar, {**base, f"{pkg}/{notice_rel}": b"x"})
+        corrupt_errs = verify_archive_against_manifest(corrupt_tar, manifest)
+        assert any("sha256 mismatch" in e and notice_rel in e for e in corrupt_errs), (
+            f"expected sha256 mismatch for corrupted notice, got: {corrupt_errs}"
+        )
+
+        # Missing notice must fail.
+        missing = dict(base)
+        del missing[f"{pkg}/{notice_rel}"]
+        make_tar(corrupt_tar, missing)
+        missing_errs = verify_archive_against_manifest(corrupt_tar, manifest)
+        assert any("missing or empty" in e and notice_rel in e for e in missing_errs), (
+            f"expected missing member error, got: {missing_errs}"
+        )
 
 
 def check_repo_inventory() -> tuple[list[str], set[str]]:
@@ -253,31 +347,89 @@ def find_upstream_license_files(repo_dir: pathlib.Path) -> list[pathlib.Path]:
     return found
 
 
-def linked_components(csv_components: set[str]) -> tuple[list[tuple[str, str, pathlib.Path, list[pathlib.Path]]], list[str], list[str]]:
+def first_existing(base: pathlib.Path, candidates: tuple[str, ...]) -> pathlib.Path | None:
+    for rel in candidates:
+        p = base / rel
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    return None
+
+
+def build_manifest(
+    csv_components: set[str],
+) -> tuple[list[tuple[str, pathlib.Path, str]], int, list[str], list[str]]:
+    """Query Bazel once and return (entries, component_count, fallbacks, errors).
+
+    Each entry is (archive_rel, src_path, sha256) covering root license files,
+    SPDX license texts, and verbatim upstream license/notice files for every
+    linked crate, protobuf, and statically linked toolchain runtime.
+    """
     errors: list[str] = []
     outbase = pathlib.Path(
         subprocess.check_output(["bazel", "info", "output_base"], cwd=root, text=True).strip()
     )
+    dep_key = "@@rules_rs++rules_rust+rules_rust//rust/private:providers.bzl%DepInfo"
     expr = (
-        '"\\n".join('
-        '[c.dep.owner.workspace_name for c in providers(target)["@@rules_rs++rules_rust+rules_rust//rust/private:providers.bzl%DepInfo"].direct_crates.to_list() if c.dep.owner and c.dep.owner.workspace_name] + '
-        '[c.owner.workspace_name for c in providers(target)["@@rules_rs++rules_rust+rules_rust//rust/private:providers.bzl%DepInfo"].transitive_crates.to_list() if c.owner and c.owner.workspace_name]'
-        ')'
+        f'("CRATES:" + ",".join(sorted({{c.dep.owner.workspace_name: True for c in providers(target)["{dep_key}"].direct_crates.to_list() if c.dep.owner and c.dep.owner.workspace_name}}.keys()) + '
+        f'sorted({{c.owner.workspace_name: True for c in providers(target)["{dep_key}"].transitive_crates.to_list() if c.owner and c.owner.workspace_name}}.keys()))) '
+        f'if str(target.label) == "@@//rust/conduit:conduit" and providers(target) and "{dep_key}" in providers(target) else '
+        '("RUST_REPO:" + target.label.workspace_name if target.label.workspace_name.startswith("rules_rs++toolchains+rustc_") else '
+        '("LLVM_REPO:" + ",".join(sorted({f.owner.workspace_name: True for f in providers(target)["ToolchainInfo"].cc.all_files.to_list() if f.owner and "llvm-project" in f.owner.workspace_name}.keys())) '
+        'if providers(target) and "ToolchainInfo" in providers(target) and hasattr(providers(target)["ToolchainInfo"], "cc") else ""))'
     )
     raw = subprocess.check_output(
-        ["bazel", "cquery", "-c", "opt", "--output=starlark", f"--starlark:expr={expr}", "//rust/conduit:conduit"],
+        [
+            "bazel",
+            "cquery",
+            "-c",
+            "opt",
+            "--output=starlark",
+            f"--starlark:expr={expr}",
+            "deps(//rust/conduit:conduit, 2)",
+        ],
         cwd=root,
         text=True,
     )
-    repos = sorted({line.strip() for line in raw.splitlines() if line.strip()})
-    if not repos:
+
+    crate_repos: set[str] = set()
+    rust_repos: set[str] = set()
+    llvm_repos: set[str] = set()
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("CRATES:"):
+            crate_repos.update(r for r in line[len("CRATES:"):].split(",") if r)
+        elif line.startswith("RUST_REPO:"):
+            repo = line[len("RUST_REPO:"):]
+            if repo:
+                rust_repos.add(repo)
+        elif line.startswith("LLVM_REPO:"):
+            llvm_repos.update(r for r in line[len("LLVM_REPO:"):].split(",") if r)
+
+    if not crate_repos:
         errors.append("bazel cquery returned no linked external components for //rust/conduit:conduit")
-        return [], [], errors
+    if len(rust_repos) != 1:
+        errors.append(
+            f"expected 1 Rust toolchain repo from bazel cquery, found {len(rust_repos)}: {sorted(rust_repos)}"
+        )
+    if len(llvm_repos) != 1:
+        errors.append(
+            f"expected 1 LLVM toolchain repo from bazel cquery, found {len(llvm_repos)}: {sorted(llvm_repos)}"
+        )
+    if errors:
+        return [], 0, [], errors
 
     ext = outbase / "external"
-    items: list[tuple[str, str, pathlib.Path, list[pathlib.Path]]] = []
+    by_rel: dict[str, pathlib.Path] = {}
     fallbacks: list[str] = []
-    for repo in repos:
+    component_count = 0
+
+    for req in ("LICENSE", "NOTICE", "LICENSE-3rdparty.csv"):
+        by_rel[req] = root / req
+    for spdx in allowed:
+        fname = lic_filename(spdx)
+        by_rel[f"licenses/{fname}"] = root / "licenses" / fname
+
+    for repo in sorted(crate_repos):
         repo_dir = ext / repo
         if not repo_dir.is_dir():
             errors.append(f"linked external repo directory missing: {repo_dir}")
@@ -300,86 +452,147 @@ def linked_components(csv_components: set[str]) -> tuple[list[tuple[str, str, pa
                     f"linked component '{dir_name}' ({repo}) has no upstream license/notice file "
                     "and is not listed in NO_UPSTREAM_LICENSE_CRATES"
                 )
-        items.append((comp_name, dir_name, repo_dir, files))
+        for src in files:
+            rel = src.relative_to(repo_dir).as_posix()
+            by_rel[f"licenses/third_party/{dir_name}/{rel}"] = src
+        component_count += 1
 
-    return items, sorted(fallbacks), errors
+    # Statically linked Rust standard library & compiler_builtins from the pinned rustc repo.
+    rust_repo = next(iter(rust_repos))
+    rust_dir = ext / rust_repo
+    vm = RUST_TC_VER_RE.search(rust_repo)
+    rust_dir_name = f"rust-std-{vm.group(1)}.{vm.group(2)}.{vm.group(3)}" if vm else "rust-std"
+    if "rust-std" not in csv_components:
+        errors.append("linked toolchain runtime 'rust-std' missing from LICENSE-3rdparty.csv")
+    rust_doc = rust_dir / "share/doc/rust"
+    rust_required = [
+        ("COPYRIGHT", ("COPYRIGHT-library.html", "COPYRIGHT")),
+        ("LICENSE-APACHE", ("licenses/Apache-2.0.txt", "LICENSE-APACHE")),
+        ("LICENSE-MIT", ("licenses/MIT.txt", "LICENSE-MIT")),
+    ]
+    for label, candidates in rust_required:
+        src = first_existing(rust_doc, candidates) or first_existing(rust_dir, candidates)
+        if src is None:
+            errors.append(
+                f"Rust toolchain repo '{rust_repo}' missing {label} (checked {candidates})"
+            )
+        else:
+            rel = (
+                src.relative_to(rust_doc).as_posix()
+                if src.is_relative_to(rust_doc)
+                else src.relative_to(rust_dir).as_posix()
+            )
+            by_rel[f"licenses/third_party/{rust_dir_name}/{rel}"] = src
+    component_count += 1
+
+    # Statically linked LLVM runtimes (compiler-rt builtins/crt + libunwind) from llvm-project.
+    llvm_repo = next(iter(llvm_repos))
+    llvm_dir = ext / llvm_repo
+    llvm_runtimes = [
+        ("llvm-compiler-rt", ("compiler-rt/LICENSE.TXT", "compiler-rt/CREDITS.TXT")),
+        ("llvm-libunwind", ("libunwind/LICENSE.TXT",)),
+    ]
+    for comp_name, rel_paths in llvm_runtimes:
+        if comp_name not in csv_components:
+            errors.append(f"linked toolchain runtime '{comp_name}' missing from LICENSE-3rdparty.csv")
+        for rel in rel_paths:
+            src = llvm_dir / rel
+            if not src.is_file() or src.stat().st_size == 0:
+                errors.append(f"LLVM toolchain repo '{llvm_repo}' missing required file: {rel}")
+            else:
+                by_rel[f"licenses/third_party/{comp_name}/{src.name}"] = src
+        component_count += 1
+
+    if errors:
+        return [], component_count, sorted(fallbacks), errors
+
+    entries = [(rel, src, sha256_file(src)) for rel, src in sorted(by_rel.items())]
+    return entries, component_count, sorted(fallbacks), errors
+
+
+def write_manifest(path: pathlib.Path, entries: list[tuple[str, pathlib.Path, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{digest}\t{rel}\n" for rel, _, digest in entries]
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def read_manifest(path: pathlib.Path) -> list[tuple[str, str]]:
+    manifest: list[tuple[str, str]] = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not raw.strip():
+            continue
+        parts = raw.split("\t", 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]) or not parts[1]:
+            raise ValueError(f"{path}:{lineno}: malformed manifest line")
+        manifest.append((parts[1], parts[0]))
+    return manifest
 
 
 run_self_tests()
 if mode == "--self-test":
-    print("OK: SPDX parser self-tests passed.")
+    print("OK: SPDX parser and archive verification self-tests passed.")
     sys.exit(0)
 
 errors, csv_components = check_repo_inventory()
 
-if mode == "--collect-third-party":
-    if not mode_arg:
-        print("ERROR: --collect-third-party requires a destination directory", file=sys.stderr)
+if mode == "--collect-licenses":
+    if len(args) != 3:
+        print("ERROR: usage: --collect-licenses <stage_dir> <manifest_path>", file=sys.stderr)
         sys.exit(2)
-    items, fallbacks, comp_errors = linked_components(csv_components)
+    stage_dir = pathlib.Path(args[1])
+    manifest_path = pathlib.Path(args[2])
+    entries, comp_count, fallbacks, comp_errors = build_manifest(csv_components)
     errors.extend(comp_errors)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
-    dest_root = pathlib.Path(mode_arg) / "third_party"
-    if dest_root.exists():
-        shutil.rmtree(dest_root)
-    dest_root.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for _, dir_name, repo_dir, files in items:
-        for src in files:
-            rel = src.relative_to(repo_dir)
-            dst = dest_root / dir_name / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            copied += 1
+    tp_root = stage_dir / "licenses" / "third_party"
+    if tp_root.exists():
+        shutil.rmtree(tp_root)
+    for rel, src, _ in entries:
+        dst = stage_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    write_manifest(manifest_path, entries)
+    tp_files = sum(1 for rel, _, _ in entries if rel.startswith("licenses/third_party/"))
     print(
-        f"OK: collected {copied} upstream license/notice files across {len(items)} linked components "
-        f"(generic-template fallback: {', '.join(fallbacks) if fallbacks else 'none'})."
+        f"OK: collected {len(entries)} license files ({tp_files} upstream files across "
+        f"{comp_count} linked components; generic-template fallback: "
+        f"{', '.join(fallbacks) if fallbacks else 'none'}) and wrote {manifest_path}."
     )
     sys.exit(0)
 
 if mode == "--verify-archive":
-    if not mode_arg:
-        print("ERROR: --verify-archive requires a tarball path", file=sys.stderr)
+    if len(args) not in (2, 3):
+        print("ERROR: usage: --verify-archive <archive.tar.gz> [manifest_path]", file=sys.stderr)
         sys.exit(2)
-    archive_path = pathlib.Path(mode_arg)
+    archive_path = pathlib.Path(args[1])
     if not archive_path.is_file():
         print(f"ERROR: archive not found: {archive_path}", file=sys.stderr)
         sys.exit(1)
-    items, fallbacks, comp_errors = linked_components(csv_components)
-    errors.extend(comp_errors)
+    if len(args) == 3:
+        manifest_path = pathlib.Path(args[2])
+        if not manifest_path.is_file():
+            print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            manifest = read_manifest(manifest_path)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        entries, _, _, comp_errors = build_manifest(csv_components)
+        errors.extend(comp_errors)
+        manifest = [(rel, digest) for rel, _, digest in entries]
 
-    pkg = archive_path.name.removesuffix(".tar.gz")
-    with tarfile.open(archive_path, "r:gz") as tf:
-        members = {m.name: m for m in tf.getmembers() if m.isfile()}
-
-    def require_member(rel: str) -> None:
-        full = f"{pkg}/{rel}"
-        mem = members.get(full)
-        if mem is None or mem.size == 0:
-            errors.append(f"archive {archive_path.name} missing or empty member: {full}")
-
-    for req in ("conduit", "LICENSE", "NOTICE", "LICENSE-3rdparty.csv"):
-        require_member(req)
-    for spdx in allowed:
-        require_member(f"licenses/{lic_filename(spdx)}")
-    for _, dir_name, repo_dir, files in items:
-        for src in files:
-            rel = src.relative_to(repo_dir).as_posix()
-            require_member(f"licenses/third_party/{dir_name}/{rel}")
-
+    if not errors:
+        errors.extend(verify_archive_against_manifest(archive_path, manifest))
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
-    total_files = sum(len(f) for _, _, _, f in items)
-    print(
-        f"OK: verified {archive_path.name} ({len(allowed)} SPDX texts, {total_files} upstream files "
-        f"across {len(items)} linked components; generic-template fallback: "
-        f"{', '.join(fallbacks) if fallbacks else 'none'})."
-    )
+    print(f"OK: verified {archive_path.name} ({len(manifest)} manifest files matched by sha256).")
     sys.exit(0)
 
 if mode:

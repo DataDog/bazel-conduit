@@ -144,17 +144,16 @@ jobs:
 
           pkg="conduit-${version}-${PLATFORM}"
           stage="stage/${pkg}"
-          mkdir -p "$stage/licenses" out
+          manifest="stage/license-manifest.tsv"
+          mkdir -p "$stage" out
 
           cp -L bazel-bin/rust/conduit/conduit "$stage/conduit"
           chmod 0755 "$stage/conduit"
-          cp LICENSE NOTICE LICENSE-3rdparty.csv "$stage/"
-          cp licenses/*.txt "$stage/licenses/"
-          ./scripts/check_licenses.sh --collect-third-party "$stage/licenses"
+          ./scripts/check_licenses.sh --collect-licenses "$stage" "$manifest"
 
           archive="out/${pkg}.tar.gz"
           tar -C stage -czf "$archive" "$pkg"
-          ./scripts/check_licenses.sh --verify-archive "$archive"
+          ./scripts/check_licenses.sh --verify-archive "$archive" "$manifest"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
