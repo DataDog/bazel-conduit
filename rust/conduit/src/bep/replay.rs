@@ -92,4 +92,13 @@ mod tests {
         bytes.truncate(bytes.len() - 1);
         assert!(replay(bytes.as_slice(), &mut EventRouter::new()).is_err());
     }
+
+    #[test]
+    fn truncated_varint_prefix_is_an_error() {
+        let mut bytes = encode(&[started()]);
+        bytes.push(0x80);
+        let err = replay(bytes.as_slice(), &mut EventRouter::new()).unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 }

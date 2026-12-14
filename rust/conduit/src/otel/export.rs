@@ -14,7 +14,7 @@ use otlp_proto::opentelemetry::proto as otlp;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
@@ -23,9 +23,11 @@ use crate::logging::safe;
 /// Default max records per OTLP export RPC. Sized below gRPC's 4 MiB default
 /// receive limit so conduit works against off-the-shelf receivers.
 pub const DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE: usize = 512;
-/// Log records are up to 64 KiB each, so log batches are also bounded by size,
-/// with headroom under the same 4 MiB limit.
+/// Log records are up to 64 KiB each and spans with exec-log attributes can be
+/// multiple KiB each, so batches are also bounded by byte size with headroom
+/// under gRPC's 4 MiB default receive limit.
 const MAX_LOG_BATCH_BYTES: usize = 3 << 20;
+const MAX_SPAN_BATCH_BYTES: usize = MAX_LOG_BATCH_BYTES;
 
 const QUEUE_SIZE: usize = 65_536;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
@@ -54,6 +56,8 @@ struct Stats {
     submitted_logs: AtomicU64,
     exported_spans: AtomicU64,
     exported_logs: AtomicU64,
+    queue_full_drops: AtomicU64,
+    queue_full_warned: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -69,7 +73,23 @@ impl Queue {
             Item::Log(_) => &self.stats.submitted_logs,
         };
         submitted.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.try_send(item);
+        match self.tx.try_send(item) {
+            Ok(()) => {
+                if self.stats.queue_full_warned.load(Ordering::Relaxed) {
+                    self.stats.queue_full_warned.store(false, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.stats.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+                if !self.stats.queue_full_warned.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        capacity = QUEUE_SIZE,
+                        "Exporter queue full; dropping telemetry until exporter catches up"
+                    );
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 }
 
@@ -123,32 +143,50 @@ impl Exporter {
         Logger::new(Sink::export(self.queue.clone()))
     }
 
-    /// Exports everything queued so far, giving up after [`SHUTDOWN_TIMEOUT`].
-    /// Later records are dropped.
+    /// Exports everything queued so far, giving up if no records are exported
+    /// for [`SHUTDOWN_TIMEOUT`]. Later records are dropped.
     pub async fn shutdown(self) -> ExportCounts {
+        self.shutdown_with_idle_timeout(SHUTDOWN_TIMEOUT).await
+    }
+
+    async fn shutdown_with_idle_timeout(self, idle_timeout: Duration) -> ExportCounts {
         let _ = self.stop.send(());
         let mut task = self.task;
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut task)
-            .await
-            .is_err()
-        {
-            warn!("Exporter did not drain within {SHUTDOWN_TIMEOUT:?}");
-            task.abort();
-            let _ = task.await;
+        let progress = |s: &Stats| {
+            s.exported_spans.load(Ordering::Relaxed) + s.exported_logs.load(Ordering::Relaxed)
+        };
+        let mut last = progress(&self.queue.stats);
+        loop {
+            match tokio::time::timeout(idle_timeout, &mut task).await {
+                Ok(_) => break,
+                Err(_) => {
+                    let now = progress(&self.queue.stats);
+                    if now > last {
+                        last = now;
+                        continue;
+                    }
+                    warn!("Exporter did not make progress within {idle_timeout:?}");
+                    task.abort();
+                    let _ = task.await;
+                    break;
+                }
+            }
         }
         let s = &self.queue.stats;
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let queue_full_drops = load(&s.queue_full_drops);
         let counts = ExportCounts {
             exported_spans: load(&s.exported_spans),
-            dropped_spans: load(&s.submitted_spans) - load(&s.exported_spans),
+            dropped_spans: load(&s.submitted_spans).saturating_sub(load(&s.exported_spans)),
             exported_logs: load(&s.exported_logs),
-            dropped_logs: load(&s.submitted_logs) - load(&s.exported_logs),
+            dropped_logs: load(&s.submitted_logs).saturating_sub(load(&s.exported_logs)),
         };
         info!(
             exported_spans = counts.exported_spans,
             exported_logs = counts.exported_logs,
             dropped_spans = counts.dropped_spans,
             dropped_logs = counts.dropped_logs,
+            queue_full_drops,
             "Exporter stopped"
         );
         counts
@@ -206,8 +244,18 @@ async fn flush(
     batch_size: usize,
     stats: &Stats,
 ) {
+    let max_bytes = match backend {
+        Backend::Stdout => usize::MAX,
+        Backend::Otlp(_) => MAX_SPAN_BATCH_BYTES,
+    };
     while !spans.is_empty() {
-        let batch: Vec<SpanData> = spans.drain(..spans.len().min(batch_size)).collect();
+        let n = span_batch_len(spans, batch_size, max_bytes);
+        if n == 0 {
+            warn!(bytes = span_size(&spans[0]), "Dropping span over the export size limit");
+            spans.remove(0);
+            continue;
+        }
+        let batch: Vec<SpanData> = spans.drain(..n).collect();
         let exported = match backend {
             Backend::Stdout => {
                 if write_line(&spans_json(&batch)) {
@@ -220,10 +268,6 @@ async fn flush(
         };
         stats.exported_spans.fetch_add(exported, Ordering::Relaxed);
     }
-    let max_bytes = match backend {
-        Backend::Stdout => usize::MAX,
-        Backend::Otlp(_) => MAX_LOG_BATCH_BYTES,
-    };
     while !logs.is_empty() {
         let n = log_batch_len(logs, batch_size, max_bytes);
         if n == 0 {
@@ -246,30 +290,64 @@ async fn flush(
     }
 }
 
-/// Leading `logs` that fit one request: at most `batch_size` and an estimated
-/// `max_bytes`. 0 when the first record alone is over it; a retry of that
+/// Leading items that fit one request: at most `batch_size` and an estimated
+/// `max_bytes`. 0 when the first item alone is over it; a retry of that
 /// request would fail the same way.
-fn log_batch_len(logs: &[LogData], batch_size: usize, max_bytes: usize) -> usize {
+fn batch_len<T>(items: &[T], batch_size: usize, max_bytes: usize, size: fn(&T) -> usize) -> usize {
     let mut bytes = 0usize;
-    logs.iter()
+    items
+        .iter()
         .take(batch_size)
-        .take_while(|l| {
-            bytes = bytes.saturating_add(log_size(l));
+        .take_while(|item| {
+            bytes = bytes.saturating_add(size(item));
             bytes <= max_bytes
         })
         .count()
 }
 
-/// Upper bound of the encoded record; the per-attribute allowance covers the
-/// nested KeyValue/AnyValue tags and length prefixes and a fixed64 double.
+fn span_batch_len(spans: &[SpanData], batch_size: usize, max_bytes: usize) -> usize {
+    batch_len(spans, batch_size, max_bytes, span_size)
+}
+
+fn log_batch_len(logs: &[LogData], batch_size: usize, max_bytes: usize) -> usize {
+    batch_len(logs, batch_size, max_bytes, log_size)
+}
+
+/// Upper bound of an encoded attribute; the allowance covers nested
+/// KeyValue/AnyValue tags, length prefixes, and scalar payloads.
+fn attr_size(kv: &KeyValue) -> usize {
+    const ATTRIBUTE_OVERHEAD: usize = 32;
+    let val_len = match &kv.value {
+        Value::String(s) => s.len(),
+        Value::Bool(_) => 1,
+        Value::I64(_) => 10,
+        Value::F64(_) => 8,
+    };
+    kv.key.len() + val_len + ATTRIBUTE_OVERHEAD
+}
+
+fn span_size(s: &SpanData) -> usize {
+    const SPAN_OVERHEAD: usize = 128;
+    const EVENT_OVERHEAD: usize = 64;
+    let attrs: usize = s.attributes.iter().map(attr_size).sum();
+    let events: usize = s
+        .events
+        .iter()
+        .map(|e| {
+            let ea: usize = e.attributes.iter().map(attr_size).sum();
+            e.name.len() + ea + EVENT_OVERHEAD
+        })
+        .sum();
+    let status_len = match &s.status {
+        Status::Error { description } => description.len(),
+        _ => 0,
+    };
+    s.name.len() + status_len + attrs + events + SPAN_OVERHEAD
+}
+
 fn log_size(l: &LogData) -> usize {
     const RECORD_OVERHEAD: usize = 128;
-    const ATTRIBUTE_OVERHEAD: usize = 32;
-    let attrs: usize = l
-        .attributes
-        .iter()
-        .map(|kv| kv.key.len() + kv.value.to_string().len() + ATTRIBUTE_OVERHEAD)
-        .sum();
+    let attrs: usize = l.attributes.iter().map(attr_size).sum();
     l.body.len() + attrs + RECORD_OVERHEAD
 }
 
@@ -872,5 +950,154 @@ mod tests {
         let counts = exporter.shutdown().await;
         assert!(started.elapsed() < SHUTDOWN_TIMEOUT + Duration::from_secs(1));
         assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn span_batches_fit_the_receiver_message_limit() {
+        use otlp::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+        use otlp::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountRpcs(Arc<AtomicUsize>);
+        #[tonic::async_trait]
+        impl TraceService for CountRpcs {
+            async fn export(
+                &self,
+                _: tonic::Request<ExportTraceServiceRequest>,
+            ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+            }
+        }
+
+        let rpcs = Arc::new(AtomicUsize::new(0));
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(CountRpcs(rpcs.clone())))
+                .serve(addr),
+        );
+        let config = ExportConfig::Otlp {
+            endpoint: format!("http://{addr}"),
+            max_export_batch_size: DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+        };
+        let exporter = Exporter::start(&config).unwrap().unwrap();
+        let tracer = exporter.tracer();
+
+        // Single oversized span is dropped before hitting the 4 MiB gRPC limit.
+        let mut huge = tracer.build_with_context(tracer.span_builder("huge"), &Context::new());
+        huge.set_attribute(KeyValue::new("payload", "x".repeat(5 << 20)));
+        huge.end();
+
+        // 512 spans * 8 KiB > 4 MiB if sent in one RPC; must split under MAX_SPAN_BATCH_BYTES.
+        let payload = "y".repeat(8 << 10);
+        for _ in 0..DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE {
+            let mut s = tracer.build_with_context(tracer.span_builder("s"), &Context::new());
+            s.set_attribute(KeyValue::new("cmd", payload.clone()));
+            s.end();
+        }
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(
+            (counts.exported_spans, counts.dropped_spans),
+            (DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE as u64, 1)
+        );
+        assert!(rpcs.load(Ordering::Relaxed) >= 2, "expected multiple span RPCs");
+    }
+
+    #[test]
+    fn stdout_span_batches_have_no_size_limit() {
+        let (sink, spans) = Sink::memory();
+        let tracer = Tracer::new(sink);
+        let mut big = tracer.build_with_context(tracer.span_builder("big"), &Context::new());
+        big.set_attribute(KeyValue::new("payload", "x".repeat(5 << 20)));
+        big.end();
+        let one = spans.snapshot();
+        assert_eq!(span_batch_len(&one, 512, MAX_SPAN_BATCH_BYTES), 0);
+        let two = vec![one[0].clone(), one[0].clone()];
+        assert_eq!(span_batch_len(&two, 512, usize::MAX), 2);
+    }
+
+    #[test]
+    fn queue_overflow_counts_drops_and_warns_once_per_burst() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let stats = Arc::new(Stats::default());
+        let queue = Queue {
+            tx,
+            stats: stats.clone(),
+        };
+        let tracer = Tracer::new(Sink::export(queue));
+
+        let capture = crate::logging::LogCapture::start();
+        for _ in 0..5 {
+            tracer
+                .build_with_context(tracer.span_builder("s"), &Context::new())
+                .end();
+        }
+        assert_eq!(stats.submitted_spans.load(Ordering::Relaxed), 5);
+        assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 3);
+        let first_warnings = capture
+            .output()
+            .matches("Exporter queue full")
+            .count();
+        assert_eq!(first_warnings, 1);
+
+        // Drain one item, enqueue one success (clears burst flag), then overflow again.
+        let _ = rx.try_recv().unwrap();
+        tracer
+            .build_with_context(tracer.span_builder("ok"), &Context::new())
+            .end();
+        tracer
+            .build_with_context(tracer.span_builder("drop2"), &Context::new())
+            .end();
+        assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 4);
+        assert_eq!(capture.output().matches("Exporter queue full").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_multi_batch_backlog_while_making_progress() {
+        use otlp::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+        use otlp::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+
+        struct SlowAccept;
+        #[tonic::async_trait]
+        impl TraceService for SlowAccept {
+            async fn export(
+                &self,
+                _: tonic::Request<ExportTraceServiceRequest>,
+            ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+            }
+        }
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(SlowAccept))
+                .serve(addr),
+        );
+        let config = ExportConfig::Otlp {
+            endpoint: format!("http://{addr}"),
+            max_export_batch_size: 2,
+        };
+        let exporter = Exporter::start(&config).unwrap().unwrap();
+        let tracer = exporter.tracer();
+        // 10 spans / batch_size 2 = 5 batches * 60ms = ~300ms > 150ms idle timeout.
+        for _ in 0..10 {
+            tracer
+                .build_with_context(tracer.span_builder("s"), &Context::new())
+                .end();
+        }
+        let counts = exporter
+            .shutdown_with_idle_timeout(Duration::from_millis(150))
+            .await;
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (10, 0));
     }
 }

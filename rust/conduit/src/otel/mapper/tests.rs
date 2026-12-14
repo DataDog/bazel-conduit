@@ -3043,3 +3043,48 @@ fn exec_log_spawn_fields_are_logged_escaped() {
     assert!(capture.output().contains("no parent context"), "{}", capture.output());
     capture.assert_escaped();
 }
+
+#[test]
+fn action_span_cache_stays_empty_without_compact_streaming() {
+    let (mut mapper, collector) = mapper_with_collector();
+    assert!(!mapper.compact_streaming_active);
+    mapper.on_action_completed(action_event_for(
+        "//pkg:foo",
+        "CppCompile",
+        "bazel-out/foo.o",
+    ));
+    assert!(mapper.action_span_cache.is_empty());
+    assert!(mapper.open_actions_by_target.is_empty());
+    mapper.finish();
+    assert!(find_span(&collector.snapshot(), |s| s.name == "action CppCompile //pkg:foo").is_some());
+}
+
+#[test]
+fn flushing_pending_spawn_clears_all_its_aliases() {
+    let (mut mapper, _collector) = mapper_with_collector();
+    mapper.compact_streaming_active = true;
+
+    let mut spawn =
+        spawn_exec_with_metrics("//pkg:gen", "Genrule", "bazel-out/a.h", "local", false);
+    spawn.listed_outputs.push("bazel-out/b.cc".into());
+    spawn.listed_outputs.push("bazel-out/c.o".into());
+    mapper.on_compact_spawn(spawn);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 2);
+
+    // Match via primary key: secondary aliases must also be removed.
+    mapper.on_action_completed(action_event_for("//pkg:gen", "Genrule", "bazel-out/a.h"));
+    assert!(mapper.pending_spawns.is_empty());
+    assert!(mapper.pending_spawn_aliases.is_empty());
+
+    // Match via an alias key: remaining sibling aliases must also be removed.
+    let mut spawn2 =
+        spawn_exec_with_metrics("//pkg:gen2", "Genrule", "bazel-out/x.h", "local", false);
+    spawn2.listed_outputs.push("bazel-out/y.cc".into());
+    spawn2.listed_outputs.push("bazel-out/z.o".into());
+    mapper.on_compact_spawn(spawn2);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 2);
+
+    mapper.on_action_completed(action_event_for("//pkg:gen2", "Genrule", "bazel-out/y.cc"));
+    assert!(mapper.pending_spawns.is_empty());
+    assert!(mapper.pending_spawn_aliases.is_empty());
+}

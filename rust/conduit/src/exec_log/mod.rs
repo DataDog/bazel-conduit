@@ -68,18 +68,28 @@ pub fn read_message_len<R: Read>(r: &mut R, max_bytes: usize) -> std::io::Result
 }
 
 /// Read an unsigned LEB128 varint (protobuf wire format). `Ok(None)` on a
-/// clean EOF at a message boundary. Truncated mid-varint reads return the
-/// bytes accumulated so far, which the message-len wrapper then rejects
-/// either via the cap or via the subsequent `read_exact` failing.
+/// clean EOF at a message boundary; EOF mid-varint returns `UnexpectedEof`.
 fn read_varint<R: Read>(r: &mut R) -> std::io::Result<Option<u64>> {
     let mut buf = [0u8; 1];
     let mut n: u64 = 0;
     let mut shift: u32 = 0;
     loop {
         if r.read(&mut buf)? == 0 {
-            return Ok(if shift == 0 { None } else { Some(n) });
+            if shift == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated varint",
+            ));
         }
         let b = buf[0];
+        if shift == 63 && b > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "varint overflow",
+            ));
+        }
         n |= u64::from(b & 0x7F) << shift;
         shift += 7;
         if (b & 0x80) == 0 {
@@ -398,5 +408,33 @@ fn extract_timing(s: &SpawnExec) -> (Option<i64>, Option<i64>) {
         (start, end)
     } else {
         (None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_varint_returns_none_on_clean_eof() {
+        let mut empty: &[u8] = &[];
+        assert_eq!(read_varint(&mut empty).unwrap(), None);
+    }
+
+    #[test]
+    fn read_varint_rejects_truncated_mid_varint_eof() {
+        for bytes in [&[0x80u8][..], &[0x80, 0x80][..], &[0x81][..]] {
+            let mut cursor = bytes;
+            let err = read_message_len(&mut cursor, 1024).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn read_varint_rejects_tenth_byte_overflow() {
+        let bytes = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut cursor = &bytes[..];
+        let err = read_varint(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

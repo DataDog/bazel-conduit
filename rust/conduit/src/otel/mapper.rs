@@ -366,12 +366,10 @@ pub struct OtelMapper {
     /// clients. Unset, each trace's own workspace directory is its boundary.
     workspace_root: Option<PathBuf>,
 
-    /// Action spans, keyed by (target_label, mnemonic, primary_output). When
-    /// the compact exec log is enabled, entries hold a live span that stays
-    /// open until `TargetCompleted` or `finish()` forces it to end, allowing
-    /// arriving `SpawnExec` entries to backfill spawn-derived attrs onto it.
-    /// When the compact log is disabled, the span is ended immediately in
-    /// `on_action_completed` and the cache entry is informational only.
+    /// Action spans, keyed by (target_label, mnemonic, primary_output). Only
+    /// populated while compact exec-log streaming is active, holding live
+    /// spans open until `finish()` so arriving `SpawnExec` entries can
+    /// backfill spawn-derived attrs onto them.
     action_span_cache: HashMap<ActionSpanKey, OpenAction>,
     /// Keys of the still-open entries above, by target label.
     open_actions_by_target: HashMap<String, Vec<ActionSpanKey>>,

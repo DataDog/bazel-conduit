@@ -25,25 +25,18 @@ use std::path::Path;
 
 use prost::Message;
 
-use spawn_proto::tools::protos::exec_log_entry::{
-    self, Directory as DirEntry, File as FileEntry, RunfilesTree, Spawn as SpawnEntry,
-    UnresolvedSymlink as SymlinkEntry,
-};
+use spawn_proto::tools::protos::exec_log_entry::{self, Spawn as SpawnEntry};
 use spawn_proto::tools::protos::{Digest, ExecLogEntry, File as ProtoFile, SpawnExec};
 
 use super::read_message_len;
 
-/// One entry from the dedup table, keyed by [`ExecLogEntry::id`]. Only the
-/// variants the spawn reconstructor reads back through `output_id` are kept;
-/// `input_set_id`, symlink-entry-set, and the invocation envelope are
-/// consumed inline because conduit doesn't materialise input listings.
+/// One entry from the dedup table, keyed by [`ExecLogEntry::id`]. Only paths
+/// read back through `output_id` are kept; digests, `input_set_id`, and
+/// symlink-entry sets are dropped because conduit only uses output paths.
 enum Stored {
-    /// A regular file or unresolved symlink: stored as a [`ProtoFile`].
-    File(ProtoFile),
-    /// A directory entry, paired with the per-file paths it expands to.
-    Dir(DirEntry, Vec<ProtoFile>),
-    /// A runfiles tree -- conduit only uses its top-level path.
-    RunfilesTree(RunfilesTree),
+    File(String),
+    Dir(String, Vec<String>),
+    RunfilesTree(String),
 }
 
 impl Stored {
@@ -51,9 +44,7 @@ impl Stored {
     /// trees this is the tree root, not the contained files.
     fn primary_path(&self) -> &str {
         match self {
-            Stored::File(f) => &f.path,
-            Stored::Dir(d, _) => &d.path,
-            Stored::RunfilesTree(t) => &t.path,
+            Stored::File(path) | Stored::Dir(path, _) | Stored::RunfilesTree(path) => path,
         }
     }
 }
@@ -156,21 +147,20 @@ impl State {
                 Ok(None)
             }
             exec_log_entry::Type::File(f) => {
-                self.put(id, Stored::File(self.convert_file(f, None)));
+                self.put(id, Stored::File(f.path));
                 Ok(None)
             }
             exec_log_entry::Type::Directory(d) => {
                 let files = d
                     .files
-                    .iter()
-                    .cloned()
-                    .map(|sub| self.convert_file(sub, Some(&d.path)))
+                    .into_iter()
+                    .map(|sub| format!("{}/{}", d.path, sub.path))
                     .collect();
-                self.put(id, Stored::Dir(d, files));
+                self.put(id, Stored::Dir(d.path, files));
                 Ok(None)
             }
             exec_log_entry::Type::UnresolvedSymlink(s) => {
-                self.put(id, Stored::File(symlink_to_proto_file(s)));
+                self.put(id, Stored::File(s.path));
                 Ok(None)
             }
             exec_log_entry::Type::InputSet(_) => {
@@ -180,7 +170,7 @@ impl State {
                 Ok(None)
             }
             exec_log_entry::Type::RunfilesTree(tree) => {
-                self.put(id, Stored::RunfilesTree(tree));
+                self.put(id, Stored::RunfilesTree(tree.path));
                 Ok(None)
             }
             exec_log_entry::Type::SymlinkEntrySet(_) => {
@@ -201,24 +191,6 @@ impl State {
         }
     }
 
-    fn convert_file(&self, entry: FileEntry, dir_path: Option<&str>) -> ProtoFile {
-        let path = match dir_path {
-            Some(parent) => format!("{parent}/{}", entry.path),
-            None => entry.path,
-        };
-        let digest = entry.digest.map(|d| Digest {
-            hash: d.hash,
-            size_bytes: d.size_bytes,
-            hash_function_name: self.hash_function_name.clone(),
-        });
-        ProtoFile {
-            path,
-            symlink_target_path: String::new(),
-            digest,
-            is_tool: false,
-        }
-    }
-
     fn reconstruct_spawn(&self, entry: SpawnEntry) -> std::io::Result<SpawnExec> {
         let mut listed_outputs: Vec<String> = Vec::new();
         let mut actual_outputs: Vec<ProtoFile> = Vec::new();
@@ -235,12 +207,18 @@ impl State {
                     })?;
                     listed_outputs.push(stored.primary_path().to_string());
                     match stored {
-                        Stored::File(f) => actual_outputs.push(f.clone()),
-                        Stored::Dir(_, files) => actual_outputs.extend(files.iter().cloned()),
-                        Stored::RunfilesTree(t) => actual_outputs.push(ProtoFile {
-                            path: t.path.clone(),
-                            ..Default::default()
-                        }),
+                        Stored::File(path) | Stored::RunfilesTree(path) => {
+                            actual_outputs.push(ProtoFile {
+                                path: path.clone(),
+                                ..Default::default()
+                            });
+                        }
+                        Stored::Dir(_, files) => {
+                            actual_outputs.extend(files.iter().map(|path| ProtoFile {
+                                path: path.clone(),
+                                ..Default::default()
+                            }));
+                        }
                     }
                 }
                 exec_log_entry::output::Type::InvalidOutputPath(p) => {
@@ -260,8 +238,8 @@ impl State {
 
         Ok(SpawnExec {
             command_args: entry.args,
-            environment_variables: entry.env_vars,
-            platform: entry.platform,
+            environment_variables: Vec::new(),
+            platform: None,
             inputs: Vec::new(),
             listed_outputs,
             remotable: entry.remotable,
@@ -281,15 +259,6 @@ impl State {
     }
 }
 
-fn symlink_to_proto_file(entry: SymlinkEntry) -> ProtoFile {
-    ProtoFile {
-        path: entry.path,
-        symlink_target_path: entry.target_path,
-        digest: None,
-        is_tool: false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +267,7 @@ mod tests {
     };
     use prost::Message;
     use spawn_proto::tools::protos::exec_log_entry::{
-        File as FileEntryProto, Invocation, Output, Type as EntryType,
+        Directory as DirEntry, File as FileEntryProto, Invocation, Output, Type as EntryType,
     };
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -536,6 +505,69 @@ mod tests {
             vec!["bazel-out/k8/bin/missing".to_string()]
         );
         assert!(spawns[0].actual_outputs.is_empty());
+    }
+
+    #[test]
+    fn omits_unused_env_platform_and_output_digests() {
+        use spawn_proto::tools::protos::{EnvironmentVariable, Platform};
+
+        let log = write_log(&[
+            entry(
+                0,
+                EntryType::Invocation(Invocation {
+                    hash_function_name: "SHA256".into(),
+                    workspace_runfiles_directory: "_main".into(),
+                    sibling_repository_layout: false,
+                    id: "inv-4".into(),
+                }),
+            ),
+            entry(
+                1,
+                EntryType::File(FileEntryProto {
+                    path: "bazel-out/k8/bin/out.o".into(),
+                    digest: Some(Digest {
+                        hash: "deadbeef".into(),
+                        size_bytes: 123,
+                        hash_function_name: String::new(),
+                    }),
+                }),
+            ),
+            entry(
+                2,
+                EntryType::Spawn(SpawnEntry {
+                    target_label: "//pkg:slim".into(),
+                    mnemonic: "CppCompile".into(),
+                    env_vars: vec![EnvironmentVariable {
+                        name: "PATH".into(),
+                        value: "/usr/bin".into(),
+                    }],
+                    platform: Some(Platform::default()),
+                    outputs: vec![Output {
+                        r#type: Some(exec_log_entry::output::Type::OutputId(1)),
+                    }],
+                    digest: Some(Digest {
+                        hash: "cafebabe".into(),
+                        size_bytes: 456,
+                        hash_function_name: String::new(),
+                    }),
+                    ..Default::default()
+                }),
+            ),
+        ]);
+
+        let spawns = read_all(
+            log.path(),
+            DEFAULT_EXECLOG_MAX_MESSAGE_BYTES,
+            DEFAULT_EXECLOG_MAX_DECOMPRESSED_BYTES,
+        )
+        .unwrap();
+        assert_eq!(spawns.len(), 1);
+        let s = &spawns[0];
+        assert!(s.environment_variables.is_empty());
+        assert!(s.platform.is_none());
+        assert_eq!(s.actual_outputs[0].path, "bazel-out/k8/bin/out.o");
+        assert!(s.actual_outputs[0].digest.is_none());
+        assert_eq!(s.digest.as_ref().unwrap().hash, "cafebabe");
     }
 }
 

@@ -266,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
             let replayed = File::open(&file)
                 .map_err(anyhow::Error::from)
                 .and_then(|f| Ok(replay(f, &mut router)?));
+            router.drain_exec_log().await;
             router.finish();
             replayed.map(|count| {
                 info!(
