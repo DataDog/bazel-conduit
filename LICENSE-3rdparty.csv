@@ -93,6 +93,7 @@ prost,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.c
 prost-build,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.com>; Lucio Franco <luciofranco14@gmail.com>; Casper Meijn <casper@meijn.net>; Tokio Contributors <team@tokio.rs>
 prost-derive,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.com>; Lucio Franco <luciofranco14@gmail.com>; Casper Meijn <casper@meijn.net>; Tokio Contributors <team@tokio.rs>
 prost-types,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.com>; Lucio Franco <luciofranco14@gmail.com>; Casper Meijn <casper@meijn.net>; Tokio Contributors <team@tokio.rs>
+protobuf,https://github.com/protocolbuffers/protobuf,BSD-3-Clause,Google Inc.
 protoc-gen-prost,https://github.com/neoeinstein/protoc-gen-prost,Apache-2.0,Marcus Griep <marcus@griep.us>
 protoc-gen-tonic,https://github.com/neoeinstein/protoc-gen-prost,Apache-2.0,Marcus Griep <marcus@griep.us>
 quote,https://github.com/dtolnay/quote,MIT OR Apache-2.0,David Tolnay <dtolnay@gmail.com>

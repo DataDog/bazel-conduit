@@ -149,31 +149,12 @@ jobs:
           cp -L bazel-bin/rust/conduit/conduit "$stage/conduit"
           chmod 0755 "$stage/conduit"
           cp LICENSE NOTICE LICENSE-3rdparty.csv "$stage/"
-          cp -R licenses/. "$stage/licenses/"
+          cp licenses/*.txt "$stage/licenses/"
+          ./scripts/check_licenses.sh --collect-third-party "$stage/licenses"
 
           archive="out/${pkg}.tar.gz"
           tar -C stage -czf "$archive" "$pkg"
-
-          echo "Archive contents ($archive):"
-          contents="$(tar -tzf "$archive")"
-          echo "$contents"
-
-          for required in \
-            "${pkg}/conduit" \
-            "${pkg}/LICENSE" \
-            "${pkg}/NOTICE" \
-            "${pkg}/LICENSE-3rdparty.csv"; do
-            if ! grep -Fxq "$required" <<<"$contents"; then
-              echo "::error::Missing '$required' in $archive"
-              exit 1
-            fi
-          done
-          while IFS= read -r lic; do
-            if ! grep -Fxq "${pkg}/${lic}" <<<"$contents"; then
-              echo "::error::Missing '${pkg}/${lic}' in $archive"
-              exit 1
-            fi
-          done < <(find licenses -type f | LC_ALL=C sort)
+          ./scripts/check_licenses.sh --verify-archive "$archive"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
