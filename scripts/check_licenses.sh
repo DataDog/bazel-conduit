@@ -5,15 +5,24 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODE="${1:-}"
 
-python3 - "${REPO_ROOT}" <<'PY'
+python3 - "${REPO_ROOT}" "${MODE}" <<'PY'
 import csv
 import pathlib
 import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
 errors: list[str] = []
+
+REQUIRED_NOTICES = {
+    "atomic-waker-LICENSE-THIRD-PARTY.txt",
+    "matchit-LICENSE.httprouter.txt",
+    "zstd-sys-LICENSE.BSD-2-Clause.txt",
+    "zstd-sys-LICENSE.BSD-3-Clause.txt",
+}
 
 for required in ("LICENSE", "NOTICE", "LICENSE-3rdparty.csv"):
     p = root / required
@@ -43,7 +52,18 @@ if licenses_dir.is_dir():
     for extra in sorted(actual_files - expected_files):
         errors.append(f"unexpected file in licenses/ not listed in deny.toml: licenses/{extra}")
 
+notices_dir = licenses_dir / "notices"
+for notice in sorted(REQUIRED_NOTICES):
+    p = notices_dir / notice
+    if not p.is_file() or p.stat().st_size == 0:
+        errors.append(f"missing or empty upstream notice file: {p.relative_to(root)}")
+if notices_dir.is_dir():
+    actual_notices = {p.name for p in notices_dir.iterdir() if p.is_file()}
+    for extra in sorted(actual_notices - REQUIRED_NOTICES):
+        errors.append(f"unexpected file in licenses/notices/: licenses/notices/{extra}")
+
 allowed_set = set(allowed)
+OPERATORS = {"OR", "AND", "WITH", "(", ")"}
 
 def tokenize(expr: str) -> list[str]:
     out: list[str] = []
@@ -61,11 +81,14 @@ def tokenize(expr: str) -> list[str]:
                 j += 1
             out.append(expr[i:j])
             i = j
-    # Merge "X WITH Y" into a single SPDX identifier.
     merged: list[str] = []
     k = 0
     while k < len(out):
-        if k + 2 < len(out) and out[k + 1] == "WITH":
+        if out[k] == "WITH":
+            raise ValueError("unexpected WITH")
+        if k + 1 < len(out) and out[k + 1] == "WITH":
+            if k + 2 >= len(out) or out[k] in OPERATORS or out[k + 2] in OPERATORS:
+                raise ValueError("malformed WITH expression")
             merged.append(f"{out[k]} WITH {out[k + 2]}")
             k += 3
         else:
@@ -73,8 +96,13 @@ def tokenize(expr: str) -> list[str]:
             k += 1
     return merged
 
-def is_satisfied(expr: str) -> bool:
-    toks = tokenize(expr)
+def is_satisfied(expr: str, allowed_ids: set[str] = allowed_set) -> bool:
+    try:
+        toks = tokenize(expr)
+    except ValueError:
+        return False
+    if not toks:
+        return False
     pos = 0
 
     def parse_or() -> bool:
@@ -98,20 +126,58 @@ def is_satisfied(expr: str) -> bool:
     def parse_atom() -> bool:
         nonlocal pos
         if pos >= len(toks):
-            return False
-        if toks[pos] == "(":
+            raise ValueError("unexpected end of expression")
+        tok = toks[pos]
+        if tok == "(":
             pos += 1
             val = parse_or()
             if pos >= len(toks) or toks[pos] != ")":
-                return False
+                raise ValueError("unclosed '('")
             pos += 1
             return val
-        tok = toks[pos]
+        if tok in OPERATORS:
+            raise ValueError(f"unexpected token '{tok}'")
         pos += 1
-        return tok in allowed_set
+        return tok in allowed_ids
 
-    res = parse_or()
+    try:
+        res = parse_or()
+    except ValueError:
+        return False
     return res and pos == len(toks)
+
+def run_self_tests() -> None:
+    valid = [
+        "MIT",
+        "MIT OR Apache-2.0",
+        "(MIT OR Apache-2.0) AND Unicode-3.0",
+        "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+        "BSD-3-Clause OR GPL-2.0-only",
+        "MIT AND BSD-3-Clause",
+    ]
+    invalid = [
+        "",
+        "GPL-3.0",
+        "MIT OR",
+        "MIT OR (BSD-3-Clause",
+        "MIT AND",
+        "OR MIT",
+        "()",
+        "MIT BSD-3-Clause",
+        "(MIT))",
+        "Apache-2.0 WITH",
+        "WITH LLVM-exception",
+        "MIT OR (Apache-2.0 AND)",
+    ]
+    for expr in valid:
+        assert is_satisfied(expr), f"expected valid expression to pass: {expr!r}"
+    for expr in invalid:
+        assert not is_satisfied(expr), f"expected invalid expression to fail: {expr!r}"
+
+run_self_tests()
+if mode == "--self-test":
+    print("OK: SPDX parser self-tests passed.")
+    sys.exit(0)
 
 csv_components: set[str] = set()
 with (root / "LICENSE-3rdparty.csv").open(newline="", encoding="utf-8") as f:
@@ -144,7 +210,7 @@ if errors:
     sys.exit(1)
 
 print(
-    f"OK: {len(allowed)} license texts verified, "
+    f"OK: {len(allowed)} license texts and {len(REQUIRED_NOTICES)} upstream notices verified, "
     f"{len(csv_components)} LICENSE-3rdparty.csv entries satisfied, "
     f"{len(lock_packages)} Cargo.lock crates accounted for."
 )
