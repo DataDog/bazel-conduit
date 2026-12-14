@@ -35,7 +35,7 @@ done
 
 if [[ -z "${CONDUIT_BIN}" || -z "${GEN_BIN}" || -z "${SINK_BIN}" ]]; then
   bazel --max_idle_secs=600 build -c opt //rust/conduit:conduit //bench:gen_stream //bench:otlp_sink >&2
-  BIN_DIR="$(bazel --max_idle_secs=600 info bazel-bin)"
+  BIN_DIR="$(bazel --max_idle_secs=600 info -c opt bazel-bin)"
   CONDUIT_BIN="${CONDUIT_BIN:-${BIN_DIR}/rust/conduit/conduit}"
   GEN_BIN="${GEN_BIN:-${BIN_DIR}/bench/gen_stream}"
   SINK_BIN="${SINK_BIN:-${BIN_DIR}/bench/otlp_sink}"
