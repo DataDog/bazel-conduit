@@ -75,8 +75,10 @@ Captured on `DataDog/datadog-agent` (`e32cf892a4f`, Bazel 9.3.3):
 
 ### Live BES Streaming (`conduit serve`)
 
+Measured with `conduit serve --listen 127.0.0.1:<port> --exec-log --trace-profile full --logs all --export otlp --otlp-endpoint http://127.0.0.1:<sink_port>` and `bazel build --bes_backend=grpc://127.0.0.1:<port> --build_event_publish_all_actions --execution_log_compact_file=<tmp>`:
+
 - `//cmd/agent:agent //comp/core/...` (330s Bazel build, 8,421 actions, 7,284 spawns): streamed 18,581 BEP events and exported **19,912 spans** (43.9 MiB OTLP) + **256 logs** with zero drops.
-- `//pkg/collector/corechecks/system/...` (7.2s Bazel build, 32 targets, 156 actions, 95 spawns): `conduit serve` used **0.105s user / 0.048s sys (1.64% avg CPU)** and **24.9 MiB peak RSS**, exporting 290 spans + 10 logs with zero drops.
+- `//pkg/collector/corechecks/system/...` (7.2s Bazel build, 32 targets, 156 actions, 95 spawns): `conduit serve` used **0.105s user + 0.048s sys = 0.153s CPU** (**2.13% avg CPU** over the 7.2s build window; **1.64% avg CPU** over the 9.3s `conduit serve` process lifetime including startup/drain) and **24.9 MiB peak RSS**, exporting 290 spans + 10 logs with zero drops.
 
 ## Synthetic Scale Sweep (1k–250k Actions)
 
@@ -84,7 +86,7 @@ Default sweep: `--cmd-bytes 2048 --spawns-per-action 1` (each action produces 1 
 
 ### Full Profile (`--exec-log --trace-profile full --logs all --export otlp`)
 
-| Workload | Baseline Wall | Fixed Wall | Baseline CPU% | Fixed CPU% | Baseline Peak RSS | Fixed Peak RSS | RSS Delta | Exported (Fixed) | Dropped / Q-Drops (Fixed) | Spans/s (Fixed) | Sink Payload |
+| Workload | Baseline Wall | Fixed Wall | Baseline Avg CPU% | Fixed Avg CPU% | Baseline Peak RSS | Fixed Peak RSS | RSS Delta | Exported (Fixed) | Dropped / Q-Drops (Fixed) | Spans/s (Fixed) | Sink Payload |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `syn-1000a` | 0.238s | 0.290s | 66.7% | 51.3% | 29.9 MiB | 27.5 MiB | -8.0% | 2,101 | 0 / 0 | 7,245 | 4.9 MiB |
 | `syn-10000a` | 1.223s | 1.095s | 117.6% | 119.4% | 142.8 MiB | 119.4 MiB | -16.4% | 21,001 | 0 / 0 | 19,179 | 49.5 MiB |
@@ -102,24 +104,24 @@ Default sweep: `--cmd-bytes 2048 --spawns-per-action 1` (each action produces 1 
 | `syn-100000a` | 0.945s / 10.3 MiB | 1,231.8 → 798.0 MiB (-35.2%) | 248 |
 | `syn-250000a` | 2.327s / 10.3 MiB | 1,339.2 → 895.4 MiB (-33.1%) | 211 (see tailer ceiling below) |
 
-## CPU & Memory Attribution
+## Wall-Clock Phase Isolation & Memory Attribution
 
-Kernel PMU counters (`perf_event_open`, `perf_event_paranoid=2`) and `ptrace` (`CapEff=0`) are disabled in the unprivileged workspace container, so attribution was measured via phase isolation and `heaptrack`.
+Kernel PMU counters (`perf_event_open`, `perf_event_paranoid=2`) and `ptrace` (`CapEff=0`) are disabled in the unprivileged workspace container, so no function-level CPU sampling profile was collected. Stage attribution below uses **wall-clock phase isolation** (comparing cumulative pipeline stages) alongside `heaptrack` heap attribution.
 
-### Phase Isolation (Post-Fix `7a3b477`)
+### Wall-Clock Phase Isolation (Post-Fix `7a3b477`)
 
 | Pipeline Stage | `dda-large` Wall | `dda-large` Peak RSS | `syn-50000a` Wall | `syn-50000a` Peak RSS |
 |---|---:|---:|---:|---:|
 | 1. BEP protobuf decode + routing (`--export none --log-level warn`) | 0.242s | 12.4 MiB | 0.486s | 10.3 MiB |
 | 2. + OTel mapping & OTLP export, no `--exec-log` (`--trace-profile full --log-level warn`) | 0.879s | 57.6 MiB | 1.499s | 53.0 MiB |
 | 3. + `--exec-log` zstd decode + deferred action span cache (`--log-level warn`) | 1.424s | 141.9 MiB | 5.431s | 477.8 MiB |
-| 4. + default `--log-level info` (per-BEP-event stderr logging) | 1.561s | 140.5 MiB | 5.607s | 476.4 MiB |
+| 4. + default `--log-level info` (selected BEP event types logged at `info`) | 1.561s | 140.5 MiB | 5.607s | 476.4 MiB |
 
-Key findings from phase isolation and `heaptrack`:
+Key findings from wall-clock phase isolation and `heaptrack`:
 
 - **Memory is dominated by `--exec-log` deferred span retention (M3)**: Without `--exec-log`, 50k actions peak at **53.0 MiB** RSS (~1.1 KiB/action). Enabling `--exec-log` raises peak RSS to **477.8 MiB** (~9.6 KiB/action) because `OtelMapper` keeps every `ActionSpan` open in `action_span_cache` until `finish()` so out-of-order `SpawnExec` entries can attach to their parent action. C4 reduced total peak RSS by **17–21%** on `full` (and up to **35%** on `lightweight`) by stripping unused digests/env/platform from `compact::State` and clearing flushed aliases.
 - **Heap allocation rate (`heaptrack` on `dda-large`, post-fix)**: 92.8 MiB peak heap (140.7 MiB RSS without `heaptrack` overhead), 5.41M allocations (~1.80M/s), 83.2 KiB residual at exit.
-- **CPU scaling**: Peak CPU stays at **1.0–1.5 cores** (one BES routing thread + one zstd tailer thread + one serial OTLP export task). Sustained end-to-end throughput is **16,000–19,000 spans/s** (~108,000 BEP events/s decode-only). Default `--log-level info` logs one stderr line per BEP event (~3–9% wall-time overhead on replay); use `--log-level warn` in high-throughput deployments.
+- **CPU scaling**: Whole-run average CPU stays at **1.0–1.5 cores** (`(user + sys) / wall`, driven by one BES routing thread, one zstd tailer thread, and one serial OTLP export task; short bursts can exceed the whole-run average). Sustained end-to-end throughput is **16,000–19,000 spans/s** (~108,000 BEP events/s decode-only). Default `--log-level info` logs selected BEP event types (`Started`, `TargetConfigured`, `TargetCompleted`, `TestResult`, `TestSummary`, `BuildFinished`) plus mapper lifecycle/test/tailer events to stderr (~3–9% wall-time overhead on replay; other BEP event types log at `trace`); use `--log-level warn` in high-throughput deployments.
 
 ## Observed Scale Ceilings
 
