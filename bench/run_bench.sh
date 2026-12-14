@@ -44,7 +44,7 @@ WORK_DIR="$(mktemp -d "${TEST_TMPDIR:-/tmp}/conduit-bench.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
 run_one() {
-  local name="$1" bep="$2" ws_root="$3" profile="$4" export_mode="$5"
+  local name="$1" bep="$2" ws_root="$3" profile="$4" export_mode="$5" expected_spans="${6:-0}"
   local sink_pid="" sink_port="" sink_out="${WORK_DIR}/sink.json" sink_err="${WORK_DIR}/sink.err"
   local conduit_err="${WORK_DIR}/conduit.err"
 
@@ -87,12 +87,12 @@ PY
   local rc wall user sys cpu_pct rss_mib
   read -r rc wall user sys cpu_pct rss_mib <<<"${metrics}"
 
-  local sink_spans=0 sink_bytes=0
+  local sink_spans=0 sink_logs=0 sink_bytes=0
   if [[ -n "${sink_pid}" ]]; then
     kill -TERM "${sink_pid}" 2>/dev/null || true
     wait "${sink_pid}" 2>/dev/null || true
     if [[ -s "${sink_out}" ]]; then
-      read -r sink_spans sink_bytes <<<"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["spans"], d["trace_bytes"])' "${sink_out}")"
+      read -r sink_spans sink_logs sink_bytes <<<"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["spans"], d["logs"], d["trace_bytes"])' "${sink_out}")"
     fi
   fi
 
@@ -119,10 +119,12 @@ print(g("exported_spans"), g("dropped_spans"), g("queue_full_drops"))
     cat "${conduit_err}" >&2
     return "${rc}"
   fi
-  if [[ "${SMOKE}" -eq 1 && "${export_mode}" == "otlp" && ( "${sink_spans}" -le 0 || "${exp_spans}" -ne "${sink_spans}" || "${drop_spans}" -ne 0 ) ]]; then
-    echo "smoke test mismatch: exported=${exp_spans} dropped=${drop_spans} sink=${sink_spans}" >&2
-    cat "${conduit_err}" >&2
-    return 1
+  if [[ "${SMOKE}" -eq 1 && "${export_mode}" == "otlp" ]]; then
+    if [[ "${sink_spans}" -le 0 || "${exp_spans}" -ne "${sink_spans}" || "${drop_spans}" -ne 0 || "${sink_logs}" -le 0 || ( "${expected_spans}" -gt 0 && "${sink_spans}" -ne "${expected_spans}" ) ]]; then
+      echo "smoke test mismatch: exported=${exp_spans} dropped=${drop_spans} sink_spans=${sink_spans} expected_spans=${expected_spans} sink_logs=${sink_logs}" >&2
+      cat "${conduit_err}" >&2
+      return 1
+    fi
   fi
 }
 
@@ -146,7 +148,8 @@ for n in ${SIZES}; do
   "${GEN_BIN}" --bep-out "${dir}/bep.bin" --exec-log-out "${dir}/exec.log.zst" \
     --workspace-dir "${dir}" --targets "${targets}" --actions "${n}" \
     --spawns-per-action "${SPAWNS_PER_ACTION}" --cmd-bytes "${CMD_BYTES}"
-  run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full otlp
+  expected_full_spans=$(( 1 + targets + n + n * SPAWNS_PER_ACTION ))
+  run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full otlp "${expected_full_spans}"
   run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full none
   if [[ "${SMOKE}" -eq 0 ]]; then
     run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" lightweight otlp
