@@ -10,6 +10,7 @@ SINK_BIN=""
 SIZES="1000 10000 50000 100000"
 CMD_BYTES=2048
 SPAWNS_PER_ACTION=1
+LOG_LINES=200
 SMOKE=0
 BEP_FILE=""
 WORKSPACE_ROOT=""
@@ -44,7 +45,7 @@ WORK_DIR="$(mktemp -d "${TEST_TMPDIR:-/tmp}/conduit-bench.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
 run_one() {
-  local name="$1" bep="$2" ws_root="$3" profile="$4" export_mode="$5" expected_spans="${6:-0}"
+  local name="$1" bep="$2" ws_root="$3" profile="$4" export_mode="$5" expected_spans="${6:-0}" expected_logs="${7:-0}"
   local sink_pid="" sink_port="" sink_out="${WORK_DIR}/sink.json" sink_err="${WORK_DIR}/sink.err"
   local conduit_err="${WORK_DIR}/conduit.err"
 
@@ -120,8 +121,8 @@ print(g("exported_spans"), g("dropped_spans"), g("queue_full_drops"))
     return "${rc}"
   fi
   if [[ "${SMOKE}" -eq 1 && "${export_mode}" == "otlp" ]]; then
-    if [[ "${sink_spans}" -le 0 || "${exp_spans}" -ne "${sink_spans}" || "${drop_spans}" -ne 0 || "${sink_logs}" -le 0 || ( "${expected_spans}" -gt 0 && "${sink_spans}" -ne "${expected_spans}" ) ]]; then
-      echo "smoke test mismatch: exported=${exp_spans} dropped=${drop_spans} sink_spans=${sink_spans} expected_spans=${expected_spans} sink_logs=${sink_logs}" >&2
+    if [[ "${sink_spans}" -le 0 || "${exp_spans}" -ne "${sink_spans}" || "${drop_spans}" -ne 0 || "${sink_logs}" -le 0 || ( "${expected_spans}" -gt 0 && "${sink_spans}" -ne "${expected_spans}" ) || ( "${expected_logs}" -gt 0 && "${sink_logs}" -ne "${expected_logs}" ) ]]; then
+      echo "smoke test mismatch: exported=${exp_spans} dropped=${drop_spans} sink_spans=${sink_spans} expected_spans=${expected_spans} sink_logs=${sink_logs} expected_logs=${expected_logs}" >&2
       cat "${conduit_err}" >&2
       return 1
     fi
@@ -147,9 +148,10 @@ for n in ${SIZES}; do
   (( targets > 2000 )) && targets=2000
   "${GEN_BIN}" --bep-out "${dir}/bep.bin" --exec-log-out "${dir}/exec.log.zst" \
     --workspace-dir "${dir}" --targets "${targets}" --actions "${n}" \
-    --spawns-per-action "${SPAWNS_PER_ACTION}" --cmd-bytes "${CMD_BYTES}"
+    --spawns-per-action "${SPAWNS_PER_ACTION}" --cmd-bytes "${CMD_BYTES}" \
+    --log-lines "${LOG_LINES}"
   expected_full_spans=$(( 1 + targets + n + n * SPAWNS_PER_ACTION ))
-  run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full otlp "${expected_full_spans}"
+  run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full otlp "${expected_full_spans}" "${LOG_LINES}"
   run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" full none
   if [[ "${SMOKE}" -eq 0 ]]; then
     run_one "syn-${n}a" "${dir}/bep.bin" "${dir}" lightweight otlp
