@@ -2079,6 +2079,176 @@ async fn exec_log_async_drain_reports_worker_panic() {
     mapper.finish();
 }
 
+#[tokio::test(start_paused = true)]
+async fn exec_log_async_drain_keeps_slow_steady_producer_past_idle_window() {
+    let capture = crate::logging::LogCapture::start();
+    let (mut mapper, collector) = mapper_with_collector();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let join = tokio::spawn(async move {
+        for i in 0..4 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.send(spawn_exec_with_metrics(
+                &format!("//pkg:t{i}"),
+                "CppCompile",
+                &format!("bazel-out/t{i}.o"),
+                "local",
+                false,
+            ))
+            .await
+            .unwrap();
+        }
+    });
+    mapper.exec_log_state = Some(ExecLogState {
+        path: PathBuf::from("slow.log"),
+        handle: crate::exec_log::tailer::TailerHandle::from_test_worker(rx, join),
+    });
+
+    assert_eq!(mapper.drain_exec_log().await, Some(Ok(())));
+    assert_eq!(mapper.compact_spawns_received, 4);
+    let logs = capture.output();
+    assert!(
+        !logs.contains("stopped before reaching EOF"),
+        "unexpected early-stop warning:\n{logs}",
+    );
+
+    mapper.finish();
+    let spans = collector.snapshot();
+    for i in 0..4 {
+        let needle = format!("t{i}");
+        assert!(
+            find_span(&spans, |s| s.name.contains("CppCompile") && s.name.contains(&needle))
+                .is_some(),
+            "missing span for //pkg:t{i}",
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exec_log_async_drain_stalled_producer_stops_at_idle_timeout_and_warns() {
+    let capture = crate::logging::LogCapture::start();
+    let (mut mapper, collector) = mapper_with_collector();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let join = tokio::spawn(async move {
+        tx.send(spawn_exec_with_metrics(
+            "//pkg:s0",
+            "CppCompile",
+            "bazel-out/s0.o",
+            "local",
+            false,
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tx.send(spawn_exec_with_metrics(
+            "//pkg:s1",
+            "CppCompile",
+            "bazel-out/s1.o",
+            "local",
+            false,
+        ))
+        .await
+        .unwrap();
+        std::future::pending::<()>().await;
+    });
+    mapper.exec_log_state = Some(ExecLogState {
+        path: PathBuf::from("stalled.log"),
+        handle: crate::exec_log::tailer::TailerHandle::from_test_worker(rx, join),
+    });
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(mapper.drain_exec_log().await, Some(Ok(())));
+    let elapsed = start.elapsed();
+
+    assert_eq!(mapper.compact_spawns_received, 2);
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(5),
+        "expected idle timeout reset after second spawn (1 s + 2 s idle + exit), took {elapsed:?}",
+    );
+    let logs = capture.output();
+    assert!(
+        logs.contains("WARN")
+            && logs.contains("stopped before reaching EOF")
+            && logs.contains("reason=\"idle_timeout\"")
+            && logs.contains("drained=2")
+            && logs.contains("spawns_received=2"),
+        "expected early-stop warning with counts and reason, got:\n{logs}",
+    );
+    mapper.finish();
+    let spans = collector.snapshot();
+    for needle in ["s0", "s1"] {
+        assert!(
+            find_span(&spans, |s| s.name.contains("CppCompile") && s.name.contains(needle))
+                .is_some(),
+            "missing partial span for //pkg:{needle}",
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exec_log_async_drain_mid_drain_stop_tightens_cap_and_marks_shutdown() {
+    let capture = crate::logging::LogCapture::start();
+    let (mut mapper, collector) = mapper_with_collector();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+    let join = tokio::spawn(async move {
+        for i in 0..20 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if tx
+                .send(spawn_exec_with_metrics(
+                    &format!("//pkg:sig{i}"),
+                    "CppCompile",
+                    &format!("bazel-out/sig{i}.o"),
+                    "local",
+                    false,
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = stop_tx.send(true);
+    });
+    mapper.exec_log_state = Some(ExecLogState {
+        path: PathBuf::from("sigterm.log"),
+        handle: crate::exec_log::tailer::TailerHandle::from_test_worker(rx, join),
+    });
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(mapper.drain_exec_log_until(&mut stop_rx).await, Some(Ok(())));
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_secs(2),
+        "expected 500 ms signal + 1 s shutdown cap + 300 ms worker exit (~1.8 s), took {elapsed:?}",
+    );
+    assert_eq!(
+        mapper.compact_spawns_received,
+        3,
+        "expected spawns at 400 ms, 800 ms, 1200 ms before the 1500 ms shutdown cap",
+    );
+    let logs = capture.output();
+    assert!(
+        logs.contains("WARN")
+            && logs.contains("stopped before reaching EOF")
+            && logs.contains("reason=\"hard_cap\""),
+        "expected hard_cap truncation warning, got:\n{logs}",
+    );
+
+    mapper.finish();
+    let spans = collector.snapshot();
+    assert_eq!(root_events(&spans), vec!["conduit.shutdown".to_string()]);
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        root.status,
+        Status::error("conduit shut down before the build finished"),
+    );
+}
+
 // =====================================================================
 // Trace profile: lightweight suppression.
 //

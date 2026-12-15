@@ -37,5 +37,6 @@ protoc-gen-tonic = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
