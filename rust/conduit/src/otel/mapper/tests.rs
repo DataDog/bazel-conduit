@@ -3134,11 +3134,11 @@ fn long_test_output_keeps_banner_and_tail() {
 fn long_test_output_with_long_label_still_matches_its_summary() {
     let label = format!("//:{}", "a".repeat(2_000));
     let (mut mapper, _) = mapper_with_logger(LogMode::Errors);
-    mapper.on_progress(None, Some(&format!("==================== Test output for {label}:\n")));
+    mapper.on_progress(None, Some(&format!("==================== Test output for {label}:\n")), None);
     for _ in 0..100 {
-        mapper.on_progress(None, Some(&"passing chatter\n".repeat(200)));
+        mapper.on_progress(None, Some(&"passing chatter\n".repeat(200)), None);
     }
-    mapper.on_progress(None, Some(TEST_OUTPUT_END));
+    mapper.on_progress(None, Some(TEST_OUTPUT_END), None);
     summarize(&mut mapper, &label, "PASSED");
     mapper.finish();
     assert_eq!(mapper.log_records, 0, "the banner survives trimming, so the summary finds it");
@@ -3156,25 +3156,25 @@ fn error_logs_drop_passing_test_output() {
     let (mut mapper, _) = mapper_with_logger(LogMode::Errors);
     for shard in ["shard 1 of 2", "shard 2 of 2"] {
         let out = format!("==================== Test output for //:ok ({shard}):\nall good\n{TEST_OUTPUT_END}");
-        mapper.on_progress(Some("INFO: From Testing //:ok:\n"), Some(&out));
+        mapper.on_progress(Some("INFO: From Testing //:ok:\n"), Some(&out), None);
     }
     summarize(&mut mapper, "//:ok", "PASSED");
     assert_eq!(mapper.log_records, 0);
 
     for shard in ["shard 1 of 2", "shard 2 of 2"] {
         let out = format!("==================== Test output for //:flaky ({shard}):\nboom\n{TEST_OUTPUT_END}");
-        mapper.on_progress(None, Some(&out));
+        mapper.on_progress(None, Some(&out), None);
     }
     assert_eq!(mapper.log_records, 0, "held until the TestSummary");
     summarize(&mut mapper, "//:flaky", "FLAKY");
     assert_eq!(mapper.log_records, 2);
 
     let late = format!("==================== Test output for //:flaky:\nboom\n{TEST_OUTPUT_END}");
-    mapper.on_progress(None, Some(&late));
+    mapper.on_progress(None, Some(&late), None);
     assert_eq!(mapper.log_records, 3, "status already known");
 
     summarize(&mut mapper, "//:flaky", "PASSED");
-    mapper.on_progress(None, Some(&late));
+    mapper.on_progress(None, Some(&late), None);
     assert_eq!(mapper.log_records, 4, "another configuration passing keeps the failure");
 
     mapper.finish();
@@ -3186,7 +3186,7 @@ fn held_test_output_is_capped() {
     let (mut mapper, collector) = mapper_with_logger(LogMode::Errors);
     for i in 0..MAX_LOG_RECORDS + 3 {
         let out = format!("==================== Test output for //:t{i}:\nboom\n{TEST_OUTPUT_END}");
-        mapper.on_progress(None, Some(&out));
+        mapper.on_progress(None, Some(&out), None);
     }
     assert_eq!(mapper.error_logs.pending_blocks, MAX_LOG_RECORDS as usize);
     summarize(&mut mapper, "//:t0", "FAILED");
@@ -3204,7 +3204,7 @@ fn held_test_output_is_capped() {
 #[test]
 fn open_error_block_is_emitted_at_finish() {
     let (mut mapper, _) = mapper_with_logger(LogMode::Errors);
-    mapper.on_progress(Some("ERROR: boom\naction output\n"), None);
+    mapper.on_progress(Some("ERROR: boom\naction output\n"), None, None);
     assert_eq!(mapper.log_records, 0, "block may continue in the next event");
     mapper.finish();
     assert_eq!(mapper.log_records, 1);
@@ -3222,7 +3222,7 @@ fn mapper_with_logger(mode: LogMode) -> (OtelMapper, MemorySpans) {
 fn log_records_are_capped_per_invocation() {
     let (mut mapper, collector) = mapper_with_logger(LogMode::Errors);
     for _ in 0..MAX_LOG_RECORDS + 3 {
-        mapper.on_progress(Some("ERROR: boom\n"), None);
+        mapper.on_progress(Some("ERROR: boom\n"), None, None);
     }
     mapper.finish();
     assert_eq!(mapper.log_records, MAX_LOG_RECORDS);
@@ -3235,16 +3235,16 @@ fn log_records_are_capped_per_invocation() {
 #[test]
 fn log_modes_all_and_none() {
     let (mut all, _) = mapper_with_logger(LogMode::All);
-    all.on_progress(Some("INFO: noise\n"), Some("stdout\n"));
-    all.on_progress(None, Some("stdout only\n"));
+    all.on_progress(Some("INFO: noise\n"), Some("stdout\n"), None);
+    all.on_progress(None, Some("stdout only\n"), None);
     assert_eq!(all.log_records, 3, "one record per non-empty stream");
-    all.on_progress(None, Some("partial"));
+    all.on_progress(None, Some("partial"), None);
     assert_eq!(all.log_records, 3, "an unterminated line waits for the next event");
     all.finish();
     assert_eq!(all.log_records, 4);
 
     let (mut none, _) = mapper_with_logger(LogMode::None);
-    none.on_progress(Some("ERROR: boom\n"), None);
+    none.on_progress(Some("ERROR: boom\n"), None, None);
     assert_eq!((none.log_records, none.suppressed_logs), (0, 0));
 }
 
@@ -3259,10 +3259,10 @@ fn mapper_with_log_bodies(mode: LogMode) -> (OtelMapper, impl Fn() -> Vec<String
 #[test]
 fn secrets_split_across_progress_events_are_redacted() {
     let (mut mapper, bodies) = mapper_with_log_bodies(LogMode::Errors);
-    mapper.on_progress(Some("ERROR: fetch --client_env=GITLAB_TOK"), None);
-    mapper.on_progress(Some("EN=s3cr3t failed\n"), None);
-    mapper.on_progress(None, Some("==================== Test output for //:t:\ngit clone https://u:t0k"));
-    mapper.on_progress(None, Some("en@host/r.git\n"));
+    mapper.on_progress(Some("ERROR: fetch --client_env=GITLAB_TOK"), None, None);
+    mapper.on_progress(Some("EN=s3cr3t failed\n"), None, None);
+    mapper.on_progress(None, Some("==================== Test output for //:t:\ngit clone https://u:t0k"), None);
+    mapper.on_progress(None, Some("en@host/r.git\n"), None);
     summarize(&mut mapper, "//:t", "FAILED");
     mapper.finish();
     let bodies = bodies();
@@ -3274,8 +3274,8 @@ fn secrets_split_across_progress_events_are_redacted() {
 #[test]
 fn secrets_split_across_progress_events_are_redacted_in_all_mode() {
     let (mut mapper, bodies) = mapper_with_log_bodies(LogMode::All);
-    mapper.on_progress(Some("fetch --client_env=GITLAB_TOK"), None);
-    mapper.on_progress(Some("EN=s3cr3t failed\n"), None);
+    mapper.on_progress(Some("fetch --client_env=GITLAB_TOK"), None, None);
+    mapper.on_progress(Some("EN=s3cr3t failed\n"), None, None);
     mapper.finish();
     let bodies = bodies().concat();
     assert!(!bodies.contains("s3cr3t"), "{bodies}");
@@ -3471,6 +3471,7 @@ fn canary_secret_does_not_leak_across_untrusted_channels() {
         Some(&format!(
             "ERROR: failed '--client_env=TOKEN={CANARY}' API_TOKEN='pre {CANARY}' --bes_header Authorization=Bearer {CANARY} --password={CANARY}\n"
         )),
+        None,
         None,
     );
     mapper.on_build_finished(Some(1), Some(2_000_000_000), None);
