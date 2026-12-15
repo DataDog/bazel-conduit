@@ -47,6 +47,7 @@ const SCRUBBED_FLAG_PREFIXES: &[&str] = &[
     "--repo_env=",
     "--host_action_env=",
     "--define=",
+    "--build_metadata=",
 ];
 
 /// Bazel flags whose `=NAME=VALUE` half is an HTTP header. The value is a
@@ -133,6 +134,7 @@ impl Redactor {
         }
         match scrub_header_flag(arg)
             .or_else(|| self.scrub_env_flag(arg))
+            .or_else(|| self.scrub_sensitive_flag(arg))
             .or_else(|| self.scrub_assignment(arg))
         {
             Some(redacted) => Cow::Owned(redacted),
@@ -140,17 +142,55 @@ impl Redactor {
         }
     }
 
+    fn scrub_env_value(&self, val: &str) -> Option<String> {
+        // `val` is `NAME` or `NAME=VALUE`. Without `=`, no value is on the wire.
+        let (name, _) = val.split_once('=')?;
+        self.name_matches(name).then(|| format!("{name}={REDACTED}"))
+    }
+
     fn scrub_env_flag(&self, arg: &str) -> Option<String> {
         let (flag_prefix, rest) = split_flag(arg, SCRUBBED_FLAG_PREFIXES)?;
-        // `rest` is `NAME` or `NAME=VALUE`. Without `=`, no value is on the wire.
+        self.scrub_env_value(rest)
+            .map(|v| format!("{flag_prefix}{v}"))
+    }
+
+    fn scrub_flag_value(&self, flag: PendingFlag, val: &str) -> Option<String> {
+        // A leading '--' indicates another long option, not a value for the pending flag.
+        if val.starts_with("--") {
+            return None;
+        }
+        match flag {
+            PendingFlag::Header => scrub_header_value(val),
+            PendingFlag::Env => self.scrub_env_value(val),
+        }
+    }
+
+    /// `--<name>=<value>` flag whose normalized name matches a sensitive
+    /// pattern at `_` boundaries (e.g. `--password=secret`, `--api-key=x`),
+    /// avoiding substring false positives like `--author=y`.
+    fn scrub_sensitive_flag(&self, arg: &str) -> Option<String> {
+        if split_flag(arg, SCRUBBED_FLAG_PREFIXES).is_some() {
+            return None;
+        }
+        let rest = arg.strip_prefix("--")?;
         let (name, _) = rest.split_once('=')?;
-        self.name_matches(name)
-            .then(|| format!("{flag_prefix}{name}={REDACTED}"))
+        if !name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        let norm: String = name
+            .bytes()
+            .map(|b| if b == b'-' { '_' } else { (b as char).to_ascii_uppercase() })
+            .collect();
+        self.name_matches_segment(&norm)
+            .then(|| format!("--{name}={REDACTED}"))
     }
 
     /// Bare `NAME=VALUE` env assignment, e.g. in `--verbose_failures` output
-    /// (`exec env - API_TOKEN=...`). NAME must be an env identifier, so
-    /// flags such as `--token=x` are never treated as assignments.
+    /// (`exec env - API_TOKEN=...`). NAME must be an env identifier.
     fn scrub_assignment(&self, arg: &str) -> Option<String> {
         let (name, _) = arg.split_once('=')?;
         let mut chars = name.chars();
@@ -161,14 +201,24 @@ impl Redactor {
         (is_identifier && self.name_matches(name)).then(|| format!("{name}={REDACTED}"))
     }
 
-    /// Scrub a slice of args, allocating a new `Vec<String>` only when
-    /// at least one value was redacted.
+    /// Scrub a slice of args, including space-separated two-token sensitive
+    /// flags (e.g. `--remote_header` followed by `X-Api-Key=secret`).
     pub fn scrub_args(&self, args: &[String]) -> Vec<String> {
         if !self.is_enabled() {
             return args.to_vec();
         }
+        let mut pending = None;
         args.iter()
-            .map(|a| self.scrub_arg(a).into_owned())
+            .map(|a| {
+                if let Some(redacted) = pending
+                    .take()
+                    .and_then(|flag| self.scrub_flag_value(flag, a))
+                {
+                    return redacted;
+                }
+                pending = pending_flag(a);
+                self.scrub_arg(a).into_owned()
+            })
             .collect()
     }
 
@@ -184,13 +234,12 @@ impl Redactor {
         }
     }
 
-    /// Scrub `--flag=NAME=VALUE` patterns embedded in free-form text. Splits
-    /// `text` on ASCII whitespace runs and runs each token through
-    /// [`Self::scrub_arg`], preserving whitespace exactly. Returns the
-    /// original slice when nothing changed so callers pay no allocation on
-    /// the common case (progress messages that don't contain Bazel env
-    /// flags). Non-ASCII bytes are preserved verbatim -- splitting is safe
-    /// because every ASCII-whitespace byte is single-byte in UTF-8.
+    /// Scrub sensitive flags, assignments, and URLs embedded in free-form text.
+    /// Splits `text` on ASCII whitespace runs, preserving whitespace exactly.
+    /// Returns the original slice when nothing changed so callers pay no
+    /// allocation on the common case. Non-ASCII bytes are preserved verbatim --
+    /// splitting is safe because every ASCII-whitespace byte is single-byte in
+    /// UTF-8.
     pub fn scrub_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if !self.is_enabled() {
             return Cow::Borrowed(text);
@@ -198,7 +247,7 @@ impl Redactor {
         let bytes = text.as_bytes();
         let mut out = String::new();
         let mut any_change = false;
-        let mut credential_next = false;
+        let mut state = TextState::Normal;
         let mut i = 0;
         while i < bytes.len() {
             let tok_start = i;
@@ -207,17 +256,62 @@ impl Redactor {
             }
             if tok_start < i {
                 let token = &text[tok_start..i];
-                if credential_next {
-                    out.push_str(REDACTED);
-                    any_change = true;
-                    credential_next = false;
-                } else {
-                    match self.scrub_arg(token) {
-                        Cow::Borrowed(_) => out.push_str(token),
-                        Cow::Owned(s) => {
-                            credential_next = redacted_auth_scheme(token, &s);
-                            out.push_str(&s);
-                            any_change = true;
+                match state {
+                    TextState::Credential => {
+                        out.push_str(REDACTED);
+                        any_change = true;
+                        state = TextState::Normal;
+                    }
+                    TextState::QuotedTail {
+                        quote,
+                        keep_closing,
+                    } => {
+                        any_change = true;
+                        out.push_str(REDACTED);
+                        match scan_quote_state(Some(quote), token) {
+                            Some(next_quote) => {
+                                state = TextState::QuotedTail {
+                                    quote: next_quote,
+                                    keep_closing: keep_closing && next_quote == quote,
+                                };
+                            }
+                            None => {
+                                if keep_closing && token.ends_with(quote) {
+                                    out.push(quote);
+                                }
+                                state = TextState::Normal;
+                            }
+                        }
+                    }
+                    TextState::Normal | TextState::Pending(_) => {
+                        let (open_q, inner, close_q) = strip_token_quotes(token);
+                        let pending = match state {
+                            TextState::Pending(flag) => Some(flag),
+                            _ => None,
+                        };
+                        let rewritten = pending
+                            .and_then(|flag| self.scrub_flag_value(flag, inner))
+                            .or_else(|| match self.scrub_arg(inner) {
+                                Cow::Owned(s) => Some(s),
+                                Cow::Borrowed(_) => None,
+                            });
+                        match rewritten {
+                            Some(s) => {
+                                if let Some(q) = open_q {
+                                    out.push(q);
+                                }
+                                out.push_str(&s);
+                                if let Some(q) = close_q {
+                                    out.push(q);
+                                }
+                                any_change = true;
+                                state = next_state_after_redaction(token, inner, &s, open_q, close_q);
+                            }
+                            None => {
+                                out.push_str(token);
+                                state = pending_flag(inner)
+                                    .map_or(TextState::Normal, TextState::Pending);
+                            }
                         }
                     }
                 }
@@ -229,7 +323,7 @@ impl Redactor {
             if ws_start < i {
                 let ws = &text[ws_start..i];
                 if ws.contains('\n') {
-                    credential_next = false;
+                    state = TextState::Normal;
                 }
                 out.push_str(ws);
             }
@@ -245,6 +339,31 @@ impl Redactor {
         let upper = name.to_uppercase();
         self.name_substrings.iter().any(|s| upper.contains(s))
     }
+
+    fn name_matches_segment(&self, norm: &str) -> bool {
+        self.name_substrings.iter().any(|pat| {
+            let pat = if pat.contains('-') {
+                Cow::Owned(pat.replace('-', "_"))
+            } else {
+                Cow::Borrowed(pat.as_str())
+            };
+            matches_at_boundaries(norm, &pat)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingFlag {
+    Header,
+    Env,
+}
+
+#[derive(Clone, Copy)]
+enum TextState {
+    Normal,
+    Credential,
+    Pending(PendingFlag),
+    QuotedTail { quote: char, keep_closing: bool },
 }
 
 fn split_flag<'a>(arg: &'a str, prefixes: &[&'static str]) -> Option<(&'static str, &'a str)> {
@@ -253,19 +372,105 @@ fn split_flag<'a>(arg: &'a str, prefixes: &[&'static str]) -> Option<(&'static s
         .find_map(|p| arg.strip_prefix(p).map(|rest| (*p, rest)))
 }
 
-fn scrub_header_flag(arg: &str) -> Option<String> {
-    let (flag_prefix, rest) = split_flag(arg, HEADER_FLAG_PREFIXES)?;
-    let (name, _) = rest.split_once('=')?;
-    Some(format!("{flag_prefix}{name}={REDACTED}"))
+fn pending_flag(arg: &str) -> Option<PendingFlag> {
+    if HEADER_FLAG_PREFIXES
+        .iter()
+        .any(|p| p.strip_suffix('=') == Some(arg))
+    {
+        Some(PendingFlag::Header)
+    } else if SCRUBBED_FLAG_PREFIXES
+        .iter()
+        .any(|p| p.strip_suffix('=') == Some(arg))
+    {
+        Some(PendingFlag::Env)
+    } else {
+        None
+    }
 }
 
-/// True when `redacted` replaced a value of `token` that is only an auth
-/// scheme, so the credential is the next whitespace-separated word.
-fn redacted_auth_scheme(token: &str, redacted: &str) -> bool {
-    redacted
+fn scrub_header_value(val: &str) -> Option<String> {
+    let (name, _) = val.split_once('=')?;
+    Some(format!("{name}={REDACTED}"))
+}
+
+fn scrub_header_flag(arg: &str) -> Option<String> {
+    let (flag_prefix, rest) = split_flag(arg, HEADER_FLAG_PREFIXES)?;
+    scrub_header_value(rest).map(|v| format!("{flag_prefix}{v}"))
+}
+
+fn matches_at_boundaries(norm: &str, pat: &str) -> bool {
+    let bytes = norm.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = norm[offset..].find(pat) {
+        let start = offset + rel;
+        let end = start + pat.len();
+        let start_ok = start == 0 || bytes[start - 1] == b'_';
+        let end_ok = end == bytes.len() || bytes[end] == b'_';
+        if start_ok && end_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Advance shell quote state across `s`; unquoted and double-quoted segments treat `\x` as escaped.
+fn scan_quote_state(mut quote: Option<char>, s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            None | Some('"') if c == '\\' => {
+                chars.next();
+            }
+            None if c == '\'' || c == '"' => quote = Some(c),
+            Some('\'') if c == '\'' => quote = None,
+            Some('"') if c == '"' => quote = None,
+            _ => {}
+        }
+    }
+    quote
+}
+
+fn strip_token_quotes(token: &str) -> (Option<char>, &str, Option<char>) {
+    let Some(q) = token.chars().next().filter(|&c| c == '\'' || c == '"') else {
+        return (None, token, None);
+    };
+    let rest = &token[1..];
+    if scan_quote_state(None, token).is_none() {
+        if let Some(inner) = rest.strip_suffix(q) {
+            return (Some(q), inner, Some(q));
+        }
+    }
+    (Some(q), rest, None)
+}
+
+fn next_state_after_redaction(
+    token: &str,
+    inner: &str,
+    redacted: &str,
+    open_q: Option<char>,
+    close_q: Option<char>,
+) -> TextState {
+    let Some(value) = redacted
         .strip_suffix(REDACTED)
-        .and_then(|kept| token.strip_prefix(kept))
-        .is_some_and(|value| AUTH_SCHEMES.iter().any(|s| value.eq_ignore_ascii_case(s)))
+        .and_then(|kept| inner.strip_prefix(kept))
+    else {
+        return TextState::Normal;
+    };
+    if let Some(quote) = scan_quote_state(None, token) {
+        let emitted_quote = scan_quote_state(open_q, redacted);
+        return TextState::QuotedTail {
+            quote,
+            keep_closing: emitted_quote == Some(quote),
+        };
+    }
+    if open_q.is_none()
+        && close_q.is_none()
+        && AUTH_SCHEMES.iter().any(|s| value.eq_ignore_ascii_case(s))
+    {
+        return TextState::Credential;
+    }
+    TextState::Normal
 }
 
 impl Default for Redactor {
@@ -570,7 +775,7 @@ mod tests {
     #[test]
     fn bare_assignment_ignores_flags_and_non_identifiers() {
         let r = Redactor::default_enabled();
-        for arg in ["--token=x", "--author=y", "-Dpassword=z", "1TOKEN=x", "MY-TOKEN=x", "=TOKEN"] {
+        for arg in ["--author=y", "-Dpassword=z", "1TOKEN=x", "MY-TOKEN=x", "=TOKEN"] {
             assert_eq!(r.scrub_arg(arg), arg);
         }
     }
@@ -593,5 +798,213 @@ mod tests {
             "//x:y".to_string(),
         ];
         assert_eq!(r.scrub_args(&input), expected);
+    }
+
+    #[test]
+    fn redacts_flag_forms_two_token_quoted_passthrough_and_trailing() {
+        let r = Redactor::default_enabled();
+
+        let argv_cases: &[(&[&str], &[&str])] = &[
+            // '=' form: --build_metadata= and segment-boundary --<name>=<value>
+            (
+                &[
+                    "--build_metadata=API_TOKEN=s3cr3t",
+                    "--build_metadata=REPO_URL=https://u:p@host/r.git",
+                    "--password=s3cr3t",
+                    "--db-password=hunter2",
+                    "--api-key=k123",
+                    "--token=x",
+                    "--author=y",
+                ],
+                &[
+                    "--build_metadata=API_TOKEN=***",
+                    "--build_metadata=REPO_URL=https://host/r.git",
+                    "--password=***",
+                    "--db-password=***",
+                    "--api-key=***",
+                    "--token=***",
+                    "--author=y",
+                ],
+            ),
+            // Two-token header flags
+            (
+                &[
+                    "--remote_header",
+                    "X-Api-Key=s3cr3t",
+                    "--remote_cache_header",
+                    "Authorization=Bearer tok",
+                    "--remote_exec_header",
+                    "x-auth=v1",
+                    "--remote_downloader_header",
+                    "Cookie=sid=1",
+                    "--bes_header",
+                    "Authorization=Bearer bes",
+                ],
+                &[
+                    "--remote_header",
+                    "X-Api-Key=***",
+                    "--remote_cache_header",
+                    "Authorization=***",
+                    "--remote_exec_header",
+                    "x-auth=***",
+                    "--remote_downloader_header",
+                    "Cookie=***",
+                    "--bes_header",
+                    "Authorization=***",
+                ],
+            ),
+            // Two-token env / define / metadata flags, plus pass-through and URL value
+            (
+                &[
+                    "--client_env",
+                    "GITLAB_TOKEN=glpat",
+                    "--action_env",
+                    "API_KEY=k1",
+                    "--test_env",
+                    "DB_PASSWORD=pw",
+                    "--repo_env",
+                    "MY_SECRET=s1",
+                    "--host_action_env",
+                    "AUTH_TOKEN=t1",
+                    "--define",
+                    "db_password=pw2",
+                    "--build_metadata",
+                    "CI_TOKEN=tok",
+                    "--action_env",
+                    "REPO_URL=https://u:p@host/r",
+                    "--action_env",
+                    "PATH=/usr/bin",
+                ],
+                &[
+                    "--client_env",
+                    "GITLAB_TOKEN=***",
+                    "--action_env",
+                    "API_KEY=***",
+                    "--test_env",
+                    "DB_PASSWORD=***",
+                    "--repo_env",
+                    "MY_SECRET=***",
+                    "--host_action_env",
+                    "AUTH_TOKEN=***",
+                    "--define",
+                    "db_password=***",
+                    "--build_metadata",
+                    "CI_TOKEN=***",
+                    "--action_env",
+                    "REPO_URL=https://host/r",
+                    "--action_env",
+                    "PATH=/usr/bin",
+                ],
+            ),
+            // Pass-through flag with no value followed by another sensitive flag
+            (
+                &[
+                    "--action_env",
+                    "GITLAB_TOKEN",
+                    "--client_env=API_TOKEN",
+                    "--remote_header",
+                    "X-Api-Key=s3cr3t",
+                ],
+                &[
+                    "--action_env",
+                    "GITLAB_TOKEN",
+                    "--client_env=API_TOKEN",
+                    "--remote_header",
+                    "X-Api-Key=***",
+                ],
+            ),
+            // Pending flag preserves '--' long options while still redacting '-'-prefixed header names
+            (
+                &[
+                    "--remote_header",
+                    "--author=y",
+                    "--remote_header",
+                    "--password=s3cr3t",
+                    "--remote_header",
+                    "-X-Api-Key=s3cr3t",
+                ],
+                &[
+                    "--remote_header",
+                    "--author=y",
+                    "--remote_header",
+                    "--password=***",
+                    "--remote_header",
+                    "-X-Api-Key=***",
+                ],
+            ),
+            // Sensitive flag as the last argv element
+            (&["build", "--remote_header"], &["build", "--remote_header"]),
+            (&["build", "--action_env"], &["build", "--action_env"]),
+        ];
+
+        for (input, expected) in argv_cases {
+            let args: Vec<String> = input.iter().map(|s| (*s).to_string()).collect();
+            let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(r.scrub_args(&args), want, "argv: {input:?}");
+        }
+
+        let text_cases: &[(&str, &str)] = &[
+            (
+                "'--client_env=TOKEN=x' \"--password=s3cr3t\" --author=y",
+                "'--client_env=TOKEN=***' \"--password=***\" --author=y",
+            ),
+            (
+                "API_TOKEN='a b' next",
+                "API_TOKEN=*** *** next",
+            ),
+            (
+                "'--client_env=TOKEN=a b' next",
+                "'--client_env=TOKEN=*** ***' next",
+            ),
+            (
+                "--remote_header Authorization=Bearer s3cr3t --keep_going",
+                "--remote_header Authorization=*** *** --keep_going",
+            ),
+            (
+                "--bes_header \"Authorization=Bearer s3cr3t\" --keep_going",
+                "--bes_header \"Authorization=*** ***\" --keep_going",
+            ),
+            (
+                "'--remote_header' 'X-Api-Key=s3cr3t' --action_env GITLAB_TOKEN --build_metadata CI_SECRET=v1",
+                "'--remote_header' 'X-Api-Key=***' --action_env GITLAB_TOKEN --build_metadata CI_SECRET=***",
+            ),
+            (
+                "--remote_header='X-Api-Key=first CANARY' --client_env='TOKEN=first CANARY' next",
+                "--remote_header='X-Api-Key=*** ***' --client_env='TOKEN=*** ***' next",
+            ),
+            (
+                "API_TOKEN=\"first second\\\" CANARY\" next",
+                "API_TOKEN=*** *** *** next",
+            ),
+            (
+                "API_TOKEN='a b'CANARY next",
+                "API_TOKEN=*** *** next",
+            ),
+            (
+                "API_TOKEN='a b'\"c CANARY\" next",
+                "API_TOKEN=*** *** *** next",
+            ),
+            (
+                "'API_TOKEN=first'\\'' CANARY' next",
+                "'API_TOKEN=*** ***' next",
+            ),
+            (
+                "--remote_header --author=y --remote_header --password=s3cr3t --remote_header -X-Api-Key=s3cr3t",
+                "--remote_header --author=y --remote_header --password=*** --remote_header -X-Api-Key=***",
+            ),
+            (
+                "echo 'https://u:p@host/r' ok",
+                "echo 'https://host/r' ok",
+            ),
+        ];
+
+        for (input, expected) in text_cases {
+            assert_eq!(r.scrub_text(input), *expected, "text: {input}");
+        }
+
+        assert!(matches!(
+            r.scrub_text("'--client_env=PATH=/bin' --author=y"),
+            Cow::Borrowed(_)
+        ));
     }
 }
