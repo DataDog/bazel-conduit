@@ -118,7 +118,7 @@ has_top_level_key() {
   local key="$1"
   # shellcheck disable=SC2016
   read_priv awk -v k="$key" -v q="'" '
-    $0 ~ "^[\"" q "]?" k "[\"" q "]?:([[:space:]]|#|$)" { found=1; exit }
+    $0 ~ "^[\"" q "]?" k "[\"" q "]?[[:space:]]*:([[:space:]]|#|$)" { found=1; exit }
     END { print (found ? 1 : 0) }
   ' "$DD_YAML"
 }
@@ -127,24 +127,23 @@ extract_existing_grpc_port() {
   # Parse only the `grpc:` subsection under `otlp_config:` so a preceding `http:` block is ignored.
   # shellcheck disable=SC2016
   read_priv awk '
-    /^["'"'"']?otlp_config["'"'"']?:([[:space:]]|#|$)/ { in_otlp=1; in_grpc=0; next }
-    in_otlp && /^[^[:space:]#]/                         { in_otlp=0; in_grpc=0 }
-    !in_otlp                                            { next }
-    /^[[:space:]]*(#|$)/                                { next }
+    /^["'"'"']?otlp_config["'"'"']?[[:space:]]*:([[:space:]]|#|$)/ { in_otlp=1; in_grpc=0; next }
+    in_otlp && /^[^[:space:]#]/                                     { in_otlp=0; in_grpc=0 }
+    !in_otlp                                                        { next }
+    /^[[:space:]]*(#|$)/                                            { next }
     {
       match($0, /^[[:space:]]*/)
       indent = RLENGTH
     }
     in_grpc && indent <= grpc_indent { in_grpc=0 }
-    /^[[:space:]]+["'"'"']?grpc["'"'"']?:([[:space:]]|#|$)/ {
+    /^[[:space:]]+["'"'"']?grpc["'"'"']?[[:space:]]*:([[:space:]]|#|$)/ {
       in_grpc=1
       grpc_indent=indent
       line = $0
       sub(/[[:space:]]*#.*$/, "", line)
-      if (line ~ /\{.*["'"'"']?endpoint["'"'"']?:[[:space:]]*/) {
-        val = line
-        sub(/^.*["'"'"']?endpoint["'"'"']?:[[:space:]]*/, "", val)
-        sub(/[,}].*$/, "", val)
+      if (match(line, /[{,][[:space:]]*["'"'"']?endpoint["'"'"']?[[:space:]]*:[[:space:]]*[^,}]+/)) {
+        val = substr(line, RSTART, RLENGTH)
+        sub(/^[{,][[:space:]]*["'"'"']?endpoint["'"'"']?[[:space:]]*:[[:space:]]*/, "", val)
         gsub(/["'"'"'[:space:]]/, "", val)
         n = split(val, a, ":")
         if (n >= 2 && a[n] ~ /^[0-9]+$/) {
@@ -154,9 +153,9 @@ extract_existing_grpc_port() {
       }
       next
     }
-    in_grpc && /^[[:space:]]+["'"'"']?endpoint["'"'"']?:[[:space:]]*/ {
+    in_grpc && /^[[:space:]]+["'"'"']?endpoint["'"'"']?[[:space:]]*:[[:space:]]*/ {
       val = $0
-      sub(/^[[:space:]]+["'"'"']?endpoint["'"'"']?:[[:space:]]*/, "", val)
+      sub(/^[[:space:]]+["'"'"']?endpoint["'"'"']?[[:space:]]*:[[:space:]]*/, "", val)
       sub(/[[:space:]]*#.*$/, "", val)
       gsub(/["'"'"'[:space:]]/, "", val)
       n = split(val, a, ":")
