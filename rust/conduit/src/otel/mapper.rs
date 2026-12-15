@@ -405,6 +405,9 @@ pub struct OtelMapper {
     action_seq: u64,
     deferred_tests: BTreeMap<String, Vec<test_results::DeferredTest>>,
     pending_test_summaries: HashMap<String, Vec<KeyValue>>,
+    /// Keys of actions currently in `action_budget`, so evicting a sibling
+    /// sharing an output alias does not discard a kept action's spawns.
+    budget_keys: HashMap<ActionSpanKey, usize>,
     /// Keys of actions the budget dropped, so their exec-log spawns aren't
     /// resurrected as orphans.
     budget_dropped: HashSet<ActionSpanKey>,
@@ -489,6 +492,7 @@ impl OtelMapper {
             action_seq: 0,
             deferred_tests: BTreeMap::new(),
             pending_test_summaries: HashMap::new(),
+            budget_keys: HashMap::new(),
             budget_dropped: HashSet::new(),
             deferred_targets: HashMap::new(),
             suppressed_actions: 0,
@@ -869,6 +873,7 @@ impl OtelMapper {
         self.deferred_tests.clear();
         self.pending_test_summaries.clear();
         self.action_seq = 0;
+        self.budget_keys.clear();
         self.budget_dropped.clear();
         self.deferred_targets.clear();
         self.suppressed_actions = 0;

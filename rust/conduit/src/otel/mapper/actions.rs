@@ -32,6 +32,9 @@ impl OtelMapper {
             _ => 0,
         };
         self.action_seq += 1;
+        if self.compact_streaming_active {
+            *self.budget_keys.entry(ev.key()).or_default() += 1;
+        }
         self.action_budget.push(Reverse(BudgetedAction {
             duration_nanos,
             seq: self.action_seq,
@@ -41,9 +44,30 @@ impl OtelMapper {
             if let Some(Reverse(dropped)) = self.action_budget.pop() {
                 self.suppressed_actions = self.suppressed_actions.saturating_add(1);
                 if self.compact_streaming_active {
-                    self.budget_dropped.insert(dropped.event.key());
+                    let key = dropped.event.key();
+                    let still_budgeted = match self.budget_keys.get_mut(&key) {
+                        Some(count) if *count > 1 => {
+                            *count -= 1;
+                            true
+                        }
+                        Some(_) => {
+                            self.budget_keys.remove(&key);
+                            false
+                        }
+                        None => false,
+                    };
+                    if !still_budgeted {
+                        let dropped_spawns = self.drop_pending_spawns_for_evicted_action(&key);
+                        self.suppressed_spawns = self
+                            .suppressed_spawns
+                            .saturating_add(dropped_spawns.len() as u64);
+                        self.budget_dropped.insert(key);
+                    }
                 }
             }
+        }
+        if self.compact_streaming_active {
+            self.pump_compact_spawns();
         }
     }
 
@@ -76,6 +100,7 @@ impl OtelMapper {
                 Child::Test(test) => self.emit_test(test),
             }
         }
+        self.budget_keys.clear();
         actions
     }
 
@@ -225,14 +250,20 @@ impl OtelMapper {
         // deliberately not run live - multi-spawn actions confuse fuzzy
         // matching, and we'd rather emit a child span under a synthesised
         // parent at finish() than misattribute attrs onto a sibling action.
-        let key = crate::exec_log::spawn_exec_candidate_keys(&spawn)
-            .into_iter()
-            .find(|k| self.action_span_cache.contains_key(k));
-        let Some(key) = key else {
-            self.push_pending_spawn(spawn);
+        let mut keys = crate::exec_log::spawn_exec_candidate_keys(&spawn);
+        if let Some(pos) = keys.iter().position(|k| self.action_span_cache.contains_key(k)) {
+            let key = keys.swap_remove(pos);
+            self.apply_spawn_to_action(&key, spawn);
             return;
-        };
-        self.apply_spawn_to_action(&key, spawn);
+        }
+        if !self.budget_dropped.is_empty()
+            && keys.iter().any(|k| self.budget_dropped.contains(k))
+            && !keys.iter().any(|k| self.budget_keys.contains_key(k))
+        {
+            self.suppressed_spawns = self.suppressed_spawns.saturating_add(1);
+            return;
+        }
+        self.push_pending_spawn(keys, spawn);
     }
 
     /// Apply a single spawn to a known-present action cache entry: bump the
@@ -273,8 +304,8 @@ impl OtelMapper {
         }
     }
 
-    fn push_pending_spawn(&mut self, spawn: SpawnExec) {
-        let mut keys = crate::exec_log::spawn_exec_candidate_keys(&spawn).into_iter();
+    fn push_pending_spawn(&mut self, keys: Vec<ActionSpanKey>, spawn: SpawnExec) {
+        let mut keys = keys.into_iter();
         let key = keys.next().expect("candidate keys are never empty");
         for alias in keys {
             self.pending_spawn_aliases.insert(alias, key.clone());
@@ -282,9 +313,30 @@ impl OtelMapper {
         self.pending_spawns.entry(key).or_default().push(spawn);
     }
 
-    /// Move buffered spawns for `key` from [`Self::pending_spawns`] into the
-    /// action cache once ActionExecuted has arrived.
-    fn flush_pending_spawns_for_action(&mut self, key: &ActionSpanKey) {
+    fn drop_pending_spawns_for_evicted_action(&mut self, key: &ActionSpanKey) -> Vec<SpawnExec> {
+        let protected = |spawns: &[SpawnExec]| {
+            spawns.iter().any(|s| {
+                crate::exec_log::spawn_exec_candidate_keys(s)
+                    .iter()
+                    .any(|k| self.budget_keys.contains_key(k))
+            })
+        };
+        if let Some(spawns) = self.pending_spawns.get(key) {
+            if protected(spawns) {
+                return Vec::new();
+            }
+        } else if let Some(bucket_key) = self.pending_spawn_aliases.get(key) {
+            if self.budget_keys.contains_key(bucket_key)
+                || self.pending_spawns.get(bucket_key).is_some_and(|s| protected(s))
+            {
+                self.pending_spawn_aliases.remove(key);
+                return Vec::new();
+            }
+        }
+        self.take_pending_spawns_for_action(key)
+    }
+
+    fn take_pending_spawns_for_action(&mut self, key: &ActionSpanKey) -> Vec<SpawnExec> {
         let (bucket_key, matched) = match self.pending_spawns.remove(key) {
             Some(matched) => (key.clone(), matched),
             None => match self.pending_spawn_aliases.remove(key) {
@@ -292,7 +344,7 @@ impl OtelMapper {
                     let matched = self.pending_spawns.remove(&filed).unwrap_or_default();
                     (filed, matched)
                 }
-                None => return,
+                None => return Vec::new(),
             },
         };
         for spawn in &matched {
@@ -305,7 +357,13 @@ impl OtelMapper {
                 }
             }
         }
-        for spawn in matched {
+        matched
+    }
+
+    /// Move buffered spawns for `key` from [`Self::pending_spawns`] into the
+    /// action cache once ActionExecuted has arrived.
+    fn flush_pending_spawns_for_action(&mut self, key: &ActionSpanKey) {
+        for spawn in self.take_pending_spawns_for_action(key) {
             self.apply_spawn_to_action(key, spawn);
         }
     }
