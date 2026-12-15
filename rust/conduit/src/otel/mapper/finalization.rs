@@ -225,8 +225,10 @@ pub(super) async fn drain_and_stop_tailer_async(
             Ok(Err(join_err)) => Some(format!("tailer worker failed: {join_err}")),
             Ok(Ok(())) | Err(_) => None,
         };
-    if stop.as_ref().is_some_and(|s| *s.borrow()) {
+    if !shutting_down && stop.as_ref().is_some_and(|s| *s.borrow()) {
         mapper.on_shutdown();
+        hard_deadline =
+            hard_deadline.min(tokio::time::Instant::now() + TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT);
     }
 
     if state.handle.is_finished() {
