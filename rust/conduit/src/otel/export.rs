@@ -63,6 +63,7 @@ struct Stats {
 #[derive(Clone)]
 pub(crate) struct Queue {
     tx: mpsc::Sender<Item>,
+    overflow_tx: mpsc::UnboundedSender<Item>,
     stats: Arc<Stats>,
 }
 
@@ -91,6 +92,25 @@ impl Queue {
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
+
+    pub(crate) fn push_overflow(&self, item: Item) {
+        let submitted = match item {
+            Item::Span(_) => &self.stats.submitted_spans,
+            Item::Log(_) => &self.stats.submitted_logs,
+        };
+        submitted.fetch_add(1, Ordering::Relaxed);
+        match self.tx.try_send(item) {
+            Ok(()) => {
+                if self.stats.queue_full_warned.load(Ordering::Relaxed) {
+                    self.stats.queue_full_warned.store(false, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                let _ = self.overflow_tx.send(item);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,6 +131,13 @@ impl Exporter {
     /// Starts the export task on the current Tokio runtime. `None` for
     /// [`ExportConfig::None`].
     pub fn start(config: &ExportConfig) -> anyhow::Result<Option<Exporter>> {
+        Self::start_with_capacity(config, QUEUE_SIZE)
+    }
+
+    fn start_with_capacity(
+        config: &ExportConfig,
+        queue_size: usize,
+    ) -> anyhow::Result<Option<Exporter>> {
         let (backend, batch_size) = match config {
             ExportConfig::None => return Ok(None),
             ExportConfig::Stdout => (Backend::Stdout, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE),
@@ -124,12 +151,24 @@ impl Exporter {
                 (Backend::Otlp(channel), (*max_export_batch_size).max(1))
             }
         };
-        let (tx, rx) = mpsc::channel(QUEUE_SIZE);
+        let (tx, rx) = mpsc::channel(queue_size);
+        let (overflow_tx, overflow_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(Stats::default());
         let (stop, stop_rx) = oneshot::channel();
-        let task = tokio::spawn(run(rx, stop_rx, backend, batch_size, stats.clone()));
+        let task = tokio::spawn(run(
+            rx,
+            overflow_rx,
+            stop_rx,
+            backend,
+            batch_size,
+            stats.clone(),
+        ));
         Ok(Some(Exporter {
-            queue: Queue { tx, stats },
+            queue: Queue {
+                tx,
+                overflow_tx,
+                stats,
+            },
             stop,
             task,
         }))
@@ -198,8 +237,40 @@ enum Backend {
     Otlp(tonic::transport::Channel),
 }
 
+fn push_item(item: Item, spans: &mut Vec<SpanData>, logs: &mut Vec<LogData>) {
+    match item {
+        Item::Span(s) => spans.push(s),
+        Item::Log(l) => logs.push(l),
+    }
+}
+
+async fn drain_and_flush(
+    rx: &mut mpsc::Receiver<Item>,
+    overflow_rx: &mut mpsc::UnboundedReceiver<Item>,
+    backend: &Backend,
+    spans: &mut Vec<SpanData>,
+    logs: &mut Vec<LogData>,
+    batch_size: usize,
+    stats: &Stats,
+) {
+    while let Some(item) = rx.recv().await {
+        push_item(item, spans, logs);
+        if spans.len() >= batch_size || logs.len() >= batch_size {
+            flush(backend, spans, logs, batch_size, stats).await;
+        }
+    }
+    while let Some(item) = overflow_rx.recv().await {
+        push_item(item, spans, logs);
+        if spans.len() >= batch_size || logs.len() >= batch_size {
+            flush(backend, spans, logs, batch_size, stats).await;
+        }
+    }
+    flush(backend, spans, logs, batch_size, stats).await;
+}
+
 async fn run(
     mut rx: mpsc::Receiver<Item>,
+    mut overflow_rx: mpsc::UnboundedReceiver<Item>,
     mut stop: oneshot::Receiver<()>,
     backend: Backend,
     batch_size: usize,
@@ -212,8 +283,16 @@ async fn run(
         tokio::select! {
             item = rx.recv() => {
                 match item {
-                    Some(Item::Span(s)) => spans.push(s),
-                    Some(Item::Log(l)) => logs.push(l),
+                    Some(item) => push_item(item, &mut spans, &mut logs),
+                    None => break,
+                }
+                if spans.len() < batch_size && logs.len() < batch_size {
+                    continue;
+                }
+            }
+            item = overflow_rx.recv() => {
+                match item {
+                    Some(item) => push_item(item, &mut spans, &mut logs),
                     None => break,
                 }
                 if spans.len() < batch_size && logs.len() < batch_size {
@@ -222,19 +301,23 @@ async fn run(
             }
             _ = tick.tick() => {}
             _ = &mut stop => {
-                rx.close();
-                while let Some(item) = rx.recv().await {
-                    match item {
-                        Item::Span(s) => spans.push(s),
-                        Item::Log(l) => logs.push(l),
-                    }
-                }
                 break;
             }
         }
         flush(&backend, &mut spans, &mut logs, batch_size, &stats).await;
     }
-    flush(&backend, &mut spans, &mut logs, batch_size, &stats).await;
+    rx.close();
+    overflow_rx.close();
+    drain_and_flush(
+        &mut rx,
+        &mut overflow_rx,
+        &backend,
+        &mut spans,
+        &mut logs,
+        batch_size,
+        &stats,
+    )
+    .await;
 }
 
 async fn flush(
@@ -1024,9 +1107,11 @@ mod tests {
     #[test]
     fn queue_overflow_counts_drops_and_warns_once_per_burst() {
         let (tx, mut rx) = mpsc::channel(2);
+        let (overflow_tx, _overflow_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(Stats::default());
         let queue = Queue {
             tx,
+            overflow_tx,
             stats: stats.clone(),
         };
         let tracer = Tracer::new(Sink::export(queue));
@@ -1099,5 +1184,57 @@ mod tests {
             .shutdown_with_idle_timeout(Duration::from_millis(150))
             .await;
         assert_eq!((counts.exported_spans, counts.dropped_spans), (10, 0));
+    }
+
+    #[tokio::test]
+    async fn finalization_burst_overflows_without_dropping_spans() {
+        use otlp::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+        use otlp::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+
+        struct Accept;
+        #[tonic::async_trait]
+        impl TraceService for Accept {
+            async fn export(
+                &self,
+                _: tonic::Request<ExportTraceServiceRequest>,
+            ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+                Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+            }
+        }
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(Accept))
+                .serve(addr),
+        );
+        let config = ExportConfig::Otlp {
+            endpoint: format!("http://{addr}"),
+            max_export_batch_size: 8,
+        };
+        let exporter = Exporter::start_with_capacity(&config, 4).unwrap().unwrap();
+        let stats = exporter.queue.stats.clone();
+        let mut mapper = crate::otel::mapper::OtelMapper::new(exporter.tracer(), None);
+        mapper.on_build_started("test-uuid", "build", Some(1_000_000_000), None);
+        mapper.compact_streaming_active = true;
+        for i in 0..48 {
+            mapper.on_action_completed(crate::otel::mapper::ActionCompletedEvent {
+                label: Some("//pkg:t".into()),
+                mnemonic: Some("CppCompile".into()),
+                success: true,
+                primary_output: Some(format!("bazel-out/a{i}.o")),
+                start_time_nanos: Some(1_100_000_000),
+                end_time_nanos: Some(1_200_000_000),
+                ..Default::default()
+            });
+        }
+        mapper.finish();
+        let counts = exporter.shutdown().await;
+        // 48 deferred actions + 1 synthetic target + 1 root span, all ended synchronously in finish().
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (50, 0));
+        assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
     }
 }
