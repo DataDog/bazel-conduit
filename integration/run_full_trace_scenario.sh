@@ -47,6 +47,11 @@ echo "Building conduit..."
 bazel build //rust/conduit:conduit
 CONDUIT_BIN="${REPO_ROOT}/bazel-bin/rust/conduit/conduit"
 
+command -v lsof >/dev/null 2>&1 || {
+  echo "error: lsof is required to verify conduit port readiness" >&2
+  exit 1
+}
+
 if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
   echo "error: port ${PORT} is already in use" >&2
   exit 1
@@ -65,12 +70,7 @@ for _ in $(seq 1 50); do
     echo "error: conduit exited before listening on 127.0.0.1:${PORT}" >&2
     exit 1
   fi
-  if command -v lsof >/dev/null 2>&1; then
-    if lsof -nP -a -p "${CONDUIT_PID}" -iTCP:"${PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-  elif (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+  if lsof -nP -a -p "${CONDUIT_PID}" -iTCP:"${PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
     ready=1
     break
   fi
