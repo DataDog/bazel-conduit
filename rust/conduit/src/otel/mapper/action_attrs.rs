@@ -71,7 +71,7 @@ pub(super) fn build_action_attrs(
         attrs.push(KeyValue::new(BAZEL_ACTION_COMMAND_LINE, capped));
     }
     if let Some(v) = ev.stderr_path.as_deref() {
-        attrs.push(KeyValue::new(BAZEL_ACTION_STDERR, v.to_string()));
+        attrs.push(KeyValue::new(BAZEL_ACTION_STDERR, super::strip_url_credentials(v)));
     }
 
     attrs

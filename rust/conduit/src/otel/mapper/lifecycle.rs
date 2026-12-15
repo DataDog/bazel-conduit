@@ -221,7 +221,8 @@ impl OtelMapper {
                 "BUILD_HOST" => BAZEL_WORKSPACE_HOST.to_string(),
                 _ => format!("bazel.workspace.{}", key.to_lowercase()),
             };
-            let scrubbed = self.redactor.scrub_value_by_name(key, value).into_owned();
+            let scrubbed = self.redactor.scrub_value_by_name(key, value);
+            let scrubbed = super::strip_url_credentials(&scrubbed);
             self.set_root_attr(KeyValue::new(attr_key, scrubbed));
         }
     }

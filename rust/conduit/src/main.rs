@@ -192,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
         },
         other => anyhow::bail!("invalid --export '{other}' (expected none, stdout or otlp)"),
     };
-    info!(mode = %safe(&format!("{export_config:?}")), "Export mode configured");
+    info!(mode = %safe(&format_export_config(&export_config)), "Export mode configured");
 
     let redactor = args.build_redactor();
     if redactor.is_enabled() {
@@ -305,4 +305,41 @@ async fn serve(
         }
     };
     run_server(addr, make_router, shutdown).await
+}
+
+fn format_export_config(config: &ExportConfig) -> String {
+    match config {
+        ExportConfig::None => "None".to_string(),
+        ExportConfig::Stdout => "Stdout".to_string(),
+        ExportConfig::Otlp {
+            endpoint,
+            max_export_batch_size,
+        } => format!(
+            "Otlp {{ endpoint: {:?}, max_export_batch_size: {} }}",
+            conduit_lib::otel::redact::strip_url_credentials(endpoint).as_ref(),
+            max_export_batch_size,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_export_config_log_strips_otlp_endpoint_credentials() {
+        let otlp = ExportConfig::Otlp {
+            endpoint: "https://user:s3cr3t@otlp.example.com:4317/v1".to_string(),
+            max_export_batch_size: 512,
+        };
+        let rendered = format_export_config(&otlp);
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("user:"), "{rendered}");
+        assert_eq!(
+            rendered,
+            "Otlp { endpoint: \"https://otlp.example.com:4317/v1\", max_export_batch_size: 512 }"
+        );
+        assert_eq!(format_export_config(&ExportConfig::None), "None");
+        assert_eq!(format_export_config(&ExportConfig::Stdout), "Stdout");
+    }
 }

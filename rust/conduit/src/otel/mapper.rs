@@ -748,8 +748,11 @@ impl OtelMapper {
                     self.set_vcs_attrs([VCS_REF_HEAD_REVISION, GIT_COMMIT_SHA], value.clone())
                 }
                 "BRANCH" => self.set_vcs_attrs([VCS_REF_HEAD_NAME, GIT_BRANCH], value.clone()),
-                _ => self
-                    .set_root_attr(KeyValue::new(format!("bazel.metadata.{key}"), value.clone())),
+                _ => {
+                    let scrubbed = self.redactor.scrub_value_by_name(key, value);
+                    let scrubbed = strip_url_credentials(&scrubbed);
+                    self.set_root_attr(KeyValue::new(format!("bazel.metadata.{key}"), scrubbed));
+                }
             }
         }
     }
