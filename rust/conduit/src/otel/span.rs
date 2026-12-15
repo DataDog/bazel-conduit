@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -271,6 +272,13 @@ impl Sink {
             }
         }
     }
+
+    fn send_overflow(&self, item: Item) {
+        match &self.0 {
+            SinkInner::Export(queue) => queue.push_overflow(item),
+            _ => self.send(item),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -282,14 +290,29 @@ impl MemorySpans {
     }
 }
 
-type SharedAttributes = Arc<Mutex<Vec<KeyValue>>>;
+#[derive(Default)]
+struct TracerScope {
+    shared: Mutex<Vec<KeyValue>>,
+    finalizing: AtomicBool,
+}
+
+pub(crate) struct FinalizationGuard {
+    scope: Arc<TracerScope>,
+    prev: bool,
+}
+
+impl Drop for FinalizationGuard {
+    fn drop(&mut self) {
+        self.scope.finalizing.store(self.prev, Ordering::Relaxed);
+    }
+}
 
 /// A live span. Ends (at "now") when dropped without an explicit end.
 pub struct Span {
     span_context: SpanContext,
     data: Option<SpanData>,
     sink: Sink,
-    shared: SharedAttributes,
+    scope: Arc<TracerScope>,
 }
 
 impl Span {
@@ -342,12 +365,16 @@ impl Span {
     pub fn end_with_timestamp(&mut self, end: SystemTime) {
         if let Some(mut data) = self.data.take() {
             data.end_time = end.max(data.start_time);
-            for kv in self.shared.lock().unwrap().iter() {
+            for kv in self.scope.shared.lock().unwrap().iter() {
                 if !data.attributes.iter().any(|a| a.key == kv.key) {
                     data.attributes.push(kv.clone());
                 }
             }
-            self.sink.send(Item::Span(data));
+            if self.scope.finalizing.load(Ordering::Relaxed) {
+                self.sink.send_overflow(Item::Span(data));
+            } else {
+                self.sink.send(Item::Span(data));
+            }
         }
     }
 }
@@ -476,14 +503,14 @@ impl SpanBuilder {
 #[derive(Clone, Default)]
 pub struct Tracer {
     sink: Sink,
-    shared: SharedAttributes,
+    scope: Arc<TracerScope>,
 }
 
 impl Tracer {
     pub fn new(sink: Sink) -> Self {
         Self {
             sink,
-            shared: SharedAttributes::default(),
+            scope: Arc::default(),
         }
     }
 
@@ -492,10 +519,18 @@ impl Tracer {
         Self::new(self.sink.clone())
     }
 
+    pub(crate) fn enter_finalization(&self) -> FinalizationGuard {
+        let prev = self.scope.finalizing.swap(true, Ordering::Relaxed);
+        FinalizationGuard {
+            scope: self.scope.clone(),
+            prev,
+        }
+    }
+
     /// Adds (or replaces) an attribute on every span of this tracer that has
     /// not ended yet, including ones already started.
     pub fn set_shared_attribute(&self, kv: KeyValue) {
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.scope.shared.lock().unwrap();
         match shared.iter_mut().find(|a| a.key == kv.key) {
             Some(existing) => existing.value = kv.value,
             None => shared.push(kv),
@@ -534,7 +569,7 @@ impl Tracer {
                 status: Status::Unset,
             }),
             sink: self.sink.clone(),
-            shared: self.shared.clone(),
+            scope: self.scope.clone(),
         }
     }
 }
@@ -551,6 +586,10 @@ impl Logger {
 
     pub fn emit(&self, record: LogData) {
         self.sink.send(Item::Log(record));
+    }
+
+    pub(crate) fn emit_overflow(&self, record: LogData) {
+        self.sink.send_overflow(Item::Log(record));
     }
 }
 

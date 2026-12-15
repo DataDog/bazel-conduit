@@ -347,7 +347,7 @@ pub struct OtelMapper {
     /// action spans stay open until `TargetCompleted` / `finish()` so
     /// arriving spawns can backfill attrs onto them; when clear, action
     /// spans end immediately as in the pre-streaming codepath.
-    compact_streaming_active: bool,
+    pub(super) compact_streaming_active: bool,
 
     /// Live compact-exec-log tailer (spawned on `on_exec_log_detected`).
     /// `None` if the compact log isn't enabled — in that case action spans
@@ -405,6 +405,9 @@ pub struct OtelMapper {
     action_seq: u64,
     deferred_tests: BTreeMap<String, Vec<test_results::DeferredTest>>,
     pending_test_summaries: HashMap<String, Vec<KeyValue>>,
+    /// Keys of actions currently in `action_budget`, so evicting a sibling
+    /// sharing an output alias does not discard a kept action's spawns.
+    budget_keys: HashMap<ActionSpanKey, usize>,
     /// Keys of actions the budget dropped, so their exec-log spawns aren't
     /// resurrected as orphans.
     budget_dropped: HashSet<ActionSpanKey>,
@@ -489,6 +492,7 @@ impl OtelMapper {
             action_seq: 0,
             deferred_tests: BTreeMap::new(),
             pending_test_summaries: HashMap::new(),
+            budget_keys: HashMap::new(),
             budget_dropped: HashSet::new(),
             deferred_targets: HashMap::new(),
             suppressed_actions: 0,
@@ -869,6 +873,7 @@ impl OtelMapper {
         self.deferred_tests.clear();
         self.pending_test_summaries.clear();
         self.action_seq = 0;
+        self.budget_keys.clear();
         self.budget_dropped.clear();
         self.deferred_targets.clear();
         self.suppressed_actions = 0;
@@ -915,6 +920,7 @@ impl OtelMapper {
     /// Call before [`Self::finish`] from async contexts; `finish()` then sees
     /// no active tailer and skips the synchronous fallback.
     pub async fn drain_exec_log(&mut self) -> Option<Result<(), String>> {
+        let _finalizing = self.tracer.enter_finalization();
         finalization::drain_and_stop_tailer_async(self, None).await
     }
 
@@ -922,6 +928,7 @@ impl OtelMapper {
         &mut self,
         stop: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Option<Result<(), String>> {
+        let _finalizing = self.tracer.enter_finalization();
         finalization::drain_and_stop_tailer_async(self, Some(stop)).await
     }
 
@@ -952,6 +959,7 @@ impl OtelMapper {
 
     /// End all remaining spans (call after last BEP event).
     pub fn finish(&mut self) {
+        let _finalizing = self.tracer.enter_finalization();
         let effective_end = self.root_span_end_from_wall_nanos.or(self.finish_time_nanos);
 
         // Drain the compact-log tailer's post-`close()` final chunk before

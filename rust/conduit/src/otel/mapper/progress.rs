@@ -62,13 +62,13 @@ pub(super) fn handle_progress(mapper: &mut OtelMapper, stderr: Option<&str>, std
         LogMode::All => mapper.all_logs.feed(&stderr, &stdout),
         _ => mapper.error_logs.feed(&stderr, &stdout),
     };
-    emit(mapper, records);
+    emit(mapper, records, false);
 }
 
 pub(super) fn handle_test_summary(mapper: &mut OtelMapper, label: &str, failed: bool) {
     if mapper.log_mode == LogMode::Errors {
         let records = mapper.error_logs.test_summary(label, failed);
-        emit(mapper, records);
+        emit(mapper, records, false);
     }
 }
 
@@ -77,10 +77,10 @@ pub(super) fn flush_progress(mapper: &mut OtelMapper) {
     let mut records = mapper.all_logs.flush();
     records.extend(mapper.error_logs.flush());
     mapper.suppressed_logs += std::mem::take(&mut mapper.error_logs.dropped);
-    emit(mapper, records);
+    emit(mapper, records, true);
 }
 
-fn emit(mapper: &mut OtelMapper, records: Vec<Record>) {
+fn emit(mapper: &mut OtelMapper, records: Vec<Record>, overflow: bool) {
     let (Some(logger), Some(cx)) = (mapper.logger.as_ref(), mapper.root_context.as_ref()) else {
         return;
     };
@@ -91,13 +91,18 @@ fn emit(mapper: &mut OtelMapper, records: Vec<Record>) {
             continue;
         }
         mapper.log_records += 1;
-        logger.emit(LogData {
+        let data = LogData {
             timestamp: SystemTime::now(),
             span_context,
             severity: record.severity,
             body: cap(&mapper.redactor.scrub_text(&record.body)),
             attributes: Vec::new(),
-        });
+        };
+        if overflow {
+            logger.emit_overflow(data);
+        } else {
+            logger.emit(data);
+        }
     }
 }
 

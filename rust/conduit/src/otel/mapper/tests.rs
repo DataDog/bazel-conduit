@@ -2669,6 +2669,118 @@ fn lightweight_budget_dropped_action_spawns_are_not_synthesised() {
     );
 }
 
+#[test]
+fn lightweight_eviction_drops_buffered_and_late_spawns() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.compact_streaming_active = true;
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Lightweight, 500, 2));
+
+    let mut pre_spawn = SpawnExec {
+        mnemonic: "Genrule".into(),
+        ..missed_spawn("//:fast", "bazel-out/fast_alt.h")
+    };
+    pre_spawn.listed_outputs.push("bazel-out/:fast".into());
+    pre_spawn.listed_outputs.push("bazel-out/fast_extra.o".into());
+    mapper.on_compact_spawn(pre_spawn);
+    assert_eq!(mapper.pending_spawns.len(), 1);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 2);
+
+    let mut shared_pre = SpawnExec {
+        mnemonic: "Genrule".into(),
+        runner: "remote".into(),
+        ..missed_spawn("//pkg:shared", "bazel-out/kept.h")
+    };
+    shared_pre.listed_outputs.push("bazel-out/shared.h".into());
+    mapper.on_compact_spawn(shared_pre);
+    assert_eq!(mapper.pending_spawns.len(), 2);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 3);
+
+    mapper.on_action_completed(timed_action("//:fast", true, 5));
+    mapper.on_action_completed(timed_action("//:slow", true, 50));
+    assert_eq!(mapper.pending_spawns.len(), 2);
+
+    // Pushing kept.h (40ms) evicts //:fast (5ms) and drops its buffered bucket + aliases.
+    mapper.on_action_completed(ActionCompletedEvent {
+        end_time_nanos: Some(1_040_000_000),
+        ..action_event_for("//pkg:shared", "Genrule", "bazel-out/kept.h")
+    });
+    assert_eq!(mapper.pending_spawns.len(), 1);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 1);
+    assert_eq!(mapper.suppressed_spawns, 1);
+
+    let mut late_spawn = SpawnExec {
+        mnemonic: "Genrule".into(),
+        ..missed_spawn("//:fast", "bazel-out/fast_retry.h")
+    };
+    late_spawn.listed_outputs.push("bazel-out/:fast".into());
+    mapper.on_compact_spawn(late_spawn);
+    assert_eq!(mapper.pending_spawns.len(), 1);
+    assert_eq!(mapper.pending_spawn_aliases.len(), 1);
+    assert_eq!(mapper.suppressed_spawns, 2);
+
+    // Evicting a sibling keyed by shared.h must preserve kept.h's buffered spawn.
+    mapper.on_action_completed(ActionCompletedEvent {
+        end_time_nanos: Some(1_010_000_000),
+        ..action_event_for("//pkg:shared", "Genrule", "bazel-out/shared.h")
+    });
+    assert_eq!(mapper.pending_spawns.len(), 1);
+    assert!(mapper.pending_spawn_aliases.is_empty());
+    assert_eq!(mapper.suppressed_spawns, 2);
+
+    // A post-eviction spawn for kept.h that also lists shared.h must not be suppressed.
+    let mut shared_post = SpawnExec {
+        mnemonic: "Genrule".into(),
+        runner: "remote".into(),
+        ..missed_spawn("//pkg:shared", "bazel-out/kept.h")
+    };
+    shared_post.listed_outputs.push("bazel-out/shared.h".into());
+    mapper.on_compact_spawn(shared_post);
+    assert_eq!(mapper.pending_spawns.len(), 1);
+    assert_eq!(mapper.suppressed_spawns, 2);
+
+    let kept_spawn = SpawnExec {
+        mnemonic: "Genrule".into(),
+        runner: "remote".into(),
+        ..missed_spawn("//:slow", "bazel-out/:slow")
+    };
+    mapper.on_compact_spawn(kept_spawn);
+    assert_eq!(mapper.pending_spawns.len(), 2);
+
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    assert_eq!(
+        action_names(&spans),
+        ["action Genrule //:slow", "action Genrule //pkg:shared"]
+    );
+    let slow = find_span(&spans, |s| s.name == "action Genrule //:slow").expect("kept //:slow");
+    assert_eq!(attr_value(&slow, BAZEL_ACTION_SPAWN_COUNT).as_deref(), Some("1"));
+    assert_eq!(attr_value(&slow, BAZEL_ACTION_SPAWN_RUNNER).as_deref(), Some("remote"));
+    let shared = find_span(&spans, |s| s.name == "action Genrule //pkg:shared")
+        .expect("kept //pkg:shared");
+    assert_eq!(attr_value(&shared, BAZEL_ACTION_SPAWN_COUNT).as_deref(), Some("2"));
+    assert_eq!(attr_value(&shared, BAZEL_ACTION_SPAWN_RUNNER).as_deref(), Some("remote"));
+    let spawn_spans: Vec<&SpanData> = spans.iter().filter(|s| s.name.starts_with("spawn ")).collect();
+    assert_eq!(spawn_spans.len(), 3);
+    assert_eq!(
+        spawn_spans
+            .iter()
+            .filter(|s| s.parent_span_id == slow.span_context.span_id())
+            .count(),
+        1
+    );
+    assert_eq!(
+        spawn_spans
+            .iter()
+            .filter(|s| s.parent_span_id == shared.span_context.span_id())
+            .count(),
+        2
+    );
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_SPAWNS).as_deref(), Some("2"));
+    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_ACTIONS).as_deref(), Some("2"));
+}
+
 /// A successful, fast, cache-hit orphan spawn is dropped: no synthetic
 /// action, no spawn span, and the drop is counted on the root span.
 #[test]
