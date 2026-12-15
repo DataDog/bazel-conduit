@@ -36,8 +36,15 @@ fn drain_buffered_spawns(
     rx: &mut tokio::sync::mpsc::Receiver<SpawnExec>,
     drained: &mut u64,
     stop: &mut DrainStop,
+    hard_cap_reached: impl Fn() -> bool,
 ) {
     loop {
+        if hard_cap_reached() {
+            if !rx.is_empty() {
+                *stop = DrainStop::HardCap;
+            }
+            break;
+        }
         match rx.try_recv() {
             Ok(spawn) => {
                 mapper.on_compact_spawn(spawn);
@@ -137,8 +144,10 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
     while !state.handle.is_finished() && std::time::Instant::now() < worker_exit_deadline {
         std::thread::sleep(TAILER_SYNC_POLL_INTERVAL);
     }
-    if state.handle.is_finished() {
-        drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop);
+    if state.handle.is_finished() && !matches!(stop, DrainStop::HardCap) {
+        drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop, || {
+            std::time::Instant::now() >= hard_deadline
+        });
     }
 
     Some(finish_tailer_drain(
@@ -214,8 +223,14 @@ pub(super) async fn drain_and_stop_tailer_async(
             Ok(Ok(())) | Err(_) => None,
         };
 
-    if state.handle.is_finished() {
-        drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut drain_stop);
+    if state.handle.is_finished() && !matches!(drain_stop, DrainStop::HardCap) {
+        drain_buffered_spawns(
+            mapper,
+            &mut state.handle.rx,
+            &mut drained,
+            &mut drain_stop,
+            || tokio::time::Instant::now() >= hard_deadline,
+        );
     }
 
     Some(finish_tailer_drain(
