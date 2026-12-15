@@ -7,26 +7,78 @@ use super::super::attributes::*;
 use super::{nanos_to_system_time, shorten_label, spawn_time_range, ActionSpanInfo, ActionSpanKey, OtelMapper};
 use spawn_proto::tools::protos::SpawnExec;
 use std::time::Duration;
+use tokio::sync::mpsc::error::TryRecvError;
 use tracing::{debug, info, warn};
 
-const TAILER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const TAILER_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const TAILER_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(60);
+// Stays inside gRPC SHUTDOWN_DRAIN_TIMEOUT (3 s) so SIGTERM leaves room for finish() and exporter flush.
+const TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(1);
 const TAILER_WORKER_EXIT_TIMEOUT: Duration = Duration::from_millis(300);
+const TAILER_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainStop {
+    Eof,
+    IdleTimeout,
+    HardCap,
+}
+
+fn tailer_drain_max_timeout(shut_down: bool) -> Duration {
+    if shut_down {
+        TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT
+    } else {
+        TAILER_DRAIN_MAX_TIMEOUT
+    }
+}
+
+fn drain_buffered_spawns(
+    mapper: &mut OtelMapper,
+    rx: &mut tokio::sync::mpsc::Receiver<SpawnExec>,
+    drained: &mut u64,
+    stop: &mut DrainStop,
+) {
+    loop {
+        match rx.try_recv() {
+            Ok(spawn) => {
+                mapper.on_compact_spawn(spawn);
+                *drained += 1;
+            }
+            Err(TryRecvError::Disconnected) => {
+                *stop = DrainStop::Eof;
+                break;
+            }
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+}
 
 fn finish_tailer_drain(
     mapper: &mut OtelMapper,
     handle: &crate::exec_log::tailer::TailerHandle,
-    drained: Vec<SpawnExec>,
+    drained: u64,
+    stop: DrainStop,
     join_error: Option<String>,
 ) -> Result<(), String> {
     debug!(
-        count = drained.len(),
+        count = drained,
         "Drained compact exec log tailer at finish()",
     );
-    for spawn in drained {
-        mapper.on_compact_spawn(spawn);
-    }
 
     let spawns_received = mapper.compact_spawns_received;
+    let stop_reason = match stop {
+        DrainStop::Eof => None,
+        DrainStop::IdleTimeout => Some("idle_timeout"),
+        DrainStop::HardCap => Some("hard_cap"),
+    };
+    if let Some(reason) = stop_reason {
+        warn!(
+            drained,
+            spawns_received,
+            reason,
+            "Compact exec log tailer stopped before reaching EOF; trailing spawns may be truncated",
+        );
+    }
     match handle.take_error().or(join_error) {
         Some(error) => {
             warn!(spawns_received, error, "Compact exec log tailer failed");
@@ -46,32 +98,55 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
         return None;
     };
     state.handle.shutdown();
-    let deadline = std::time::Instant::now() + TAILER_DRAIN_TIMEOUT;
-    let mut drained = Vec::new();
-    loop {
-        let mut got_any = false;
-        while let Ok(spawn) = state.handle.rx.try_recv() {
-            drained.push(spawn);
-            got_any = true;
+    let start = std::time::Instant::now();
+    let hard_deadline = start + tailer_drain_max_timeout(mapper.shut_down);
+    let mut idle_deadline = start + TAILER_DRAIN_IDLE_TIMEOUT;
+    let mut drained: u64 = 0;
+    let mut stop = loop {
+        match state.handle.rx.try_recv() {
+            Ok(spawn) => {
+                mapper.on_compact_spawn(spawn);
+                drained += 1;
+                let now = std::time::Instant::now();
+                if now >= hard_deadline {
+                    break DrainStop::HardCap;
+                }
+                idle_deadline = now + TAILER_DRAIN_IDLE_TIMEOUT;
+            }
+            Err(TryRecvError::Disconnected) => break DrainStop::Eof,
+            Err(TryRecvError::Empty) => {
+                let now = std::time::Instant::now();
+                if now >= hard_deadline {
+                    break DrainStop::HardCap;
+                }
+                if now >= idle_deadline {
+                    break DrainStop::IdleTimeout;
+                }
+                if state.handle.is_finished() {
+                    break DrainStop::Eof;
+                }
+                let sleep_for = hard_deadline
+                    .min(idle_deadline)
+                    .saturating_duration_since(now)
+                    .min(TAILER_SYNC_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
         }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        if state.handle.is_finished() && !got_any {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    };
 
     let worker_exit_deadline = std::time::Instant::now() + TAILER_WORKER_EXIT_TIMEOUT;
     while !state.handle.is_finished() && std::time::Instant::now() < worker_exit_deadline {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(TAILER_SYNC_POLL_INTERVAL);
     }
-    while let Ok(spawn) = state.handle.rx.try_recv() {
-        drained.push(spawn);
-    }
+    drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop);
 
-    Some(finish_tailer_drain(mapper, &state.handle, drained, None))
+    Some(finish_tailer_drain(
+        mapper,
+        &state.handle,
+        drained,
+        stop,
+        None,
+    ))
 }
 
 /// Async equivalent of [`drain_and_stop_tailer`] for gRPC stream finalization.
@@ -85,13 +160,29 @@ pub(super) async fn drain_and_stop_tailer_async(
     };
     state.handle.shutdown();
 
-    let mut drained = Vec::new();
-    let _ = tokio::time::timeout(TAILER_DRAIN_TIMEOUT, async {
-        while let Some(spawn) = state.handle.rx.recv().await {
-            drained.push(spawn);
+    let hard_deadline = tokio::time::Instant::now() + tailer_drain_max_timeout(mapper.shut_down);
+    let mut drained: u64 = 0;
+    let mut stop = loop {
+        let remaining = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break DrainStop::HardCap;
         }
-    })
-    .await;
+        let step = TAILER_DRAIN_IDLE_TIMEOUT.min(remaining);
+        match tokio::time::timeout(step, state.handle.rx.recv()).await {
+            Ok(Some(spawn)) => {
+                mapper.on_compact_spawn(spawn);
+                drained += 1;
+            }
+            Ok(None) => break DrainStop::Eof,
+            Err(_) => {
+                break if remaining <= TAILER_DRAIN_IDLE_TIMEOUT {
+                    DrainStop::HardCap
+                } else {
+                    DrainStop::IdleTimeout
+                };
+            }
+        }
+    };
 
     let join_error =
         match tokio::time::timeout(TAILER_WORKER_EXIT_TIMEOUT, state.handle.wait()).await {
@@ -99,14 +190,13 @@ pub(super) async fn drain_and_stop_tailer_async(
             Ok(Ok(())) | Err(_) => None,
         };
 
-    while let Ok(spawn) = state.handle.rx.try_recv() {
-        drained.push(spawn);
-    }
+    drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop);
 
     Some(finish_tailer_drain(
         mapper,
         &state.handle,
         drained,
+        stop,
         join_error,
     ))
 }

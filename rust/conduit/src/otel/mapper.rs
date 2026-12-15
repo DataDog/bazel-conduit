@@ -183,8 +183,8 @@ pub struct ActionSpanInfo {
 ///
 /// Owned by [`OtelMapper`] while a compact log is being tailed. Dropping it
 /// implicitly signals the tailer to shut down (via the `mpsc::Sender` drop),
-/// but `finish()` does an orderly shutdown with a 2 s drain window first so
-/// the post-`close()` final chunk + frame terminator make it through.
+/// but `finish()` does an orderly shutdown with an idle-progress drain window
+/// and hard cap first so the post-`close()` tail can finish decoding.
 pub(crate) struct ExecLogState {
     /// Filesystem path of the compact log, retained for diagnostic logging
     /// in case the tailer aborts mid-build and we need to point a human at
@@ -900,10 +900,10 @@ impl OtelMapper {
     /// (it happens in `SpawnLogModule.afterCommand` before
     /// `BuildCompleteEvent` is published), so the final chunk + frame
     /// terminator are guaranteed to be on disk; the only question is
-    /// whether the tailer has consumed and forwarded them yet. 2 s of
-    /// slack is generous — typical decode of a final 128 KiB chunk +
-    /// 200–600 entry burst takes <100 ms — but cheap insurance against
-    /// transient slowness without holding the mapper for arbitrary time.
+    /// whether the tailer has consumed and forwarded them yet. An idle
+    /// timeout reset on each arriving spawn lets long zstd decodes finish
+    /// while a hard cap (tightened on SIGTERM shutdown) prevents unbounded
+    /// hangs.
     fn drain_and_stop_tailer(&mut self) -> Option<Result<(), String>> {
         finalization::drain_and_stop_tailer(self)
     }
