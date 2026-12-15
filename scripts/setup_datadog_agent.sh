@@ -50,6 +50,7 @@ Usage: setup_datadog_agent.sh [--no-restart] [--no-conduit] [--dry-run]
   -h, --help        Show this help
 
 Env overrides:
+  DD_YAML                Path to datadog.yaml                   (default: OS standard path)
   CONDUIT_BES_PORT       Port conduit listens on for BES        (default: 8080)
   CONDUIT_EXEC_LOG       Opt into per-spawn detail: workspace-relative path for
                          --execution_log_compact_file=%workspace%/<path> and run
@@ -76,7 +77,7 @@ fi
 # ---------- platform detection ----------------------------------------------
 case "$(uname -s)" in
   Darwin)
-    DD_YAML="/opt/datadog-agent/etc/datadog.yaml"
+    DD_YAML="${DD_YAML:-/opt/datadog-agent/etc/datadog.yaml}"
     # The installer registers either a system LaunchDaemon or a per-user
     # LaunchAgent; `kickstart -k` needs the label already loaded.
     if launchctl print system/com.datadoghq.agent >/dev/null 2>&1; then
@@ -86,7 +87,7 @@ case "$(uname -s)" in
     fi
     ;;
   Linux)
-    DD_YAML="/etc/datadog-agent/datadog.yaml"
+    DD_YAML="${DD_YAML:-/etc/datadog-agent/datadog.yaml}"
     RESTART_CMD=(sudo systemctl restart datadog-agent)
     ;;
   *)
@@ -113,17 +114,43 @@ read_priv() {
 }
 
 # ---------- step 1: discover/pick OTLP gRPC port -----------------------------
+has_top_level_key() {
+  local key="$1"
+  # shellcheck disable=SC2016
+  read_priv awk -v k="$key" '
+    $0 ~ "^" k ":([[:space:]]|#|$)" { found=1; exit }
+    END { print (found ? 1 : 0) }
+  ' "$DD_YAML"
+}
+
 extract_existing_grpc_port() {
-  # Look for the first `endpoint: <host>:<port>` under an `otlp_config:` block.
-  # KISS: assume the first `endpoint:` after `otlp_config:` is the gRPC one
-  # (Datadog's own example yaml lists grpc before http).
+  # Parse only the `grpc:` subsection under `otlp_config:` so a preceding `http:` block is ignored.
+  # shellcheck disable=SC2016
   read_priv awk '
-    /^otlp_config:/        { in_otlp=1; next }
-    in_otlp && /^[^[:space:]#]/ { in_otlp=0 }
-    in_otlp && /^[[:space:]]+endpoint:[[:space:]]*/ {
-      sub(/^[[:space:]]+endpoint:[[:space:]]*/, "")
-      gsub(/["'"'"']/, "")
-      n=split($0, a, ":"); print a[n]; exit
+    /^otlp_config:([[:space:]]|#|$)/ { in_otlp=1; in_grpc=0; next }
+    in_otlp && /^[^[:space:]#]/      { in_otlp=0; in_grpc=0 }
+    !in_otlp                         { next }
+    /^[[:space:]]*(#|$)/             { next }
+    {
+      match($0, /^[[:space:]]*/)
+      indent = RLENGTH
+    }
+    in_grpc && indent <= grpc_indent { in_grpc=0 }
+    /^[[:space:]]+grpc:([[:space:]]|#|$)/ {
+      in_grpc=1
+      grpc_indent=indent
+      next
+    }
+    in_grpc && /^[[:space:]]+endpoint:[[:space:]]*/ {
+      val = $0
+      sub(/^[[:space:]]+endpoint:[[:space:]]*/, "", val)
+      sub(/[[:space:]]*#.*$/, "", val)
+      gsub(/["'"'"'[:space:]]/, "", val)
+      n = split(val, a, ":")
+      if (n >= 2 && a[n] ~ /^[0-9]+$/) {
+        print a[n]
+        exit
+      }
     }
   ' "$DD_YAML"
 }
@@ -137,13 +164,20 @@ port_in_use() {
   fi
 }
 
-EXISTING_PORT="$(extract_existing_grpc_port)" || err "cannot read $DD_YAML"
-if [[ -n "$EXISTING_PORT" ]]; then
-  OTLP_GRPC_PORT="$EXISTING_PORT"
-  HAS_OTLP=1
-  log "reusing existing otlp_config gRPC port: $OTLP_GRPC_PORT"
+HAS_OTLP="$(has_top_level_key otlp_config)" || err "cannot read $DD_YAML"
+HAS_LOGS_ENABLED=0
+
+if (( HAS_OTLP )); then
+  EXISTING_PORT="$(extract_existing_grpc_port)" || err "cannot read $DD_YAML"
+  if [[ -n "$EXISTING_PORT" ]]; then
+    OTLP_GRPC_PORT="$EXISTING_PORT"
+    log "reusing existing otlp_config gRPC port: $OTLP_GRPC_PORT"
+  else
+    OTLP_GRPC_PORT=4317
+    log "existing otlp_config has no grpc endpoint; assuming default port $OTLP_GRPC_PORT"
+  fi
 else
-  HAS_OTLP=0
+  HAS_LOGS_ENABLED="$(has_top_level_key logs_enabled)" || err "cannot read $DD_YAML"
   OTLP_GRPC_PORT=""
   for p in "${PORT_CANDIDATES[@]}"; do
     if ! port_in_use "$p" && ! port_in_use "$((p + 1))"; then OTLP_GRPC_PORT="$p"; break; fi
@@ -154,6 +188,11 @@ fi
 OTLP_HTTP_PORT=$((OTLP_GRPC_PORT + 1))
 
 # ---------- step 2: append otlp_config to datadog.yaml -----------------------
+LOGS_ENABLED_LINE=""
+if (( ! HAS_OTLP )) && (( ! HAS_LOGS_ENABLED )); then
+  LOGS_ENABLED_LINE=$'\nlogs_enabled: true'
+fi
+
 # The leading blank line also terminates a last line that lacks a newline.
 OTLP_BLOCK="
 # >>> conduit-managed >>>
@@ -162,14 +201,13 @@ otlp_config:
   receiver:
     protocols:
       grpc:
-        endpoint: 0.0.0.0:${OTLP_GRPC_PORT}
+        endpoint: 127.0.0.1:${OTLP_GRPC_PORT}
       http:
-        endpoint: 0.0.0.0:${OTLP_HTTP_PORT}
+        endpoint: 127.0.0.1:${OTLP_HTTP_PORT}
   traces:
     enabled: true
   logs:
-    enabled: true
-logs_enabled: true
+    enabled: true${LOGS_ENABLED_LINE}
 # <<< conduit-managed <<<"
 
 SKIP_WRITE="$HAS_OTLP"
@@ -177,12 +215,18 @@ if (( SKIP_WRITE )); then
   log "datadog.yaml already has otlp_config; skipping rewrite and restart"
 elif (( DRY_RUN )); then
   log "dry-run: would append to $DD_YAML:"
+  if (( HAS_LOGS_ENABLED )); then
+    note "logs_enabled already present in $DD_YAML; omitting duplicate key"
+  fi
   printf '%s\n' "$OTLP_BLOCK"
 else
   BACKUP="${DD_YAML}.bak.$(date +%Y%m%d-%H%M%S)"
   log "backing up $DD_YAML -> $BACKUP"
   run_priv cp -p "$DD_YAML" "$BACKUP"
   log "appending otlp_config to $DD_YAML"
+  if (( HAS_LOGS_ENABLED )); then
+    note "logs_enabled already present in $DD_YAML; omitting duplicate key"
+  fi
   # Appending in place keeps the owner, mode and ACLs of a file that holds
   # the API key.
   printf '%s\n' "$OTLP_BLOCK" | run_priv tee -a "$DD_YAML" >/dev/null
