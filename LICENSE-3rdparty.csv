@@ -9,7 +9,7 @@ anyhow,https://github.com/dtolnay/anyhow,MIT OR Apache-2.0,David Tolnay <dtolnay
 async-stream,https://github.com/tokio-rs/async-stream,MIT,Carl Lerche <me@carllerche.com>
 async-stream-impl,https://github.com/tokio-rs/async-stream,MIT,Carl Lerche <me@carllerche.com>
 async-trait,https://github.com/dtolnay/async-trait,MIT OR Apache-2.0,David Tolnay <dtolnay@gmail.com>
-atomic-waker,https://github.com/smol-rs/atomic-waker,Apache-2.0 OR MIT,Stjepan Glavina <stjepang@gmail.com>; Contributors to futures-rs
+atomic-waker,https://github.com/smol-rs/atomic-waker,Apache-2.0 OR MIT,"Stjepan Glavina <stjepang@gmail.com>; Contributors to futures-rs; Alex Crichton; The Tokio Authors"
 autocfg,https://github.com/cuviper/autocfg,Apache-2.0 OR MIT,Josh Stone <cuviper@gmail.com>
 axum,https://github.com/tokio-rs/axum,MIT,Copyright axum contributors
 axum-core,https://github.com/tokio-rs/axum,MIT,Copyright axum-core contributors
@@ -68,9 +68,11 @@ leb128fmt,https://github.com/bluk/leb128fmt,MIT OR Apache-2.0,Bryant Luk <code@b
 libc,https://github.com/rust-lang/libc,MIT OR Apache-2.0,The Rust Project Developers
 libzstd,https://github.com/facebook/zstd,BSD-3-Clause OR GPL-2.0-only,"Meta Platforms, Inc. and affiliates"
 linux-raw-sys,https://github.com/sunfishcode/linux-raw-sys,Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT,Dan Gohman <dev@sunfishcode.online>
+llvm-compiler-rt,https://github.com/llvm/llvm-project/tree/main/compiler-rt,Apache-2.0 WITH LLVM-exception,LLVM Project Contributors
+llvm-libunwind,https://github.com/llvm/llvm-project/tree/main/libunwind,Apache-2.0 WITH LLVM-exception,LLVM Project Contributors
 log,https://github.com/rust-lang/log,MIT OR Apache-2.0,The Rust Project Developers
 matchers,https://github.com/hawkw/matchers,MIT,Eliza Weisman <eliza@buoyant.io>
-matchit,https://github.com/ibraheemdev/matchit,MIT AND BSD-3-Clause,Ibraheem Ahmed <ibraheem@ibraheem.ca>
+matchit,https://github.com/ibraheemdev/matchit,MIT AND BSD-3-Clause,"Ibraheem Ahmed <ibraheem@ibraheem.ca>; Julien Schmidt"
 memchr,https://github.com/BurntSushi/memchr,Unlicense OR MIT,Andrew Gallant <jamslam@gmail.com>; bluss
 mime,https://github.com/hyperium/mime,MIT OR Apache-2.0,Sean McArthur <sean@seanmonstar.com>
 mio,https://github.com/tokio-rs/mio,MIT,Carl Lerche <me@carllerche.com>; Thomas de Zeeuw <thomasdezeeuw@gmail.com>; Tokio Contributors <team@tokio.rs>
@@ -93,6 +95,7 @@ prost,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.c
 prost-build,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.com>; Lucio Franco <luciofranco14@gmail.com>; Casper Meijn <casper@meijn.net>; Tokio Contributors <team@tokio.rs>
 prost-derive,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.com>; Lucio Franco <luciofranco14@gmail.com>; Casper Meijn <casper@meijn.net>; Tokio Contributors <team@tokio.rs>
 prost-types,https://github.com/tokio-rs/prost,Apache-2.0,Dan Burkert <dan@danburkert.com>; Lucio Franco <luciofranco14@gmail.com>; Casper Meijn <casper@meijn.net>; Tokio Contributors <team@tokio.rs>
+protobuf,https://github.com/protocolbuffers/protobuf,BSD-3-Clause,Google Inc.
 protoc-gen-prost,https://github.com/neoeinstein/protoc-gen-prost,Apache-2.0,Marcus Griep <marcus@griep.us>
 protoc-gen-tonic,https://github.com/neoeinstein/protoc-gen-prost,Apache-2.0,Marcus Griep <marcus@griep.us>
 quote,https://github.com/dtolnay/quote,MIT OR Apache-2.0,David Tolnay <dtolnay@gmail.com>
@@ -104,6 +107,7 @@ rand_core,https://github.com/rust-random/rand,MIT OR Apache-2.0,The Rand Project
 regex,https://github.com/rust-lang/regex,MIT OR Apache-2.0,The Rust Project Developers; Andrew Gallant <jamslam@gmail.com>
 regex-automata,https://github.com/rust-lang/regex,MIT OR Apache-2.0,The Rust Project Developers; Andrew Gallant <jamslam@gmail.com>
 regex-syntax,https://github.com/rust-lang/regex,MIT OR Apache-2.0,The Rust Project Developers; Andrew Gallant <jamslam@gmail.com>
+rust-std,https://github.com/rust-lang/rust,Apache-2.0 OR MIT,The Rust Project Developers
 rustix,https://github.com/bytecodealliance/rustix,Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT,Dan Gohman <dev@sunfishcode.online>; Jakub Konka <kubkon@jakubkonka.com>
 rustversion,https://github.com/dtolnay/rustversion,MIT OR Apache-2.0,David Tolnay <dtolnay@gmail.com>
 semver,https://github.com/dtolnay/semver,MIT OR Apache-2.0,David Tolnay <dtolnay@gmail.com>
@@ -142,7 +146,7 @@ tracing-core,https://github.com/tokio-rs/tracing,MIT,Tokio Contributors <team@to
 tracing-log,https://github.com/tokio-rs/tracing,MIT,Tokio Contributors <team@tokio.rs>
 tracing-subscriber,https://github.com/tokio-rs/tracing,MIT,Eliza Weisman <eliza@buoyant.io>; David Barsky <me@davidbarsky.com>; Tokio Contributors <team@tokio.rs>
 try-lock,https://github.com/seanmonstar/try-lock,MIT,Sean McArthur <sean@seanmonstar.com>
-unicode-ident,https://github.com/dtolnay/unicode-ident,(MIT OR Apache-2.0) AND Unicode-3.0,David Tolnay <dtolnay@gmail.com>
+unicode-ident,https://github.com/dtolnay/unicode-ident,(MIT OR Apache-2.0) AND Unicode-3.0,"David Tolnay <dtolnay@gmail.com>; Unicode, Inc."
 unicode-xid,https://github.com/unicode-rs/unicode-xid,MIT OR Apache-2.0,erick.tryzelaar <erick.tryzelaar@gmail.com>; kwantam <kwantam@gmail.com>; Manish Goregaokar <manishsmail@gmail.com>
 utf8parse,https://github.com/alacritty/vte,Apache-2.0 OR MIT,Joe Wilm <joe@jwilm.com>; Christian Duerr <contact@christianduerr.com>
 uuid,https://github.com/uuid-rs/uuid,Apache-2.0 OR MIT,Ashley Mannix<ashleymannix@live.com.au>; Dylan DPC<dylan.dpc@gmail.com>; Hunar Roop Kahlon<hunar.roop@gmail.com>
@@ -179,6 +183,6 @@ wit-parser,https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wit-p
 zerocopy,https://github.com/google/zerocopy,BSD-2-Clause OR Apache-2.0 OR MIT,Joshua Liebow-Feeser <joshlf@google.com>; Jack Wrenn <jswrenn@amazon.com>
 zerocopy-derive,https://github.com/google/zerocopy,BSD-2-Clause OR Apache-2.0 OR MIT,Joshua Liebow-Feeser <joshlf@google.com>; Jack Wrenn <jswrenn@amazon.com>
 zmij,https://github.com/dtolnay/zmij,MIT,David Tolnay <dtolnay@gmail.com>
-zstd,https://github.com/gyscos/zstd-rs,MIT,Alexandre Bury <alexandre.bury@gmail.com>
-zstd-safe,https://github.com/gyscos/zstd-rs,MIT OR Apache-2.0,Alexandre Bury <alexandre.bury@gmail.com>
-zstd-sys,https://github.com/gyscos/zstd-rs,MIT OR Apache-2.0,Alexandre Bury <alexandre.bury@gmail.com>
+zstd,https://github.com/gyscos/zstd-rs,BSD-3-Clause,Alexandre Bury <alexandre.bury@gmail.com>
+zstd-safe,https://github.com/gyscos/zstd-rs,BSD-3-Clause,Alexandre Bury <alexandre.bury@gmail.com>
+zstd-sys,https://github.com/gyscos/zstd-rs,BSD-3-Clause AND BSD-2-Clause,"Alexandre Bury <alexandre.bury@gmail.com>; Meta Platforms, Inc. and affiliates; Yann Collet"

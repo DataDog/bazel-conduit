@@ -144,29 +144,35 @@ impl OtelMapper {
         let span_name = build_action_span_name(ev);
         let attrs = build_action_attrs(ev, &self.configurations, &self.redactor);
         let status = action_status(ev.success);
-
-        let key = ev.key();
-        let target_label = label.unwrap_or_default().to_string();
         let defer_end = self.compact_streaming_active;
 
         let mut span =
             self.build_child_span(&parent, span_name, SpanKind::Internal, attrs, clamped_start);
         span.set_status(status);
-        let span_context = span.span_context().clone();
 
-        let info = ActionSpanInfo {
-            span_context,
-            start_nanos: clamped_start,
-            end_nanos: clamped_end,
-        };
-
-        let open = if defer_end {
-            OpenAction {
-                info,
-                span: Some(span),
-                target_label,
-                spawn_count: 0,
-            }
+        if defer_end {
+            let key = ev.key();
+            let target_label = label.unwrap_or_default().to_string();
+            let info = ActionSpanInfo {
+                span_context: span.span_context().clone(),
+                start_nanos: clamped_start,
+                end_nanos: clamped_end,
+            };
+            self.open_actions_by_target
+                .entry(target_label.clone())
+                .or_default()
+                .push(key.clone());
+            self.action_span_cache.insert(
+                key.clone(),
+                OpenAction {
+                    info,
+                    span: Some(span),
+                    target_label,
+                    spawn_count: 0,
+                },
+            );
+            // Re-check pending spawns for any spawn that arrived before this ActionExecuted.
+            self.flush_pending_spawns_for_action(&key);
         } else {
             // Pin untimed ends so the deferred target can still cover them.
             let end = clamped_end.or_else(super::utils::wall_clock_now_nanos);
@@ -178,27 +184,6 @@ impl OtelMapper {
             } else {
                 span.end();
             }
-            OpenAction {
-                info,
-                span: None,
-                target_label,
-                spawn_count: 0,
-            }
-        };
-        if open.span.is_some() {
-            self.open_actions_by_target
-                .entry(open.target_label.clone())
-                .or_default()
-                .push(key.clone());
-        }
-        self.action_span_cache.insert(key.clone(), open);
-
-        // Re-check pending spawns for any spawn that the just-inserted action
-        // is the parent of. Order: a spawn that arrived first via the tailer,
-        // then its ActionExecuted via BEP - flush the buffered spawn now so
-        // it backfills attrs on the freshly-built span.
-        if defer_end {
-            self.flush_pending_spawns_for_action(&key);
         }
 
         debug!(
@@ -300,13 +285,26 @@ impl OtelMapper {
     /// Move buffered spawns for `key` from [`Self::pending_spawns`] into the
     /// action cache once ActionExecuted has arrived.
     fn flush_pending_spawns_for_action(&mut self, key: &ActionSpanKey) {
-        let matched = match self.pending_spawns.remove(key) {
-            Some(matched) => matched,
+        let (bucket_key, matched) = match self.pending_spawns.remove(key) {
+            Some(matched) => (key.clone(), matched),
             None => match self.pending_spawn_aliases.remove(key) {
-                Some(filed) => self.pending_spawns.remove(&filed).unwrap_or_default(),
+                Some(filed) => {
+                    let matched = self.pending_spawns.remove(&filed).unwrap_or_default();
+                    (filed, matched)
+                }
                 None => return,
             },
         };
+        for spawn in &matched {
+            for alias in crate::exec_log::spawn_exec_candidate_keys(spawn)
+                .into_iter()
+                .skip(1)
+            {
+                if self.pending_spawn_aliases.get(&alias) == Some(&bucket_key) {
+                    self.pending_spawn_aliases.remove(&alias);
+                }
+            }
+        }
         for spawn in matched {
             self.apply_spawn_to_action(key, spawn);
         }

@@ -1,0 +1,234 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  pull_request:
+
+permissions: {}
+
+jobs:
+  validate:
+    name: validate tag
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: validate tag format, main ancestry, and version sync
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG_NAME' does not match vX.Y.Z or vX.Y.Z-prerelease"
+            exit 1
+          fi
+
+          if ! git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1; then
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          fi
+
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag '$TAG_NAME' ($GITHUB_SHA) is not an ancestor of origin/main"
+            exit 1
+          fi
+
+          EXPECTED="${TAG_NAME#v}"
+          python3 - "$EXPECTED" <<'PY'
+          import pathlib, re, sys
+
+          expected = sys.argv[1]
+          checks = [
+              ("rust/conduit/Cargo.toml", r'(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"'),
+              ("MODULE.bazel", r'(?ms)^module\s*\(.*?version\s*=\s*"([^"]+)"'),
+              ("rust/conduit/BUILD.bazel", r'(?m)^VERSION\s*=\s*"([^"]+)"'),
+          ]
+          errors = []
+          for path, pattern in checks:
+              text = pathlib.Path(path).read_text(encoding="utf-8")
+              m = re.search(pattern, text)
+              if not m:
+                  errors.append(f"{path}: could not extract version")
+              elif m.group(1) != expected:
+                  errors.append(f"{path}: version '{m.group(1)}' != tag version '{expected}'")
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: tag v{expected} matches Cargo.toml, MODULE.bazel, and BUILD.bazel")
+          PY
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: [validate]
+    if: "!cancelled() && (github.event_name == 'pull_request' || needs.validate.result == 'success')"
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The glibc 2.28 floor comes from //platforms:local_gnu, not the runner.
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          disk-cache: release-${{ matrix.platform }}
+          repository-cache: true
+
+      - name: test
+        run: bazel test -c opt //...
+
+      - name: build
+        run: bazel build -c opt //rust/conduit:conduit
+
+      - name: check licenses
+        run: ./scripts/check_licenses.sh
+
+      - name: smoke test and glibc floor
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          BIN="bazel-bin/rust/conduit/conduit"
+          reported="$("$BIN" --version)"
+          echo "$reported"
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            expected="$(sed -nE 's/^VERSION = "([^"]+)"$/\1/p' rust/conduit/BUILD.bazel)"
+          else
+            expected="${TAG_NAME#v}"
+          fi
+          if [[ "$reported" != "conduit ${expected}" ]]; then
+            echo "::error::$BIN reports '$reported', expected 'conduit ${expected}'"
+            exit 1
+          fi
+
+          glibc="$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -1)"
+          echo "max GLIBC symbol: $glibc"
+          if [[ -z "$glibc" || "$(printf '%s\n' "$glibc" 2.28 | sort -V | tail -1)" != "2.28" ]]; then
+            echo "::error::$BIN needs glibc '${glibc:-unknown}', above the 2.28 floor"
+            exit 1
+          fi
+
+      - name: package archive
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            version="$(sed -nE 's/^VERSION = "([^"]+)"$/\1/p' rust/conduit/BUILD.bazel)"
+          else
+            version="${TAG_NAME#v}"
+          fi
+
+          pkg="conduit-${version}-${PLATFORM}"
+          stage="stage/${pkg}"
+          manifest="stage/license-manifest.tsv"
+          mkdir -p "$stage" out
+
+          cp -L bazel-bin/rust/conduit/conduit "$stage/conduit"
+          chmod 0755 "$stage/conduit"
+          ./scripts/check_licenses.sh --collect-licenses "$stage" "$manifest"
+
+          archive="out/${pkg}.tar.gz"
+          tar -C stage -czf "$archive" "$pkg"
+          ./scripts/check_licenses.sh --verify-archive "$archive" "$manifest"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conduit-${{ matrix.platform }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: draft release
+    needs: [validate, build]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    environment: protected-main-env
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: verify artifacts and generate checksums
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG_NAME#v}"
+          expected=(
+            "conduit-${version}-linux-arm64.tar.gz"
+            "conduit-${version}-linux-x86_64.tar.gz"
+          )
+
+          mapfile -t actual < <(find artifacts -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
+          if [[ "${#actual[@]}" -ne "${#expected[@]}" ]]; then
+            echo "::error::Expected ${#expected[@]} artifacts, found ${#actual[@]}: ${actual[*]}"
+            exit 1
+          fi
+          for i in "${!expected[@]}"; do
+            if [[ "${actual[$i]}" != "${expected[$i]}" ]]; then
+              echo "::error::Artifact mismatch: got '${actual[$i]}', expected '${expected[$i]}'"
+              exit 1
+            fi
+          done
+
+          (cd artifacts && sha256sum "${expected[@]}" > SHA256SUMS)
+          (cd artifacts && sha256sum -c SHA256SUMS)
+          cat artifacts/SHA256SUMS
+
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/conduit-*.tar.gz
+            artifacts/SHA256SUMS
+
+      - name: create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          release_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --title "$TAG_NAME"
+            --draft
+            --verify-tag
+            --generate-notes
+          )
+          if [[ "$TAG_NAME" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" \
+            "${release_args[@]}" \
+            artifacts/conduit-*.tar.gz \
+            artifacts/SHA256SUMS

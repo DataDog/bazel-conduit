@@ -3,7 +3,8 @@ bazel-*
 .cursor/
 trace.json
 target/
-docs/
+docs/*
+!docs/benchmarks.md
 security-report/
 .vscode/
 user.bazelrc
