@@ -375,9 +375,42 @@ fn read_bounded(path: &Path, trusted_root: &Path) -> Option<String> {
     Some(content)
 }
 
+fn strip_starlark_comments(input: &str) -> Cow<'_, str> {
+    if !input.contains('#') {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let mut quote = None;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                out.push(ch);
+            } else if let Some(q) = quote {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                out.push(ch);
+            } else if ch == '#' {
+                break;
+            } else {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                }
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    Cow::Owned(out)
+}
+
 /// Pull `name = "<value>"` out of the first `<func>(...)` block in a
-/// MODULE.bazel file. Substring-based and deliberately
-/// dumb - Starlark string escaping, commented-out blocks, or unusual
+/// MODULE.bazel file. Strips `#` comments before scanning; otherwise
+/// substring-based and deliberately dumb - Starlark string escaping or unusual
 /// formatting (e.g. `module (\n name="x"\n)`) trips it. That's fine for
 /// the canonical idioms emitted by `bazel new`, `bazel mod tidy`, and
 /// every real-world MODULE.bazel I've seen; degenerate inputs fall
@@ -387,7 +420,8 @@ pub(super) fn read_starlark_name(
     func: &str,
     trusted_root: &Path,
 ) -> Option<String> {
-    let content = read_bounded(path, trusted_root)?;
+    let raw = read_bounded(path, trusted_root)?;
+    let content = strip_starlark_comments(&raw);
     let needle = format!("{func}(");
     let start = content.find(&needle)?;
     let after = &content[start + needle.len()..];
@@ -437,4 +471,56 @@ pub(super) fn wall_clock_now_nanos() -> Option<i64> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_starlark_name;
+
+    #[test]
+    fn read_starlark_name_ignores_comments() {
+        let cases = [
+            (
+                "commented module above active",
+                "module",
+                "# module(name = \"wrong\")\nmodule(name = \"active\")\n",
+                Some("active"),
+            ),
+            (
+                "indented commented workspace above active",
+                "workspace",
+                "  # workspace(name = \"wrong\")\nworkspace(name = \"active_ws\")\n",
+                Some("active_ws"),
+            ),
+            (
+                "inline comment inside call",
+                "module",
+                "module( # name = \"wrong\"\n    version = \"1.0\", # name = \"also_wrong\"\n    name = \"active\",\n)\n",
+                Some("active"),
+            ),
+            (
+                "hash inside string literal",
+                "module",
+                "module(version = \"1.0#tag\", name = \"repo#1\") # name = \"wrong\"\n",
+                Some("repo#1"),
+            ),
+            (
+                "only commented declaration",
+                "module",
+                "# module(name = \"wrong\")\n",
+                None,
+            ),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        for (case, func, content, expected) in cases {
+            let path = dir.path().join("MODULE.bazel");
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(
+                read_starlark_name(&path, func, dir.path()).as_deref(),
+                expected,
+                "{case}"
+            );
+        }
+    }
 }
