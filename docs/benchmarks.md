@@ -126,7 +126,7 @@ Key findings from wall-clock phase isolation and `heaptrack`:
 ## Observed Scale Ceilings
 
 1. **Exporter queue overflow above ~65k deferred action spans**: `OtelMapper::finish()` ends every deferred action span in a tight loop into the fixed `QUEUE_SIZE = 65_536` exporter channel. Up to 50k actions (102k–152k total spans, because spawns stream earlier) export with zero drops. At 100k and 250k actions, the final burst overflows the queue (`31,340` and `168,682` `queue_full_drops`, now logged as `WARN` and counted in `Exporter stopped`).
-2. **Tailer drain timeout at extreme compact log lag (M1)**: `TAILER_DRAIN_TIMEOUT` (2s) stops draining the compact exec log 2 seconds after `BuildFinished`. On `syn-250000a --trace-profile lightweight`, BEP replay finished in 3.4s while zstd decoding of 250k spawns needed ~10s, so the tailer stopped after 69,773 / 250,000 spawns. Real `datadog-agent` builds (up to 7,284 spawns) and 50k–100k synthetic `full` runs drained 100% of spawns well within 2s.
+2. **Tailer drain timeout at extreme compact log lag (M1, resolved)**: At `7a3b477`, the flat 2s `TAILER_DRAIN_TIMEOUT` stopped draining the compact exec log 2 seconds after `BuildFinished`. On `syn-250000a --trace-profile lightweight`, BEP replay finished in 3.4s while zstd decoding of 250k spawns needed ~10s, so the tailer stopped after 69,773 / 250,000 spawns (real `datadog-agent` builds up to 7,284 spawns and 50k–100k synthetic `full` runs drained 100% within 2s). This was resolved in #19 by replacing the flat 2s cutoff with a 2s idle-progress timeout reset per received spawn plus a 60s overall cap (1s on SIGTERM), allowing `syn-250000a --trace-profile lightweight` to drain all 250,000 spawns.
 
 ## Container Resource Sizing Recommendations
 
@@ -137,4 +137,4 @@ Recommendations below target `--exec-log --trace-profile full --logs all --expor
 | Small (< 1,000) | ~30 MiB | 128 MiB | 0.25 / 1.0 vCPU | Negligible footprint |
 | Medium (1,000 – 10,000, e.g. `datadog-agent` subsystem) | 75 – 150 MiB | 512 MiB | 0.5 / 2.0 vCPU | 0 drops; ~1.5s replay wall time |
 | Large (10,000 – 50,000, e.g. full monorepo build) | 150 – 500 MiB (up to 1.25 GiB w/ 2 spawns & 4 KiB cmd) | 1.5 – 2.5 GiB | 1.0 / 2.0 vCPU | Use `--log-level warn`; 0 drops up to 50k actions |
-| Very large (> 65,000 actions) | ~10 KiB/action (1.0 – 2.5 GiB) | 3 – 4 GiB | 1.5 / 2.0 vCPU | Prefer `--trace-profile lightweight` or disable `--exec-log` (~55 MiB RSS) until M1/M3 and `QUEUE_SIZE` are addressed |
+| Very large (> 65,000 actions) | ~10 KiB/action (1.0 – 2.5 GiB) | 3 – 4 GiB | 1.5 / 2.0 vCPU | Prefer `--trace-profile lightweight` or disable `--exec-log` (~55 MiB RSS) until M3 and `QUEUE_SIZE` are addressed |

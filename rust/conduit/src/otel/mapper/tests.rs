@@ -2184,6 +2184,71 @@ async fn exec_log_async_drain_stalled_producer_stops_at_idle_timeout_and_warns()
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn exec_log_async_drain_mid_drain_stop_tightens_cap_and_marks_shutdown() {
+    let capture = crate::logging::LogCapture::start();
+    let (mut mapper, collector) = mapper_with_collector();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+    let join = tokio::spawn(async move {
+        for i in 0..20 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if tx
+                .send(spawn_exec_with_metrics(
+                    &format!("//pkg:sig{i}"),
+                    "CppCompile",
+                    &format!("bazel-out/sig{i}.o"),
+                    "local",
+                    false,
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = stop_tx.send(true);
+    });
+    mapper.exec_log_state = Some(ExecLogState {
+        path: PathBuf::from("sigterm.log"),
+        handle: crate::exec_log::tailer::TailerHandle::from_test_worker(rx, join),
+    });
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(mapper.drain_exec_log_until(&mut stop_rx).await, Some(Ok(())));
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(3),
+        "expected tightened 1 s shutdown cap after 500 ms stop signal + worker exit, took {elapsed:?}",
+    );
+    assert!(
+        mapper.compact_spawns_received > 0 && mapper.compact_spawns_received < 20,
+        "expected partial drain before hard cap, got {}",
+        mapper.compact_spawns_received,
+    );
+    let logs = capture.output();
+    assert!(
+        logs.contains("WARN")
+            && logs.contains("stopped before reaching EOF")
+            && logs.contains("reason=\"hard_cap\""),
+        "expected hard_cap truncation warning, got:\n{logs}",
+    );
+
+    mapper.finish();
+    let spans = collector.snapshot();
+    assert_eq!(root_events(&spans), vec!["conduit.shutdown".to_string()]);
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        root.status,
+        Status::error("conduit shut down before the build finished"),
+    );
+}
+
 // =====================================================================
 // Trace profile: lightweight suppression.
 //

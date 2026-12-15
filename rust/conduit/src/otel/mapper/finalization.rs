@@ -194,6 +194,7 @@ pub(super) async fn drain_and_stop_tailer_async(
                     res = recv_step => res,
                     Ok(_) = stop_rx.wait_for(|stopped| *stopped) => {
                         shutting_down = true;
+                        mapper.on_shutdown();
                         hard_deadline = hard_deadline
                             .min(tokio::time::Instant::now() + TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT);
                         continue;
