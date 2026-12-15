@@ -65,7 +65,12 @@ for _ in $(seq 1 50); do
     echo "error: conduit exited before listening on 127.0.0.1:${PORT}" >&2
     exit 1
   fi
-  if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+  if command -v lsof >/dev/null 2>&1; then
+    if lsof -nP -a -p "${CONDUIT_PID}" -iTCP:"${PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+  elif (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
     ready=1
     break
   fi
