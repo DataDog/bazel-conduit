@@ -87,10 +87,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # Tag builds skip disk/bazelisk caches so attested artifacts compile cleanly; repository-cache is SHA-256 verified.
       - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
         with:
-          bazelisk-cache: true
-          disk-cache: release-${{ matrix.platform }}
+          bazelisk-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          disk-cache: ${{ startsWith(github.ref, 'refs/tags/') && 'false' || format('release-{0}', matrix.platform) }}
           repository-cache: true
 
       - name: test
