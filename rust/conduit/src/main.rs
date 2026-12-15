@@ -14,6 +14,7 @@ use conduit_lib::state::{
 };
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn, Level};
@@ -67,8 +68,8 @@ struct Common {
 
     /// Max spans per OTLP export RPC. Keep below the receiver's gRPC
     /// `max_recv_msg_size` (4 MiB default) to avoid RESOURCE_EXHAUSTED.
-    #[arg(long, default_value_t = DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE)]
-    otlp_max_export_batch_size: usize,
+    #[arg(long, default_value_t = const { NonZeroUsize::new(DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE).unwrap() })]
+    otlp_max_export_batch_size: NonZeroUsize,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(short, long, default_value = "info")]
@@ -106,16 +107,16 @@ struct Common {
     /// prefix would otherwise be fed straight to `Vec::resize`. The default
     /// (64 MiB) is ~10x the largest realistic entry; bump it only when
     /// ingesting pathological logs.
-    #[arg(long, value_name = "MIB", default_value_t = 64)]
-    exec_log_max_message_mib: u32,
+    #[arg(long, value_name = "MIB", default_value_t = const { NonZeroU32::new(64).unwrap() })]
+    exec_log_max_message_mib: NonZeroU32,
 
     /// Cap (in MiB) on total *decompressed* bytes pulled out of a compact
     /// execution log's zstd frame. The per-message cap above only bounds
     /// one entry; this one bounds the overall stream so a tiny malicious
     /// frame can't expand to GiB of valid-but-bogus messages. Default
     /// (2 GiB) is ~4x the largest realistic decompressed compact log.
-    #[arg(long, value_name = "MIB", default_value_t = 2048)]
-    exec_log_max_decompressed_mib: u32,
+    #[arg(long, value_name = "MIB", default_value_t = const { NonZeroU32::new(2048).unwrap() })]
+    exec_log_max_decompressed_mib: NonZeroU32,
 
     /// Trace verbosity: `lightweight` (default) or `full`.
     ///
@@ -188,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
         "stdout" => ExportConfig::Stdout,
         "otlp" => ExportConfig::Otlp {
             endpoint: args.otlp_endpoint.clone(),
-            max_export_batch_size: args.otlp_max_export_batch_size,
+            max_export_batch_size: args.otlp_max_export_batch_size.get(),
         },
         other => anyhow::bail!("invalid --export '{other}' (expected none, stdout or otlp)"),
     };
@@ -202,9 +203,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let exec_log_max_message_bytes =
-        (args.exec_log_max_message_mib as usize).saturating_mul(1024 * 1024);
+        (args.exec_log_max_message_mib.get() as usize).saturating_mul(1024 * 1024);
     let exec_log_max_decompressed_bytes =
-        (args.exec_log_max_decompressed_mib as usize).saturating_mul(1024 * 1024);
+        (args.exec_log_max_decompressed_mib.get() as usize).saturating_mul(1024 * 1024);
     let workspace_root = match &args.workspace_root {
         Some(dir) => {
             let root = dir.canonicalize().map_err(|err| {
@@ -341,5 +342,23 @@ mod tests {
         );
         assert_eq!(format_export_config(&ExportConfig::None), "None");
         assert_eq!(format_export_config(&ExportConfig::Stdout), "Stdout");
+    }
+
+    #[test]
+    fn rejects_zero_for_positive_limit_flags() {
+        for flag in [
+            "--otlp-max-export-batch-size",
+            "--exec-log-max-message-mib",
+            "--exec-log-max-decompressed-mib",
+        ] {
+            assert!(
+                Cli::try_parse_from(["conduit", "serve", flag, "0"]).is_err(),
+                "{flag} 0 must fail CLI parsing"
+            );
+            assert!(
+                Cli::try_parse_from(["conduit", "serve", flag, "1"]).is_ok(),
+                "{flag} 1 must succeed CLI parsing"
+            );
+        }
     }
 }
