@@ -47,10 +47,15 @@ echo "Building conduit..."
 bazel build //rust/conduit:conduit
 CONDUIT_BIN="${REPO_ROOT}/bazel-bin/rust/conduit/conduit"
 
+if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+  echo "error: port ${PORT} is already in use" >&2
+  exit 1
+fi
+
 echo "Starting conduit serve on :${PORT} (profile=${PROFILE})..."
-# OUT_DIR is outside REPO_ROOT; widen the exec-log fence so conduit tails EXEC_LOG.
+# Confine conduit's exec-log fence to OUT_DIR so it tails EXEC_LOG without trusting /.
 "${CONDUIT_BIN}" serve --port "${PORT}" --export stdout --exec-log \
-  --workspace-root / --trace-profile "${PROFILE}" --log-level error \
+  --workspace-root "${OUT_DIR}" --trace-profile "${PROFILE}" --log-level error \
   > "${TRACE_OUT}" 2> "${CONDUIT_STDERR}" &
 CONDUIT_PID=$!
 
@@ -80,8 +85,13 @@ bazel build "${TARGET}" \
 
 # SIGTERM triggers conduit's graceful session drain and stdout span flush.
 kill -TERM "${CONDUIT_PID}" 2>/dev/null || true
-wait "${CONDUIT_PID}" 2>/dev/null || true
+conduit_rc=0
+wait "${CONDUIT_PID}" || conduit_rc=$?
 CONDUIT_PID=""
+if (( conduit_rc != 0 )); then
+  echo "error: conduit exited with status ${conduit_rc}" >&2
+  exit "${conduit_rc}"
+fi
 
 echo "Analyzing trace..."
 python3 "${SCRIPT_DIR}/analyze_trace.py" "${TRACE_OUT}"
