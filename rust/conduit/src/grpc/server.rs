@@ -157,6 +157,9 @@ pub(crate) async fn route_stream(
         router.shutdown();
     }
     router.drain_exec_log_until(&mut stop).await;
+    if *stop.borrow() {
+        router.shutdown();
+    }
     router.finish();
     info!(
         routed,

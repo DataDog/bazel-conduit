@@ -807,7 +807,7 @@ impl OtelMapper {
     /// Conduit is shutting down mid-build: mark the root so [`finish`] ends it
     /// as an error instead of a silently truncated trace.
     pub fn on_shutdown(&mut self) {
-        if self.root_context.is_some() && self.exit_code.is_none() {
+        if self.root_context.is_some() && self.exit_code.is_none() && !self.shut_down {
             self.shut_down = true;
             self.add_root_event("conduit.shutdown", Vec::new());
         }

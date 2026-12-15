@@ -2223,13 +2223,13 @@ async fn exec_log_async_drain_mid_drain_stop_tightens_cap_and_marks_shutdown() {
     let elapsed = start.elapsed();
 
     assert!(
-        elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(3),
-        "expected tightened 1 s shutdown cap after 500 ms stop signal + worker exit, took {elapsed:?}",
+        elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_secs(2),
+        "expected 500 ms signal + 1 s shutdown cap + 300 ms worker exit (~1.8 s), took {elapsed:?}",
     );
-    assert!(
-        mapper.compact_spawns_received > 0 && mapper.compact_spawns_received < 20,
-        "expected partial drain before hard cap, got {}",
+    assert_eq!(
         mapper.compact_spawns_received,
+        3,
+        "expected spawns at 400 ms, 800 ms, 1200 ms before the 1500 ms shutdown cap",
     );
     let logs = capture.output();
     assert!(
