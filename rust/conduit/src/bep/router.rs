@@ -300,6 +300,15 @@ impl EventRouter {
         }
     }
 
+    pub(crate) async fn drain_exec_log_until(
+        &mut self,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) {
+        if let Some(mapper) = &mut self.mapper {
+            mapper.drain_exec_log_until(stop).await;
+        }
+    }
+
     /// Finalize: end all open spans on the current invocation.
     pub fn finish(&mut self) {
         if let Some(mapper) = &mut self.mapper {

@@ -915,7 +915,14 @@ impl OtelMapper {
     /// Call before [`Self::finish`] from async contexts; `finish()` then sees
     /// no active tailer and skips the synchronous fallback.
     pub async fn drain_exec_log(&mut self) -> Option<Result<(), String>> {
-        finalization::drain_and_stop_tailer_async(self).await
+        finalization::drain_and_stop_tailer_async(self, None).await
+    }
+
+    pub(crate) async fn drain_exec_log_until(
+        &mut self,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<Result<(), String>> {
+        finalization::drain_and_stop_tailer_async(self, Some(stop)).await
     }
 
     /// Build synthetic parent action spans for spawns left in

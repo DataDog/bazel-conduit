@@ -17,7 +17,6 @@ const TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(1);
 const TAILER_WORKER_EXIT_TIMEOUT: Duration = Duration::from_millis(300);
 const TAILER_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DrainStop {
     Eof,
     IdleTimeout,
@@ -138,7 +137,9 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
     while !state.handle.is_finished() && std::time::Instant::now() < worker_exit_deadline {
         std::thread::sleep(TAILER_SYNC_POLL_INTERVAL);
     }
-    drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop);
+    if state.handle.is_finished() {
+        drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop);
+    }
 
     Some(finish_tailer_drain(
         mapper,
@@ -154,28 +155,51 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
 /// sleeping on an async worker thread.
 pub(super) async fn drain_and_stop_tailer_async(
     mapper: &mut OtelMapper,
+    mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Option<Result<(), String>> {
     let Some(mut state) = mapper.exec_log_state.take() else {
         return None;
     };
     state.handle.shutdown();
 
-    let hard_deadline = tokio::time::Instant::now() + tailer_drain_max_timeout(mapper.shut_down);
+    let start = tokio::time::Instant::now();
+    let mut shutting_down = mapper.shut_down || stop.as_ref().is_some_and(|s| *s.borrow());
+    let mut hard_deadline = start + tailer_drain_max_timeout(shutting_down);
+    let mut idle_deadline = start + TAILER_DRAIN_IDLE_TIMEOUT;
     let mut drained: u64 = 0;
-    let mut stop = loop {
-        let remaining = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+    let mut drain_stop = loop {
+        let now = tokio::time::Instant::now();
+        if now >= hard_deadline {
             break DrainStop::HardCap;
         }
-        let step = TAILER_DRAIN_IDLE_TIMEOUT.min(remaining);
-        match tokio::time::timeout(step, state.handle.rx.recv()).await {
+        if now >= idle_deadline {
+            break DrainStop::IdleTimeout;
+        }
+        let step_deadline = idle_deadline.min(hard_deadline);
+        let recv_step = tokio::time::timeout_at(step_deadline, state.handle.rx.recv());
+        let recv_result = match stop.as_deref_mut() {
+            Some(stop_rx) if !shutting_down => {
+                tokio::select! {
+                    res = recv_step => res,
+                    Ok(_) = stop_rx.wait_for(|stopped| *stopped) => {
+                        shutting_down = true;
+                        hard_deadline = hard_deadline
+                            .min(tokio::time::Instant::now() + TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT);
+                        continue;
+                    }
+                }
+            }
+            _ => recv_step.await,
+        };
+        match recv_result {
             Ok(Some(spawn)) => {
                 mapper.on_compact_spawn(spawn);
                 drained += 1;
+                idle_deadline = tokio::time::Instant::now() + TAILER_DRAIN_IDLE_TIMEOUT;
             }
             Ok(None) => break DrainStop::Eof,
             Err(_) => {
-                break if remaining <= TAILER_DRAIN_IDLE_TIMEOUT {
+                break if hard_deadline <= idle_deadline {
                     DrainStop::HardCap
                 } else {
                     DrainStop::IdleTimeout
@@ -190,13 +214,15 @@ pub(super) async fn drain_and_stop_tailer_async(
             Ok(Ok(())) | Err(_) => None,
         };
 
-    drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop);
+    if state.handle.is_finished() {
+        drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut drain_stop);
+    }
 
     Some(finish_tailer_drain(
         mapper,
         &state.handle,
         drained,
-        stop,
+        drain_stop,
         join_error,
     ))
 }
