@@ -118,6 +118,12 @@ rust_binary(
 )
 
 rust_test(
+    name = "conduit_test",
+    crate = ":conduit",
+    version = VERSION,
+)
+
+rust_test(
     name = "conduit_lib_test",
     crate = ":conduit_lib",
     version = VERSION,

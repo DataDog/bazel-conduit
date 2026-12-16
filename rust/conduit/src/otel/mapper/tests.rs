@@ -3422,3 +3422,92 @@ fn flushing_pending_spawn_preserves_aliases_owned_by_other_buckets() {
         "spawn2 should attach to action2 instead of becoming an orphan"
     );
 }
+
+#[test]
+fn canary_secret_does_not_leak_across_untrusted_channels() {
+    const CANARY: &str = "CANARY_SECRET_9f8e7d6c";
+
+    let (span_sink, collector) = Sink::memory();
+    let (log_sink, logs) = Sink::memory_logs();
+    let mut mapper = OtelMapper::new(Tracer::new(span_sink), Some(Logger::new(log_sink)))
+        .with_log_mode(LogMode::Errors);
+    mapper.on_build_started("test-uuid", "build", Some(1_000_000_000), None);
+
+    mapper.on_options_parsed(&[
+        "--remote_header".into(),
+        format!("X-Api-Key={CANARY}"),
+        "--action_env".into(),
+        format!("API_TOKEN={CANARY}"),
+        format!("--build_metadata=DEPLOY_SECRET={CANARY}"),
+        format!("--password={CANARY}"),
+    ]);
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([
+            ("CI_TOKEN".to_string(), CANARY.to_string()),
+            (
+                "ARTIFACT_URL".to_string(),
+                format!("https://ci:{CANARY}@artifacts.example.com/out"),
+            ),
+        ]),
+    });
+    mapper.on_workspace_status(&HashMap::from([
+        (
+            "STABLE_REPO_URL".to_string(),
+            format!("https://ci:{CANARY}@git.example.com/repo.git"),
+        ),
+        ("STABLE_API_TOKEN".to_string(), CANARY.to_string()),
+    ]));
+    mapper.on_action_completed(ActionCompletedEvent {
+        command_line: vec![
+            "tool".into(),
+            "--remote_header".into(),
+            format!("X-Key={CANARY}"),
+            format!("--password={CANARY}"),
+        ],
+        stderr_path: Some(format!("https://ci:{CANARY}@cas.example.com/stderr")),
+        ..action_event_for("//pkg:app", "CppCompile", "bazel-out/app.o")
+    });
+    mapper.on_progress(
+        Some(&format!(
+            "ERROR: failed '--client_env=TOKEN={CANARY}' API_TOKEN='pre {CANARY}' --bes_header Authorization=Bearer {CANARY} --password={CANARY}\n"
+        )),
+        None,
+    );
+    mapper.on_build_finished(Some(1), Some(2_000_000_000), None);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    let action = find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action span");
+    assert!(attr_value(&root, BAZEL_EXPLICIT_CMD_LINE).is_some());
+    assert!(attr_value(&root, "bazel.metadata.CI_TOKEN").is_some());
+    assert!(attr_value(&root, "bazel.metadata.ARTIFACT_URL").is_some());
+    assert!(attr_value(&root, "bazel.workspace.stable_repo_url").is_some());
+    assert!(attr_value(&action, BAZEL_ACTION_STDERR).is_some());
+    assert!(attr_value(&action, BAZEL_ACTION_COMMAND_LINE).is_some());
+
+    let emitted_logs = logs.lock().unwrap();
+    assert!(!emitted_logs.is_empty(), "expected progress error log");
+
+    for span in &spans {
+        assert!(!span.name.contains(CANARY), "canary leaked in span name: {}", span.name);
+        for kv in &span.attributes {
+            let v = kv.value.to_string();
+            assert!(!v.contains(CANARY), "canary leaked in span attr {}: {v}", kv.key);
+        }
+        for ev in &span.events {
+            assert!(!ev.name.contains(CANARY), "canary leaked in event name: {}", ev.name);
+            for kv in &ev.attributes {
+                let v = kv.value.to_string();
+                assert!(!v.contains(CANARY), "canary leaked in event attr {}: {v}", kv.key);
+            }
+        }
+    }
+    for log in emitted_logs.iter() {
+        assert!(!log.body.contains(CANARY), "canary leaked in log body: {}", log.body);
+        for kv in &log.attributes {
+            let v = kv.value.to_string();
+            assert!(!v.contains(CANARY), "canary leaked in log attr {}: {v}", kv.key);
+        }
+    }
+}
