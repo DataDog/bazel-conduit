@@ -34,9 +34,9 @@ otlp_config:
   receiver:
     protocols:
       grpc:
-        endpoint: 0.0.0.0:4317
+        endpoint: 127.0.0.1:4317
       http:
-        endpoint: 0.0.0.0:4318
+        endpoint: 127.0.0.1:4318
   traces:
     enabled: true
   logs:

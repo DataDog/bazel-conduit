@@ -19,8 +19,8 @@ jobs:
       - name: install cargo-deny
         run: cargo install --locked cargo-deny@0.19.5
 
-      - name: check licenses
-        run: cargo deny --manifest-path rust/conduit/Cargo.toml check licenses
+      - name: check dependencies with cargo-deny
+        run: cargo deny --manifest-path rust/conduit/Cargo.toml check
 
       - name: check license texts and third-party inventory
         run: ./scripts/check_licenses.sh

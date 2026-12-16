@@ -21,38 +21,84 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET="${1:-//rust/conduit:conduit_lib}"
 PROFILE="${2:-full}"
 PORT="${3:-8130}"
-EXEC_LOG="${REPO_ROOT}/exec.compact"
-TRACE_OUT="${REPO_ROOT}/trace_stdout.txt"
+OUT_DIR="$(mktemp -d)"
+EXEC_LOG="${OUT_DIR}/exec.compact"
+TRACE_OUT="${OUT_DIR}/trace_stdout.txt"
+CONDUIT_STDERR="${OUT_DIR}/conduit.stderr"
+CONDUIT_PID=""
+
+cleanup() {
+  local rc=$?
+  if [[ -n "${CONDUIT_PID}" ]]; then
+    kill "${CONDUIT_PID}" 2>/dev/null || true
+    wait "${CONDUIT_PID}" 2>/dev/null || true
+  fi
+  if (( rc != 0 )) && [[ -s "${CONDUIT_STDERR}" ]]; then
+    echo "conduit stderr:" >&2
+    cat "${CONDUIT_STDERR}" >&2
+  fi
+  rm -rf "${OUT_DIR}"
+}
+trap cleanup EXIT
 
 cd "${REPO_ROOT}"
 
 echo "Building conduit..."
 bazel build //rust/conduit:conduit
-# Stash the binary: a --disk_cache= build below re-executes actions but the
-# binary itself is read from a separate output path, so no restash is needed.
 CONDUIT_BIN="${REPO_ROOT}/bazel-bin/rust/conduit/conduit"
 
+command -v lsof >/dev/null 2>&1 || {
+  echo "error: lsof is required to verify conduit port readiness" >&2
+  exit 1
+}
+
+if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+  echo "error: port ${PORT} is already in use" >&2
+  exit 1
+fi
+
 echo "Starting conduit serve on :${PORT} (profile=${PROFILE})..."
+# Confine conduit's exec-log fence to OUT_DIR so it tails EXEC_LOG without trusting /.
 "${CONDUIT_BIN}" serve --port "${PORT}" --export stdout --exec-log \
-  --trace-profile "${PROFILE}" --log-level error > "${TRACE_OUT}" 2>/dev/null &
+  --workspace-root "${OUT_DIR}" --trace-profile "${PROFILE}" --log-level error \
+  > "${TRACE_OUT}" 2> "${CONDUIT_STDERR}" &
 CONDUIT_PID=$!
-trap 'kill "${CONDUIT_PID}" 2>/dev/null || true' EXIT
-sleep 2
+
+ready=0
+for _ in $(seq 1 50); do
+  if ! kill -0 "${CONDUIT_PID}" 2>/dev/null; then
+    echo "error: conduit exited before listening on 127.0.0.1:${PORT}" >&2
+    exit 1
+  fi
+  if lsof -nP -a -p "${CONDUIT_PID}" -iTCP:"${PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+if (( ! ready )); then
+  echo "error: conduit did not listen on 127.0.0.1:${PORT} within 5s" >&2
+  exit 1
+fi
 
 echo "Running bazel build ${TARGET} against the live BES endpoint..."
 bazel build "${TARGET}" \
   --bes_backend="grpc://127.0.0.1:${PORT}" \
   --build_event_publish_all_actions \
   --execution_log_compact_file="${EXEC_LOG}" \
-  --bes_timeout=120s || true
+  --bes_timeout=120s
 
-# Give the batch span processor time to flush the finished invocation.
-sleep 4
-kill "${CONDUIT_PID}" 2>/dev/null || true
-wait "${CONDUIT_PID}" 2>/dev/null || true
-trap - EXIT
+# SIGTERM triggers conduit's graceful session drain and stdout span flush.
+kill -TERM "${CONDUIT_PID}" 2>/dev/null || true
+conduit_rc=0
+wait "${CONDUIT_PID}" || conduit_rc=$?
+CONDUIT_PID=""
+if (( conduit_rc != 0 )); then
+  echo "error: conduit exited with status ${conduit_rc}" >&2
+  exit "${conduit_rc}"
+fi
 
 echo "Analyzing trace..."
 python3 "${SCRIPT_DIR}/analyze_trace.py" "${TRACE_OUT}"
 
-echo "Done. exec log: ${EXEC_LOG}, trace: ${TRACE_OUT}"
+echo "Done."

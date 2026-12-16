@@ -2,7 +2,7 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 # Permissive licenses only. A crate offering several licenses (e.g. "MIT OR LGPL-2.1") passes
-# when one of them is allowed.
+# when one of them is allowed. Keep [licenses] first: scripts/check_licenses.sh parses the first allow list.
 [licenses]
 allow = [
     "Apache-2.0",
@@ -13,3 +13,16 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+
+[advisories]
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
