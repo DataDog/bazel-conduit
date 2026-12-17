@@ -399,7 +399,7 @@ pub(crate) fn decode_bep_event_from_request(
                 Err(e) => {
                     debug!(
                         type_url = %safe(&any.type_url),
-                        error = %e,
+                        error = %safe(&e.to_string()),
                         "Could not decode BuildEvent"
                     );
                     None
