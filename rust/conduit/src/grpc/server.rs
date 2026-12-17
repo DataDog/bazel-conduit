@@ -16,7 +16,7 @@ use crate::bes_proto::{
 use crate::proto_types::Empty;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -31,9 +31,22 @@ type RoutedEvent = (i64, crate::build_event_stream::BuildEvent, Option<i64>);
 /// BES `StreamId` as (build_id, invocation_id, component).
 type SessionKey = (String, String, i32);
 
+/// Default cap on concurrent BES invocations per server process.
+pub const DEFAULT_MAX_SESSIONS: usize = 256;
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Session {
     tx: mpsc::WeakSender<RoutedEvent>,
     resumed: watch::Sender<u64>,
+}
+
+#[derive(Debug)]
+struct AttachedSession {
+    tx: mpsc::Sender<RoutedEvent>,
+    resumed: watch::Receiver<u64>,
 }
 
 /// One routing worker (and [`EventRouter`]) per Bazel invocation, keyed by
@@ -45,24 +58,27 @@ struct Sessions {
     live: Mutex<HashMap<SessionKey, Session>>,
     workers: Mutex<JoinSet<()>>,
     stop: watch::Receiver<bool>,
+    max_sessions: usize,
 }
 
 impl Sessions {
     fn new(
         make_router: impl Fn() -> EventRouter + Send + Sync + 'static,
         stop: watch::Receiver<bool>,
+        max_sessions: usize,
     ) -> Self {
         Self {
             make_router: Box::new(make_router),
             live: Mutex::new(HashMap::new()),
             workers: Mutex::new(JoinSet::new()),
             stop,
+            max_sessions,
         }
     }
 
     /// Wait (up to `timeout`) for every routing worker to finalize its trace.
     async fn drain(&self, timeout: Duration) -> Result<usize, tokio::time::error::Elapsed> {
-        let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        let mut workers = std::mem::take(&mut *lock_or_recover(&self.workers));
         while workers.try_join_next().is_some() {}
         let count = workers.len();
         tokio::time::timeout(timeout, async {
@@ -75,27 +91,43 @@ impl Sessions {
     /// Sender into the invocation's worker; a retried stream for a live
     /// invocation resumes it instead of starting a partial trace. The watch
     /// receiver fires when a later stream resumes the same invocation. No
-    /// key gets a private worker that nothing can resume. `None` once
-    /// shutdown has begun.
-    fn attach(
-        &self,
-        key: Option<SessionKey>,
-    ) -> Option<(mpsc::Sender<RoutedEvent>, watch::Receiver<u64>)> {
-        let mut live = self.live.lock().unwrap();
+    /// key gets a private worker that nothing can resume.
+    fn attach(&self, key: Option<SessionKey>) -> Result<AttachedSession, Status> {
+        let mut live = lock_or_recover(&self.live);
+        let stopped = self.stop.borrow();
+        // Hold `stop`'s read guard across live resume so shutdown cannot race with upgrade.
+        if *stopped {
+            return Err(Status::unavailable("conduit is shutting down"));
+        }
         live.retain(|_, s| s.tx.strong_count() > 0);
         if let Some(s) = key.as_ref().and_then(|k| live.get(k)) {
             if let Some(tx) = s.tx.upgrade() {
                 info!(?key, "Resuming BES stream for live invocation");
                 s.resumed.send_modify(|n| *n += 1);
-                return Some((tx, s.resumed.subscribe()));
+                return Ok(AttachedSession {
+                    tx,
+                    resumed: s.resumed.subscribe(),
+                });
             }
         }
-        let mut workers = self.workers.lock().unwrap();
+        drop(stopped);
+        let mut workers = lock_or_recover(&self.workers);
         // Checked under the workers lock so `drain` never misses a worker.
         if *self.stop.borrow() {
-            return None;
+            return Err(Status::unavailable("conduit is shutting down"));
         }
         while workers.try_join_next().is_some() {}
+        if workers.len() >= self.max_sessions {
+            warn!(
+                active = workers.len(),
+                max_sessions = self.max_sessions,
+                "Rejecting new BES session: concurrent session limit reached"
+            );
+            return Err(Status::resource_exhausted(format!(
+                "maximum concurrent BES sessions ({}) reached",
+                self.max_sessions
+            )));
+        }
         let (tx, rx) = mpsc::channel(ROUTE_CHANNEL_CAPACITY);
         let worker = route_stream((self.make_router)(), rx, self.stop.clone());
         workers.spawn(async move {
@@ -105,7 +137,10 @@ impl Sessions {
         if let Some(key) = key {
             live.insert(key, Session { tx: tx.downgrade(), resumed });
         }
-        Some((tx, resumed_rx))
+        Ok(AttachedSession {
+            tx,
+            resumed: resumed_rx,
+        })
     }
 }
 
@@ -267,17 +302,19 @@ impl PublishBuildEvent for BesServer {
                         );
 
                         if session.is_none() {
-                            session = sessions.attach(stream_key(ordered));
+                            match sessions.attach(stream_key(ordered)) {
+                                Ok(attached) => session = Some(attached),
+                                Err(status) => {
+                                    let _ = ack_tx.send(Err(status)).await;
+                                    break true;
+                                }
+                            }
                         }
-                        let Some((tx, _)) = &session else {
-                            let status = Status::unavailable("conduit is shutting down");
-                            let _ = ack_tx.send(Err(status)).await;
-                            break true;
-                        };
+                        let attached = session.as_ref().expect("session attached above");
 
                         // Enqueue before ACK: an ACKed event must reach the trace.
                         if let Some((event, time)) = decode_bep_event_from_request(&req) {
-                            if tx.send((ordered.sequence_number, event, time)).await.is_err() {
+                            if attached.tx.send((ordered.sequence_number, event, time)).await.is_err() {
                                 warn!("Routing worker channel closed");
                                 let status = Status::unavailable("conduit is shutting down");
                                 let _ = ack_tx.send(Err(status)).await;
@@ -309,12 +346,12 @@ impl PublishBuildEvent for BesServer {
             };
             // Bazel retries a broken stream under the same invocation_id;
             // hold the worker open until the retry attaches or grace expires.
-            if let (false, Some((tx, mut resumed))) = (completed, session) {
+            if let (false, Some(mut attached)) = (completed, session) {
                 tokio::select! {
                     _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
-                    _ = resumed.changed() => {}
+                    _ = attached.resumed.changed() => {}
                 }
-                drop(tx);
+                drop(attached.tx);
             }
         });
 
@@ -439,16 +476,17 @@ pub(crate) fn bep_file_uri(f: &crate::build_event_stream::File) -> Option<String
 /// live invocation (root span marked as cut short) before returning.
 pub async fn run_server(
     addr: SocketAddr,
+    max_sessions: usize,
     make_router: impl Fn() -> EventRouter + Send + Sync + 'static,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let (stop_tx, stop_rx) = watch::channel(false);
-    let sessions = Arc::new(Sessions::new(make_router, stop_rx));
+    let sessions = Arc::new(Sessions::new(make_router, stop_rx, max_sessions));
     let server = BesServer {
         sessions: sessions.clone(),
     };
 
-    info!("Starting BES gRPC server on {}", addr);
+    info!(max_sessions, "Starting BES gRPC server on {}", addr);
     if !addr.ip().is_unspecified() {
         info!("Connect Bazel with: --bes_backend=grpc://{}", addr);
     }
@@ -557,18 +595,18 @@ mod tests {
 
     #[tokio::test]
     async fn retried_stream_resumes_live_invocation() {
-        let sessions = Sessions::new(EventRouter::new, no_stop());
-        let tx = |key| sessions.attach(key).unwrap().0;
-        let (first, first_resumed) = sessions.attach(key("inv-1")).unwrap();
-        assert!(!first_resumed.has_changed().unwrap());
-        let (resumed, resumed_rx) = sessions.attach(key("inv-1")).unwrap();
-        assert!(first.same_channel(&resumed));
-        assert!(first_resumed.has_changed().unwrap(), "broken stream must see the resume");
-        assert!(!resumed_rx.has_changed().unwrap());
-        assert!(!first.same_channel(&tx(key("inv-2"))));
+        let sessions = Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS);
+        let tx = |key| sessions.attach(key).unwrap().tx;
+        let first = sessions.attach(key("inv-1")).unwrap();
+        assert!(!first.resumed.has_changed().unwrap());
+        let resumed = sessions.attach(key("inv-1")).unwrap();
+        assert!(first.tx.same_channel(&resumed.tx));
+        assert!(first.resumed.has_changed().unwrap(), "broken stream must see the resume");
+        assert!(!resumed.resumed.has_changed().unwrap());
+        assert!(!first.tx.same_channel(&tx(key("inv-2"))));
         assert!(!tx(None).same_channel(&tx(None)));
 
-        let weak = first.downgrade();
+        let weak = first.tx.downgrade();
         drop((first, resumed));
         assert!(weak.upgrade().is_none(), "worker must finalize once all streams are gone");
         assert_eq!(tx(key("inv-1")).strong_count(), 1);
@@ -589,7 +627,9 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_project_id_is_logged_escaped() {
         let capture = crate::logging::LogCapture::start();
-        let server = BesServer { sessions: Arc::new(Sessions::new(EventRouter::new, no_stop())) };
+        let server = BesServer {
+            sessions: Arc::new(Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS)),
+        };
         let request = PublishLifecycleEventRequest {
             project_id: crate::logging::FORGED.into(),
             ..Default::default()
@@ -601,7 +641,7 @@ mod tests {
     #[tokio::test]
     async fn resumed_session_key_is_logged_escaped() {
         let capture = crate::logging::LogCapture::start();
-        let sessions = Sessions::new(EventRouter::new, no_stop());
+        let sessions = Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS);
         let _first = sessions.attach(key(crate::logging::FORGED)).unwrap();
         let _resumed = sessions.attach(key(crate::logging::FORGED)).unwrap();
         capture.assert_escaped();
@@ -632,15 +672,132 @@ mod tests {
     #[tokio::test]
     async fn shutdown_finalizes_attached_invocations() {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let sessions = Sessions::new(EventRouter::new, stop_rx);
-        let (tx, _) = sessions.attach(key("inv-1")).unwrap();
-        tx.send(started(1, "uuid-a", "build")).await.unwrap();
+        let sessions = Arc::new(Sessions::new(EventRouter::new, stop_rx, DEFAULT_MAX_SESSIONS));
+        let attached = sessions.attach(key("inv-1")).unwrap();
+        attached.tx.send(started(1, "uuid-a", "build")).await.unwrap();
 
-        stop_tx.send_replace(true);
-        assert!(sessions.attach(key("inv-2")).is_none(), "no new invocations once stopping");
+        // Hold `stop`'s write lock until the resume thread acquires `live` and
+        // blocks on `self.stop.borrow()`, then set `*stopped = true`.
+        let mut waiter = None;
+        stop_tx.send_modify(|stopped| {
+            let s = Arc::clone(&sessions);
+            let handle = tokio::runtime::Handle::current();
+            waiter = Some(std::thread::spawn(move || {
+                let _enter = handle.enter();
+                s.attach(key("inv-1"))
+            }));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match sessions.live.try_lock() {
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                    Ok(guard) => {
+                        drop(guard);
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "resume thread did not acquire live mutex in time"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("live mutex poisoned"),
+                }
+            }
+            *stopped = true;
+        });
+
+        let waited_err = waiter
+            .expect("resume thread spawned")
+            .join()
+            .expect("resume thread should not panic")
+            .expect_err("resume blocked on stop read guard must not succeed after stop");
+        assert_eq!(waited_err.code(), tonic::Code::Unavailable);
+
+        assert_eq!(
+            sessions.attach(key("inv-2")).unwrap_err().code(),
+            tonic::Code::Unavailable,
+            "no new invocations once stopping"
+        );
+        assert_eq!(
+            sessions.attach(key("inv-1")).unwrap_err().code(),
+            tonic::Code::Unavailable,
+            "live invocations must not resume once stopping"
+        );
         let drained = sessions.drain(Duration::from_secs(1)).await;
         assert_eq!(drained.ok(), Some(1), "live stream must not block shutdown");
-        assert!(tx.is_closed());
+        assert!(attached.tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn session_cap_rejects_new_without_spawning_and_allows_live_resume() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new()
+            },
+            no_stop(),
+            2,
+        );
+
+        let first = sessions.attach(key("inv-1")).unwrap();
+        let unkeyed = sessions.attach(None).unwrap();
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        let err = sessions.attach(key("inv-2")).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        let err = sessions.attach(None).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        let resumed = sessions.attach(key("inv-1")).unwrap();
+        assert!(first.tx.same_channel(&resumed.tx));
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        drop(unkeyed);
+        let reclaimed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(attached) = sessions.attach(key("inv-3")) {
+                    return attached;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping a live session must free a slot once its worker exits");
+        assert_eq!(spawned.load(Ordering::SeqCst), 3);
+
+        drop((first, resumed, reclaimed));
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn poisoned_session_locks_recover_for_next_invocation() {
+        let sessions = Arc::new(Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS));
+
+        let s = Arc::clone(&sessions);
+        let _ = std::thread::spawn(move || {
+            let _guard = s.live.lock().unwrap();
+            panic!("poison live mutex");
+        })
+        .join();
+        assert!(sessions.live.is_poisoned());
+
+        let s = Arc::clone(&sessions);
+        let _ = std::thread::spawn(move || {
+            let _guard = s.workers.lock().unwrap();
+            panic!("poison workers mutex");
+        })
+        .join();
+        assert!(sessions.workers.is_poisoned());
+
+        let attached = sessions.attach(key("inv-after-poison")).unwrap();
+        attached.tx.send(started(1, "uuid-after-poison", "build")).await.unwrap();
+        drop(attached);
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
     }
 
     #[test]
