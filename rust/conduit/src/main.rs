@@ -15,6 +15,7 @@ use conduit_lib::state::{
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -297,12 +298,20 @@ async fn serve(
              ensure access is restricted via firewall / sidecar / network policy."
         );
     }
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let shutdown = async move {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => info!("SIGINT received, shutting down"),
-            _ = sigterm.recv() => info!("SIGTERM received, shutting down"),
+    #[cfg(unix)]
+    let shutdown = {
+        let mut sigterm = signal(SignalKind::terminate())?;
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => info!("SIGINT received, shutting down"),
+                _ = sigterm.recv() => info!("SIGTERM received, shutting down"),
+            }
         }
+    };
+    #[cfg(not(unix))]
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("Ctrl+C received, shutting down");
     };
     run_server(addr, make_router, shutdown).await
 }

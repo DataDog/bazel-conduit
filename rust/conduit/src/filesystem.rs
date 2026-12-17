@@ -1,9 +1,14 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
-use std::fs::{File, OpenOptions};
+#[cfg(any(not(unix), test))]
+use std::ffi::OsStr;
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -18,27 +23,40 @@ use std::os::unix::fs::OpenOptionsExt;
 #[derive(Clone, Debug)]
 pub(crate) struct TrustedRoot {
     path: PathBuf,
+    #[cfg(unix)]
     directory: Arc<File>,
 }
 
 impl TrustedRoot {
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
-        let mut options = OpenOptions::new();
-        options.read(true);
         #[cfg(unix)]
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let directory = options.open(&path)?;
-        if !directory.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "trusted root is not a directory",
-            ));
+        {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            let directory = options.open(&path)?;
+            if !directory.metadata()?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "trusted root is not a directory",
+                ));
+            }
+            Ok(Self {
+                path,
+                directory: Arc::new(directory),
+            })
         }
-        Ok(Self {
-            path,
-            directory: Arc::new(directory),
-        })
+        #[cfg(not(unix))]
+        {
+            if !path.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "trusted root is not a directory",
+                ));
+            }
+            Ok(Self { path })
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -122,22 +140,31 @@ impl TrustedRoot {
 
         #[cfg(not(unix))]
         {
-            let path = path.canonicalize()?;
-            if !path.starts_with(&self.path) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "path escapes trusted root",
-                ));
-            }
-            let file = File::open(path)?;
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "path is not a regular file",
-                ));
-            }
-            Ok(file)
+            self.open_read_canonical(&components)
         }
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn open_read_canonical(&self, components: &[&OsStr]) -> io::Result<File> {
+        let mut candidate = self.path.clone();
+        for component in components {
+            candidate.push(component);
+        }
+        let path = candidate.canonicalize()?;
+        if !path.starts_with(&self.path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path escapes trusted root",
+            ));
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        Ok(file)
     }
 }
 
@@ -145,17 +172,75 @@ pub(crate) fn open_read_beneath(root: &Path, path: &Path) -> io::Result<File> {
     TrustedRoot::new(root)?.open_read(path)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::io::Read;
 
+    #[test]
+    fn new_rejects_regular_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(TrustedRoot::new(file.path()).is_err());
+    }
+
+    #[test]
+    fn open_read_canonical_resolves_relative_to_root_not_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub").join("data.txt"), b"hello").unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let mut file = trusted
+            .open_read_canonical(&[OsStr::new("sub"), OsStr::new("data.txt")])
+            .unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello");
+    }
+
+    #[test]
+    fn open_read_canonical_rejects_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let err = trusted
+            .open_read_canonical(&[OsStr::new("sub")])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn open_read_canonical_returns_not_found_for_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let err = trusted
+            .open_read_canonical(&[OsStr::new("missing.txt")])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_canonical_rejects_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escape")).unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let err = trusted
+            .open_read_canonical(&[OsStr::new("escape")])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn rejects_symlink_outside_root() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::NamedTempFile::new().unwrap();
         let link = root.path().join("metadata");
-        symlink(outside.path(), &link).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
 
         assert!(open_read_beneath(root.path(), &link).is_err());
     }
@@ -174,6 +259,7 @@ mod tests {
         assert!(trusted.open_read(&nested).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_read_rejects_intermediate_symlink_escape() {
         let root = tempfile::tempdir().unwrap();
@@ -183,7 +269,7 @@ mod tests {
 
         let trusted = TrustedRoot::new(root.path()).unwrap();
         let link = trusted.path().join("a");
-        symlink(outside.path(), &link).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
 
         // Pass a relative path so `open_read` skips absolute canonicalization
         // and directly exercises the per-component `openat(O_NOFOLLOW)` walk.
