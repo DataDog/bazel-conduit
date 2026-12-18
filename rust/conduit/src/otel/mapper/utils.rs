@@ -330,11 +330,7 @@ fn resolve_git_dir(workspace_dir: &Path, trusted_root: &Path) -> Option<PathBuf>
 }
 
 fn resolve_ref(common_dir: &Path, refname: &str, trusted_root: &Path) -> Option<String> {
-    let mut ref_path = common_dir.to_path_buf();
-    for part in refname.split('/').filter(|s| !s.is_empty()) {
-        ref_path.push(part);
-    }
-    if let Some(sha) = read_bounded(&ref_path, trusted_root) {
+    if let Some(sha) = read_bounded(&common_dir.join(refname), trusted_root) {
         let sha = sha.trim();
         if is_object_id(sha) {
             return Some(sha.to_string());

@@ -157,7 +157,21 @@ impl TrustedRoot {
                 "path escapes trusted root",
             ));
         }
-        let file = File::open(path)?;
+        // Reject non-files before open so directories return InvalidInput on Windows.
+        if !std::fs::metadata(&path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        let file = File::open(&path)?;
+        #[cfg(windows)]
+        if !final_path_for_handle(&file)?.starts_with(&self.path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path escapes trusted root",
+            ));
+        }
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -165,6 +179,40 @@ impl TrustedRoot {
             ));
         }
         Ok(file)
+    }
+}
+
+#[cfg(windows)]
+fn final_path_for_handle(file: &File) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+        };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(len, 0);
     }
 }
 
@@ -181,6 +229,29 @@ mod tests {
     fn new_rejects_regular_file() {
         let file = tempfile::NamedTempFile::new().unwrap();
         assert!(TrustedRoot::new(file.path()).is_err());
+    }
+
+    #[test]
+    fn open_read_resolves_relative_path_beneath_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub").join("data.txt"), b"hello").unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let mut file = trusted.open_read(Path::new("sub/data.txt")).unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello");
+    }
+
+    #[test]
+    fn open_read_rejects_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let err = trusted.open_read(Path::new("sub")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
