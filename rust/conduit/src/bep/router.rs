@@ -650,6 +650,7 @@ impl EventRouter {
                         mapper.on_progress(
                             Some(pr.stderr.as_str()),
                             Some(pr.stdout.as_str()),
+                            event_time_nanos,
                         );
                     }
                 }
@@ -1162,6 +1163,144 @@ mod tests {
 
         assert_eq!(router.summary().targets, 3);
         assert_eq!(router.summary().failed_targets, 1);
+    }
+
+    #[test]
+    fn progress_logs_use_bep_event_timestamp() {
+        use crate::build_event_stream::build_event::Payload;
+        use crate::build_event_stream::build_event_id::{Id, ProgressId};
+        use crate::build_event_stream::{BuildEvent, BuildEventId, BuildStarted, Progress};
+        use crate::otel::span::{Logger, Sink, Tracer};
+        use crate::otel::{LogMode, OtelMapper};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let start_secs = 1_700_000_000i64;
+        let bes_secs = 1_700_000_005i64;
+        let split_start_secs = 1_700_000_007i64;
+        let split_end_secs = 1_700_000_009i64;
+        let test_a_secs = 1_700_000_010i64;
+        let test_b_secs = 1_700_000_020i64;
+        let started = BuildEvent {
+            id: Some(BuildEventId { id: Some(Id::Started(Default::default())) }),
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: "u".into(),
+                command: "build".into(),
+                start_time: Some(spawn_proto::timestamp_proto::google::protobuf::Timestamp {
+                    seconds: start_secs,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let progress = |stderr: &str, stdout: &str| BuildEvent {
+            id: Some(BuildEventId { id: Some(Id::Progress(ProgressId::default())) }),
+            payload: Some(Payload::Progress(Progress {
+                stderr: stderr.into(),
+                stdout: stdout.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let (log_sink, logs) = Sink::memory_logs();
+        let mapper = OtelMapper::new(Tracer::new(Sink::default()), Some(Logger::new(log_sink)));
+        let mut router = super::EventRouter::new()
+            .with_mapper(mapper)
+            .with_log_mode(LogMode::Errors);
+
+        router.route_build_event(&started, None).unwrap();
+        router
+            .route_build_event(&progress("ERROR: replay failure\nINFO: done\n", ""), None)
+            .unwrap();
+        router
+            .route_build_event(
+                &progress("ERROR: flushed failure\n", ""),
+                Some(bes_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router
+            .route_build_event(
+                &progress("ERROR: split line ", ""),
+                Some(split_start_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router
+            .route_build_event(
+                &progress("continued\n", ""),
+                Some(split_end_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router
+            .route_build_event(
+                &progress("", "==================== Test output for //:a:\nfailure in a\n"),
+                Some(test_a_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router
+            .route_build_event(
+                &progress("", "==================== Test output for //:b:\nfailure in b\n"),
+                Some(test_b_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router.finish();
+
+        let timestamps: Vec<_> = logs.lock().unwrap().iter().map(|l| l.timestamp).collect();
+        assert_eq!(
+            timestamps,
+            vec![
+                UNIX_EPOCH + Duration::from_secs(start_secs as u64),
+                UNIX_EPOCH + Duration::from_secs(bes_secs as u64),
+                UNIX_EPOCH + Duration::from_secs(split_start_secs as u64),
+                UNIX_EPOCH + Duration::from_secs(test_a_secs as u64),
+                UNIX_EPOCH + Duration::from_secs(test_b_secs as u64),
+            ],
+        );
+
+        let before = std::time::SystemTime::now();
+        let (all_sink, all_logs) = Sink::memory_logs();
+        let all_mapper =
+            OtelMapper::new(Tracer::new(Sink::default()), Some(Logger::new(all_sink)));
+        let mut all_router = super::EventRouter::new()
+            .with_mapper(all_mapper)
+            .with_log_mode(LogMode::All);
+        let untimed_started = BuildEvent {
+            id: Some(BuildEventId { id: Some(Id::Started(Default::default())) }),
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: "u2".into(),
+                command: "build".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        all_router.route_build_event(&untimed_started, None).unwrap();
+        all_router.route_build_event(&progress("untimed ", ""), None).unwrap();
+        all_router
+            .route_build_event(&progress("line\n", ""), Some(split_start_secs * 1_000_000_000))
+            .unwrap();
+        all_router
+            .route_build_event(&progress("split ", ""), Some(split_start_secs * 1_000_000_000))
+            .unwrap();
+        all_router
+            .route_build_event(
+                &progress("done\nfresh line\n", ""),
+                Some(split_end_secs * 1_000_000_000),
+            )
+            .unwrap();
+        all_router.finish();
+
+        let all = all_logs.lock().unwrap();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all[0].body, "untimed line");
+        assert!(all[0].timestamp >= before, "untimed opening line keeps wall-clock fallback");
+        assert_eq!(
+            (all[1].body.as_str(), all[1].timestamp),
+            ("split done", UNIX_EPOCH + Duration::from_secs(split_start_secs as u64)),
+        );
+        assert_eq!(
+            (all[2].body.as_str(), all[2].timestamp),
+            ("fresh line", UNIX_EPOCH + Duration::from_secs(split_end_secs as u64)),
+        );
     }
 
     #[test]

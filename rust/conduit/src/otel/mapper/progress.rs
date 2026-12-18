@@ -2,7 +2,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 use crate::otel::span::{LogData, Severity};
-use super::{strip_ansi, truncate_to_byte_limit, OtelMapper};
+use super::{nanos_to_system_time, strip_ansi, truncate_to_byte_limit, OtelMapper};
 use std::collections::HashMap;
 use std::fmt;
 use std::time::SystemTime;
@@ -47,9 +47,15 @@ impl fmt::Display for LogMode {
 pub(super) struct Record {
     severity: Severity,
     body: String,
+    timestamp: Option<SystemTime>,
 }
 
-pub(super) fn handle_progress(mapper: &mut OtelMapper, stderr: Option<&str>, stdout: Option<&str>) {
+pub(super) fn handle_progress(
+    mapper: &mut OtelMapper,
+    stderr: Option<&str>,
+    stdout: Option<&str>,
+    event_time_nanos: Option<i64>,
+) {
     if mapper.log_mode == LogMode::None {
         return;
     }
@@ -58,9 +64,10 @@ pub(super) fn handle_progress(mapper: &mut OtelMapper, stderr: Option<&str>, std
         _ => String::new(),
     };
     let (stderr, stdout) = (clean(stderr), clean(stdout));
+    let timestamp = event_time_nanos.map(nanos_to_system_time);
     let records = match mapper.log_mode {
-        LogMode::All => mapper.all_logs.feed(&stderr, &stdout),
-        _ => mapper.error_logs.feed(&stderr, &stdout),
+        LogMode::All => mapper.all_logs.feed(&stderr, &stdout, timestamp),
+        _ => mapper.error_logs.feed(&stderr, &stdout, timestamp),
     };
     emit(mapper, records, false);
 }
@@ -92,7 +99,7 @@ fn emit(mapper: &mut OtelMapper, records: Vec<Record>, overflow: bool) {
         }
         mapper.log_records += 1;
         let data = LogData {
-            timestamp: SystemTime::now(),
+            timestamp: record.timestamp.unwrap_or_else(SystemTime::now),
             span_context,
             severity: record.severity,
             body: cap(&mapper.redactor.scrub_text(&record.body)),
@@ -116,27 +123,53 @@ pub(super) fn cap(s: &str) -> String {
 pub(super) struct AllLogs {
     stderr_tail: String,
     stdout_tail: String,
+    stderr_ts: Option<SystemTime>,
+    stdout_ts: Option<SystemTime>,
 }
 
 impl AllLogs {
-    fn feed(&mut self, stderr: &str, stdout: &str) -> Vec<Record> {
-        info_records([
-            complete_lines(&mut self.stderr_tail, stderr).join("\n"),
-            complete_lines(&mut self.stdout_tail, stdout).join("\n"),
-        ])
+    fn feed(&mut self, stderr: &str, stdout: &str, ts: Option<SystemTime>) -> Vec<Record> {
+        let mut out = Vec::new();
+        push_info_lines(
+            &mut out,
+            complete_lines(&mut self.stderr_tail, &mut self.stderr_ts, stderr, ts),
+        );
+        push_info_lines(
+            &mut out,
+            complete_lines(&mut self.stdout_tail, &mut self.stdout_ts, stdout, ts),
+        );
+        out
     }
 
     fn flush(&mut self) -> Vec<Record> {
-        info_records([std::mem::take(&mut self.stderr_tail), std::mem::take(&mut self.stdout_tail)])
+        [
+            (std::mem::take(&mut self.stderr_tail), self.stderr_ts.take()),
+            (std::mem::take(&mut self.stdout_tail), self.stdout_ts.take()),
+        ]
+        .into_iter()
+        .filter(|(body, _)| !body.is_empty())
+        .map(|(body, timestamp)| Record { severity: Severity::Info, body, timestamp })
+        .collect()
     }
 }
 
-fn info_records(bodies: [String; 2]) -> Vec<Record> {
-    bodies
-        .into_iter()
-        .filter(|body| !body.is_empty())
-        .map(|body| Record { severity: Severity::Info, body })
-        .collect()
+fn push_info_lines(out: &mut Vec<Record>, lines: Vec<(String, Option<SystemTime>)>) {
+    let mut current: Option<(String, Option<SystemTime>)> = None;
+    let mut emit = |entry: Option<(String, Option<SystemTime>)>| {
+        if let Some((body, timestamp)) = entry.filter(|(b, _)| !b.is_empty()) {
+            out.push(Record { severity: Severity::Info, body, timestamp });
+        }
+    };
+    for (line, ts) in lines {
+        match &mut current {
+            Some((body, cur_ts)) if *cur_ts == ts => {
+                body.push('\n');
+                body.push_str(&line);
+            }
+            _ => emit(current.replace((line, ts))),
+        }
+    }
+    emit(current);
 }
 
 /// `--logs=errors` classifier. Keeps `ERROR:`/`FAIL:`/`WARNING:` blocks from
@@ -154,11 +187,13 @@ fn info_records(bodies: [String; 2]) -> Vec<Record> {
 pub(super) struct ErrorLogParser {
     stderr_tail: String,
     stdout_tail: String,
+    stderr_ts: Option<SystemTime>,
+    stdout_ts: Option<SystemTime>,
     block: Option<Record>,
-    stderr_test_output: Option<String>,
-    stdout_test_output: Option<String>,
+    stderr_test_output: Option<(String, Option<SystemTime>)>,
+    stdout_test_output: Option<(String, Option<SystemTime>)>,
     test_failed: HashMap<String, bool>,
-    pending_test_output: HashMap<String, Vec<String>>,
+    pending_test_output: HashMap<String, Vec<Record>>,
     /// Held blocks are capped at what could still be emitted; drops count as
     /// suppressed only once their label fails (or never gets a summary).
     pub(super) pending_blocks: usize,
@@ -169,14 +204,19 @@ pub(super) struct ErrorLogParser {
 const TEST_OUTPUT_BANNER: &str = "==================== Test output for ";
 
 impl ErrorLogParser {
-    pub(super) fn feed(&mut self, stderr: &str, stdout: &str) -> Vec<Record> {
+    pub(super) fn feed(
+        &mut self,
+        stderr: &str,
+        stdout: &str,
+        ts: Option<SystemTime>,
+    ) -> Vec<Record> {
         let mut out = Vec::new();
         let mut test_output = Vec::new();
-        for line in complete_lines(&mut self.stderr_tail, stderr) {
-            self.stderr_line(&line, &mut out, &mut test_output);
+        for (line, line_ts) in complete_lines(&mut self.stderr_tail, &mut self.stderr_ts, stderr, ts) {
+            self.stderr_line(&line, line_ts, &mut out, &mut test_output);
         }
-        for line in complete_lines(&mut self.stdout_tail, stdout) {
-            test_output_line(&mut self.stdout_test_output, &line, &mut test_output);
+        for (line, line_ts) in complete_lines(&mut self.stdout_tail, &mut self.stdout_ts, stdout, ts) {
+            test_output_line(&mut self.stdout_test_output, &line, line_ts, &mut test_output);
         }
         self.route_test_output(test_output, &mut out);
         out
@@ -191,21 +231,25 @@ impl ErrorLogParser {
             return Vec::new();
         }
         self.dropped += dropped;
-        pending.into_iter().map(error_record).collect()
+        pending
     }
 
-    fn route_test_output(&mut self, blocks: Vec<String>, out: &mut Vec<Record>) {
-        for body in blocks {
+    fn route_test_output(
+        &mut self,
+        blocks: Vec<(String, Option<SystemTime>)>,
+        out: &mut Vec<Record>,
+    ) {
+        for (body, ts) in blocks {
             let label = test_output_label(&body).to_string();
             match self.test_failed.get(&label) {
-                Some(true) => out.push(error_record(body)),
+                Some(true) => out.push(error_record(body, ts)),
                 Some(false) => {}
                 None if self.pending_blocks >= MAX_LOG_RECORDS as usize => {
                     *self.dropped_by_label.entry(label).or_default() += 1;
                 }
                 None => {
                     self.pending_blocks += 1;
-                    self.pending_test_output.entry(label).or_default().push(body);
+                    self.pending_test_output.entry(label).or_default().push(error_record(body, ts));
                 }
             }
         }
@@ -214,12 +258,13 @@ impl ErrorLogParser {
     pub(super) fn flush(&mut self) -> Vec<Record> {
         let mut out = Vec::new();
         let mut test_output = Vec::new();
-        let (stderr, stdout) = (std::mem::take(&mut self.stderr_tail), std::mem::take(&mut self.stdout_tail));
+        let (stderr, stderr_ts) = (std::mem::take(&mut self.stderr_tail), self.stderr_ts.take());
+        let (stdout, stdout_ts) = (std::mem::take(&mut self.stdout_tail), self.stdout_ts.take());
         if !stderr.is_empty() {
-            self.stderr_line(&stderr, &mut out, &mut test_output);
+            self.stderr_line(&stderr, stderr_ts, &mut out, &mut test_output);
         }
         if !stdout.is_empty() {
-            test_output_line(&mut self.stdout_test_output, &stdout, &mut test_output);
+            test_output_line(&mut self.stdout_test_output, &stdout, stdout_ts, &mut test_output);
         }
         out.extend(self.block.take().map(finished));
         test_output.extend(self.stderr_test_output.take());
@@ -229,16 +274,22 @@ impl ErrorLogParser {
         let mut pending: Vec<_> = self.pending_test_output.drain().collect();
         self.pending_blocks = 0;
         self.dropped += self.dropped_by_label.drain().map(|(_, n)| n).sum::<u64>();
-        pending.sort();
-        out.extend(pending.into_iter().flat_map(|(_, bodies)| bodies).map(error_record));
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        out.extend(pending.into_iter().flat_map(|(_, records)| records));
         out
     }
 
-    fn stderr_line(&mut self, line: &str, out: &mut Vec<Record>, test_output: &mut Vec<String>) {
+    fn stderr_line(
+        &mut self,
+        line: &str,
+        ts: Option<SystemTime>,
+        out: &mut Vec<Record>,
+        test_output: &mut Vec<(String, Option<SystemTime>)>,
+    ) {
         if line.starts_with(TEST_OUTPUT_BANNER) {
             out.extend(self.block.take().map(finished));
         }
-        if test_output_line(&mut self.stderr_test_output, line, test_output) {
+        if test_output_line(&mut self.stderr_test_output, line, ts, test_output) {
             return;
         }
         let severity = if line.starts_with("ERROR:") || line.starts_with("FAIL:") {
@@ -252,7 +303,7 @@ impl ErrorLogParser {
             out.extend(self.block.take().map(finished));
         }
         if let Some(severity) = severity {
-            self.block = Some(Record { severity, body: line.to_string() });
+            self.block = Some(Record { severity, body: line.to_string(), timestamp: ts });
         } else if let Some(block) = self.block.as_mut() {
             append_line(&mut block.body, line);
         }
@@ -260,13 +311,18 @@ impl ErrorLogParser {
 }
 
 /// Feeds `line` to a `--test_output` block; returns whether it belonged to one.
-fn test_output_line(state: &mut Option<String>, line: &str, done: &mut Vec<String>) -> bool {
+fn test_output_line(
+    state: &mut Option<(String, Option<SystemTime>)>,
+    line: &str,
+    ts: Option<SystemTime>,
+    done: &mut Vec<(String, Option<SystemTime>)>,
+) -> bool {
     if line.starts_with(TEST_OUTPUT_BANNER) {
         done.extend(state.take());
-        *state = Some(line.to_string());
+        *state = Some((line.to_string(), ts));
         return true;
     }
-    let Some(body) = state.as_mut() else {
+    let Some((body, _)) = state.as_mut() else {
         return false;
     };
     body.push('\n');
@@ -289,9 +345,9 @@ fn test_output_label(body: &str) -> &str {
 }
 
 /// Test output record: a test reports its failure at the end of its log.
-fn error_record(mut body: String) -> Record {
+fn error_record(mut body: String, timestamp: Option<SystemTime>) -> Record {
     keep_banner_and_tail(&mut body);
-    finished(Record { severity: Severity::Error, body })
+    finished(Record { severity: Severity::Error, body, timestamp })
 }
 
 /// Shrink a test output block to what [`cap`] passes unchanged, keeping the
@@ -313,16 +369,32 @@ fn keep_banner_and_tail(body: &mut String) {
     *body = format!("{}{TRUNCATED_HEAD}{}", &body[..banner], &body[start..]);
 }
 
-/// Appends `chunk` to `tail` and returns its complete lines, leaving an
-/// unterminated last line in `tail` (forced out once it exceeds the cap).
-fn complete_lines(tail: &mut String, chunk: &str) -> Vec<String> {
+/// Appends `chunk` to `tail` and returns its complete lines with each line's
+/// originating timestamp, leaving an unterminated last line and its timestamp
+/// in `tail`/`tail_ts` (forced out once it exceeds the cap).
+fn complete_lines(
+    tail: &mut String,
+    tail_ts: &mut Option<SystemTime>,
+    chunk: &str,
+    ts: Option<SystemTime>,
+) -> Vec<(String, Option<SystemTime>)> {
+    let had_tail = !tail.is_empty();
+    if !had_tail && !chunk.is_empty() {
+        *tail_ts = ts;
+    }
     tail.push_str(chunk);
     let rest = match tail.rfind('\n') {
         Some(end) => tail.split_off(end + 1),
         None if tail.len() > LOG_RECORD_CAP_BYTES => String::new(),
         None => return Vec::new(),
     };
-    let lines = tail.lines().map(str::to_string).collect();
+    let first_ts = if had_tail { tail_ts.take() } else { ts };
+    *tail_ts = if rest.is_empty() { None } else { ts };
+    let lines = tail
+        .lines()
+        .enumerate()
+        .map(|(i, line)| (line.to_string(), if i == 0 { first_ts } else { ts }))
+        .collect();
     *tail = rest;
     lines
 }
@@ -361,7 +433,7 @@ pub(super) fn error_record_summaries(chunks: &[(&str, &str)]) -> Vec<(Severity, 
     let mut parser = ErrorLogParser::default();
     let mut records = Vec::new();
     for (stderr, stdout) in chunks {
-        records.extend(parser.feed(stderr, stdout));
+        records.extend(parser.feed(stderr, stdout, None));
     }
     records.extend(parser.flush());
     records.into_iter().map(|r| (r.severity, r.body)).collect()
