@@ -129,32 +129,47 @@ pub(super) struct AllLogs {
 
 impl AllLogs {
     fn feed(&mut self, stderr: &str, stdout: &str, ts: Option<SystemTime>) -> Vec<Record> {
-        let join = |tail: &mut String, tail_ts: &mut Option<SystemTime>, chunk: &str| {
-            let lines = complete_lines(tail, tail_ts, chunk, ts);
-            let line_ts = lines.first().and_then(|(_, t)| *t);
-            let body = lines.into_iter().map(|(l, _)| l).collect::<Vec<_>>().join("\n");
-            (body, line_ts)
-        };
-        info_records([
-            join(&mut self.stderr_tail, &mut self.stderr_ts, stderr),
-            join(&mut self.stdout_tail, &mut self.stdout_ts, stdout),
-        ])
+        let mut out = Vec::new();
+        push_info_lines(
+            &mut out,
+            complete_lines(&mut self.stderr_tail, &mut self.stderr_ts, stderr, ts),
+        );
+        push_info_lines(
+            &mut out,
+            complete_lines(&mut self.stdout_tail, &mut self.stdout_ts, stdout, ts),
+        );
+        out
     }
 
     fn flush(&mut self) -> Vec<Record> {
-        info_records([
+        [
             (std::mem::take(&mut self.stderr_tail), self.stderr_ts.take()),
             (std::mem::take(&mut self.stdout_tail), self.stdout_ts.take()),
-        ])
-    }
-}
-
-fn info_records(entries: [(String, Option<SystemTime>); 2]) -> Vec<Record> {
-    entries
+        ]
         .into_iter()
         .filter(|(body, _)| !body.is_empty())
         .map(|(body, timestamp)| Record { severity: Severity::Info, body, timestamp })
         .collect()
+    }
+}
+
+fn push_info_lines(out: &mut Vec<Record>, lines: Vec<(String, Option<SystemTime>)>) {
+    let mut current: Option<(String, Option<SystemTime>)> = None;
+    let mut emit = |entry: Option<(String, Option<SystemTime>)>| {
+        if let Some((body, timestamp)) = entry.filter(|(b, _)| !b.is_empty()) {
+            out.push(Record { severity: Severity::Info, body, timestamp });
+        }
+    };
+    for (line, ts) in lines {
+        match &mut current {
+            Some((body, cur_ts)) if *cur_ts == ts => {
+                body.push('\n');
+                body.push_str(&line);
+            }
+            _ => emit(current.replace((line, ts))),
+        }
+    }
+    emit(current);
 }
 
 /// `--logs=errors` classifier. Keeps `ERROR:`/`FAIL:`/`WARNING:` blocks from
@@ -363,7 +378,8 @@ fn complete_lines(
     chunk: &str,
     ts: Option<SystemTime>,
 ) -> Vec<(String, Option<SystemTime>)> {
-    if tail.is_empty() && !chunk.is_empty() {
+    let had_tail = !tail.is_empty();
+    if !had_tail && !chunk.is_empty() {
         *tail_ts = ts;
     }
     tail.push_str(chunk);
@@ -372,7 +388,7 @@ fn complete_lines(
         None if tail.len() > LOG_RECORD_CAP_BYTES => String::new(),
         None => return Vec::new(),
     };
-    let first_ts = tail_ts.or(ts);
+    let first_ts = if had_tail { tail_ts.take() } else { ts };
     *tail_ts = if rest.is_empty() { None } else { ts };
     let lines = tail
         .lines()
