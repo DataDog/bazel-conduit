@@ -1176,6 +1176,8 @@ mod tests {
 
         let start_secs = 1_700_000_000i64;
         let bes_secs = 1_700_000_005i64;
+        let split_start_secs = 1_700_000_007i64;
+        let split_end_secs = 1_700_000_009i64;
         let test_a_secs = 1_700_000_010i64;
         let test_b_secs = 1_700_000_020i64;
         let started = BuildEvent {
@@ -1219,6 +1221,18 @@ mod tests {
             .unwrap();
         router
             .route_build_event(
+                &progress("ERROR: split line ", ""),
+                Some(split_start_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router
+            .route_build_event(
+                &progress("continued\n", ""),
+                Some(split_end_secs * 1_000_000_000),
+            )
+            .unwrap();
+        router
+            .route_build_event(
                 &progress("", "==================== Test output for //:a:\nfailure in a\n"),
                 Some(test_a_secs * 1_000_000_000),
             )
@@ -1237,6 +1251,7 @@ mod tests {
             vec![
                 UNIX_EPOCH + Duration::from_secs(start_secs as u64),
                 UNIX_EPOCH + Duration::from_secs(bes_secs as u64),
+                UNIX_EPOCH + Duration::from_secs(split_start_secs as u64),
                 UNIX_EPOCH + Duration::from_secs(test_a_secs as u64),
                 UNIX_EPOCH + Duration::from_secs(test_b_secs as u64),
             ],

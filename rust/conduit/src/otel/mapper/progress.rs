@@ -129,15 +129,15 @@ pub(super) struct AllLogs {
 
 impl AllLogs {
     fn feed(&mut self, stderr: &str, stdout: &str, ts: Option<SystemTime>) -> Vec<Record> {
-        if !stderr.is_empty() {
-            self.stderr_ts = ts;
-        }
-        if !stdout.is_empty() {
-            self.stdout_ts = ts;
-        }
+        let join = |tail: &mut String, tail_ts: &mut Option<SystemTime>, chunk: &str| {
+            let lines = complete_lines(tail, tail_ts, chunk, ts);
+            let line_ts = lines.first().and_then(|(_, t)| *t);
+            let body = lines.into_iter().map(|(l, _)| l).collect::<Vec<_>>().join("\n");
+            (body, line_ts)
+        };
         info_records([
-            (complete_lines(&mut self.stderr_tail, stderr).join("\n"), ts),
-            (complete_lines(&mut self.stdout_tail, stdout).join("\n"), ts),
+            join(&mut self.stderr_tail, &mut self.stderr_ts, stderr),
+            join(&mut self.stdout_tail, &mut self.stdout_ts, stdout),
         ])
     }
 
@@ -195,19 +195,13 @@ impl ErrorLogParser {
         stdout: &str,
         ts: Option<SystemTime>,
     ) -> Vec<Record> {
-        if !stderr.is_empty() {
-            self.stderr_ts = ts;
-        }
-        if !stdout.is_empty() {
-            self.stdout_ts = ts;
-        }
         let mut out = Vec::new();
         let mut test_output = Vec::new();
-        for line in complete_lines(&mut self.stderr_tail, stderr) {
-            self.stderr_line(&line, ts, &mut out, &mut test_output);
+        for (line, line_ts) in complete_lines(&mut self.stderr_tail, &mut self.stderr_ts, stderr, ts) {
+            self.stderr_line(&line, line_ts, &mut out, &mut test_output);
         }
-        for line in complete_lines(&mut self.stdout_tail, stdout) {
-            test_output_line(&mut self.stdout_test_output, &line, ts, &mut test_output);
+        for (line, line_ts) in complete_lines(&mut self.stdout_tail, &mut self.stdout_ts, stdout, ts) {
+            test_output_line(&mut self.stdout_test_output, &line, line_ts, &mut test_output);
         }
         self.route_test_output(test_output, &mut out);
         out
@@ -360,16 +354,31 @@ fn keep_banner_and_tail(body: &mut String) {
     *body = format!("{}{TRUNCATED_HEAD}{}", &body[..banner], &body[start..]);
 }
 
-/// Appends `chunk` to `tail` and returns its complete lines, leaving an
-/// unterminated last line in `tail` (forced out once it exceeds the cap).
-fn complete_lines(tail: &mut String, chunk: &str) -> Vec<String> {
+/// Appends `chunk` to `tail` and returns its complete lines with each line's
+/// originating timestamp, leaving an unterminated last line and its timestamp
+/// in `tail`/`tail_ts` (forced out once it exceeds the cap).
+fn complete_lines(
+    tail: &mut String,
+    tail_ts: &mut Option<SystemTime>,
+    chunk: &str,
+    ts: Option<SystemTime>,
+) -> Vec<(String, Option<SystemTime>)> {
+    if tail.is_empty() && !chunk.is_empty() {
+        *tail_ts = ts;
+    }
     tail.push_str(chunk);
     let rest = match tail.rfind('\n') {
         Some(end) => tail.split_off(end + 1),
         None if tail.len() > LOG_RECORD_CAP_BYTES => String::new(),
         None => return Vec::new(),
     };
-    let lines = tail.lines().map(str::to_string).collect();
+    let first_ts = tail_ts.or(ts);
+    *tail_ts = if rest.is_empty() { None } else { ts };
+    let lines = tail
+        .lines()
+        .enumerate()
+        .map(|(i, line)| (line.to_string(), if i == 0 { first_ts } else { ts }))
+        .collect();
     *tail = rest;
     lines
 }
