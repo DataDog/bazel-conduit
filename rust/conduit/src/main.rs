@@ -3,7 +3,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use conduit_lib::bep::{replay, EventRouter};
-use conduit_lib::grpc::run_server;
+use conduit_lib::grpc::{run_server, DEFAULT_MAX_SESSIONS};
 use conduit_lib::logging::safe;
 use conduit_lib::otel::{
     ExportConfig, Exporter, LogMode, Redactor, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
@@ -42,6 +42,12 @@ enum Command {
         /// control (firewall, sidecar mTLS, network policy).
         #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
         listen_addr: IpAddr,
+
+        /// Maximum concurrent BES invocations handled by the server. Excess
+        /// new sessions are rejected with RESOURCE_EXHAUSTED; resuming an
+        /// already-live invocation is never blocked by this cap.
+        #[arg(long, value_name = "COUNT", default_value_t = DEFAULT_MAX_SESSIONS)]
+        max_sessions: usize,
 
         #[command(flatten)]
         common: Common,
@@ -241,6 +247,10 @@ async fn main() -> anyhow::Result<()> {
     })?;
     info!("Logs: {log_mode}");
 
+    if let Command::Serve { max_sessions: 0, .. } = cli.command {
+        anyhow::bail!("invalid --max-sessions '0' (must be at least 1)");
+    }
+
     let exporter = Exporter::start(&export_config)?;
     let export = exporter.as_ref().map(|e| (e.tracer(), e.logger()));
     let exec_log = args.exec_log;
@@ -277,7 +287,12 @@ async fn main() -> anyhow::Result<()> {
                 )
             })
         }
-        Command::Serve { port, listen_addr, .. } => serve(SocketAddr::new(listen_addr, port), make_router).await,
+        Command::Serve {
+            port,
+            listen_addr,
+            max_sessions,
+            ..
+        } => serve(SocketAddr::new(listen_addr, port), max_sessions, make_router).await,
     };
 
     if let Some(exporter) = exporter {
@@ -288,6 +303,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn serve(
     addr: SocketAddr,
+    max_sessions: usize,
     make_router: impl Fn() -> EventRouter + Send + Sync + 'static,
 ) -> anyhow::Result<()> {
     if !addr.ip().is_loopback() {
@@ -304,7 +320,7 @@ async fn serve(
             _ = sigterm.recv() => info!("SIGTERM received, shutting down"),
         }
     };
-    run_server(addr, make_router, shutdown).await
+    run_server(addr, max_sessions, make_router, shutdown).await
 }
 
 fn format_export_config(config: &ExportConfig) -> String {

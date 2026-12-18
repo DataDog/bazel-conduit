@@ -16,11 +16,13 @@ use crate::bes_proto::{
 use crate::proto_types::Empty;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, trace, warn};
 use crate::logging::safe;
@@ -31,9 +33,24 @@ type RoutedEvent = (i64, crate::build_event_stream::BuildEvent, Option<i64>);
 /// BES `StreamId` as (build_id, invocation_id, component).
 type SessionKey = (String, String, i32);
 
+/// Default cap on concurrent BES invocations per server process.
+pub const DEFAULT_MAX_SESSIONS: usize = 256;
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Session {
     tx: mpsc::WeakSender<RoutedEvent>,
     resumed: watch::Sender<u64>,
+    malformed: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+struct AttachedSession {
+    tx: mpsc::Sender<RoutedEvent>,
+    resumed: watch::Receiver<u64>,
+    malformed: Arc<AtomicU64>,
 }
 
 /// One routing worker (and [`EventRouter`]) per Bazel invocation, keyed by
@@ -45,24 +62,27 @@ struct Sessions {
     live: Mutex<HashMap<SessionKey, Session>>,
     workers: Mutex<JoinSet<()>>,
     stop: watch::Receiver<bool>,
+    max_sessions: usize,
 }
 
 impl Sessions {
     fn new(
         make_router: impl Fn() -> EventRouter + Send + Sync + 'static,
         stop: watch::Receiver<bool>,
+        max_sessions: usize,
     ) -> Self {
         Self {
             make_router: Box::new(make_router),
             live: Mutex::new(HashMap::new()),
             workers: Mutex::new(JoinSet::new()),
             stop,
+            max_sessions,
         }
     }
 
     /// Wait (up to `timeout`) for every routing worker to finalize its trace.
     async fn drain(&self, timeout: Duration) -> Result<usize, tokio::time::error::Elapsed> {
-        let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        let mut workers = std::mem::take(&mut *lock_or_recover(&self.workers));
         while workers.try_join_next().is_some() {}
         let count = workers.len();
         tokio::time::timeout(timeout, async {
@@ -75,37 +95,71 @@ impl Sessions {
     /// Sender into the invocation's worker; a retried stream for a live
     /// invocation resumes it instead of starting a partial trace. The watch
     /// receiver fires when a later stream resumes the same invocation. No
-    /// key gets a private worker that nothing can resume. `None` once
-    /// shutdown has begun.
-    fn attach(
-        &self,
-        key: Option<SessionKey>,
-    ) -> Option<(mpsc::Sender<RoutedEvent>, watch::Receiver<u64>)> {
-        let mut live = self.live.lock().unwrap();
+    /// key gets a private worker that nothing can resume.
+    fn attach(&self, key: Option<SessionKey>) -> Result<AttachedSession, Status> {
+        let mut live = lock_or_recover(&self.live);
+        let stopped = self.stop.borrow();
+        // Hold `stop`'s read guard across live resume so shutdown cannot race with upgrade.
+        if *stopped {
+            return Err(Status::unavailable("conduit is shutting down"));
+        }
         live.retain(|_, s| s.tx.strong_count() > 0);
         if let Some(s) = key.as_ref().and_then(|k| live.get(k)) {
             if let Some(tx) = s.tx.upgrade() {
                 info!(?key, "Resuming BES stream for live invocation");
                 s.resumed.send_modify(|n| *n += 1);
-                return Some((tx, s.resumed.subscribe()));
+                return Ok(AttachedSession {
+                    tx,
+                    resumed: s.resumed.subscribe(),
+                    malformed: Arc::clone(&s.malformed),
+                });
             }
         }
-        let mut workers = self.workers.lock().unwrap();
+        drop(stopped);
+        let mut workers = lock_or_recover(&self.workers);
         // Checked under the workers lock so `drain` never misses a worker.
         if *self.stop.borrow() {
-            return None;
+            return Err(Status::unavailable("conduit is shutting down"));
         }
         while workers.try_join_next().is_some() {}
+        if workers.len() >= self.max_sessions {
+            warn!(
+                active = workers.len(),
+                max_sessions = self.max_sessions,
+                "Rejecting new BES session: concurrent session limit reached"
+            );
+            return Err(Status::resource_exhausted(format!(
+                "maximum concurrent BES sessions ({}) reached",
+                self.max_sessions
+            )));
+        }
         let (tx, rx) = mpsc::channel(ROUTE_CHANNEL_CAPACITY);
-        let worker = route_stream((self.make_router)(), rx, self.stop.clone());
+        let malformed = Arc::new(AtomicU64::new(0));
+        let worker = route_stream(
+            (self.make_router)(),
+            rx,
+            self.stop.clone(),
+            Arc::clone(&malformed),
+        );
         workers.spawn(async move {
             worker.await;
         });
         let (resumed, resumed_rx) = watch::channel(0);
         if let Some(key) = key {
-            live.insert(key, Session { tx: tx.downgrade(), resumed });
+            live.insert(
+                key,
+                Session {
+                    tx: tx.downgrade(),
+                    resumed,
+                    malformed: Arc::clone(&malformed),
+                },
+            );
         }
-        Some((tx, resumed_rx))
+        Ok(AttachedSession {
+            tx,
+            resumed: resumed_rx,
+            malformed,
+        })
     }
 }
 
@@ -130,6 +184,7 @@ pub(crate) async fn route_stream(
     mut router: EventRouter,
     mut route_rx: mpsc::Receiver<RoutedEvent>,
     mut stop: watch::Receiver<bool>,
+    malformed: Arc<AtomicU64>,
 ) -> EventRouter {
     let mut routed: u64 = 0;
     let mut last_sequence = None;
@@ -163,6 +218,7 @@ pub(crate) async fn route_stream(
     router.finish();
     info!(
         routed,
+        malformed = malformed.load(Ordering::Relaxed),
         summary = %safe(&router.summary().to_string()),
         "Routing worker drained"
     );
@@ -242,83 +298,108 @@ impl PublishBuildEvent for BesServer {
         &self,
         request: Request<Streaming<PublishBuildToolEventStreamRequest>>,
     ) -> Result<Response<Self::PublishBuildToolEventStreamStream>, Status> {
-        let mut stream = request.into_inner();
+        let stream = request.into_inner();
         let (ack_tx, ack_rx) = mpsc::channel(128);
         let sessions = self.sessions.clone();
 
         info!("Build tool event stream started");
 
-        tokio::spawn(async move {
-            let mut event_count: u64 = 0;
-            let mut session = None;
-            let completed = loop {
-                match stream.message().await {
-                    Ok(Some(req)) => {
-                        event_count += 1;
-                        let Some(ordered) = req.ordered_build_event.as_ref() else {
-                            let status = Status::invalid_argument("missing ordered_build_event");
+        tokio::spawn(handle_event_stream(stream, ack_tx, sessions));
+
+        Ok(Response::new(ReceiverStream::new(ack_rx)))
+    }
+}
+
+async fn handle_event_stream<S>(
+    mut stream: S,
+    ack_tx: mpsc::Sender<Result<PublishBuildToolEventStreamResponse, Status>>,
+    sessions: Arc<Sessions>,
+) where
+    S: Stream<Item = Result<PublishBuildToolEventStreamRequest, Status>> + Unpin,
+{
+    let mut event_count: u64 = 0;
+    let mut session = None;
+    let completed = loop {
+        match stream.next().await {
+            Some(Ok(req)) => {
+                event_count += 1;
+                let Some(ordered) = req.ordered_build_event.as_ref() else {
+                    let status = Status::invalid_argument("missing ordered_build_event");
+                    let _ = ack_tx.send(Err(status)).await;
+                    break true;
+                };
+                trace!(
+                    sequence = ordered.sequence_number,
+                    event_count,
+                    "Received build tool event"
+                );
+
+                if session.is_none() {
+                    match sessions.attach(stream_key(ordered)) {
+                        Ok(attached) => session = Some(attached),
+                        Err(status) => {
                             let _ = ack_tx.send(Err(status)).await;
                             break true;
-                        };
-                        trace!(
-                            sequence = ordered.sequence_number,
-                            event_count,
-                            "Received build tool event"
-                        );
-
-                        if session.is_none() {
-                            session = sessions.attach(stream_key(ordered));
                         }
-                        let Some((tx, _)) = &session else {
+                    }
+                }
+                let attached = session.as_ref().expect("session attached above");
+
+                // Enqueue before ACK: an ACKed event must reach the trace.
+                match decode_bep_event_from_request(&req) {
+                    DecodedEvent::Event(event, time) => {
+                        if attached.tx.send((ordered.sequence_number, event, time)).await.is_err() {
+                            warn!("Routing worker channel closed");
                             let status = Status::unavailable("conduit is shutting down");
                             let _ = ack_tx.send(Err(status)).await;
                             break true;
-                        };
-
-                        // Enqueue before ACK: an ACKed event must reach the trace.
-                        if let Some((event, time)) = decode_bep_event_from_request(&req) {
-                            if tx.send((ordered.sequence_number, event, time)).await.is_err() {
-                                warn!("Routing worker channel closed");
-                                let status = Status::unavailable("conduit is shutting down");
-                                let _ = ack_tx.send(Err(status)).await;
-                                break true;
-                            }
-                        }
-
-                        let response = PublishBuildToolEventStreamResponse {
-                            stream_id: ordered.stream_id.clone(),
-                            sequence_number: ordered.sequence_number,
-                        };
-                        if ack_tx.send(Ok(response)).await.is_err() {
-                            debug!("ACK channel closed");
-                            break false;
                         }
                     }
-                    Ok(None) => {
-                        info!("gRPC stream completed ({event_count} events received)");
-                        break true;
-                    }
-                    Err(e) => {
-                        error!(error = %safe(&e.to_string()), "Stream error");
-                        let _ = ack_tx
-                            .send(Err(Status::internal(format!("Stream error: {e}"))))
-                            .await;
-                        break false;
+                    DecodedEvent::Ignored => {}
+                    DecodedEvent::Malformed { type_url, error } => {
+                        let count = attached.malformed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count.is_power_of_two() {
+                            warn!(
+                                sequence = ordered.sequence_number,
+                                malformed = count,
+                                type_url = %safe(type_url),
+                                error = %safe(&error.to_string()),
+                                "Malformed BazelEvent payload; dropping event while preserving ACK"
+                            );
+                        }
                     }
                 }
-            };
-            // Bazel retries a broken stream under the same invocation_id;
-            // hold the worker open until the retry attaches or grace expires.
-            if let (false, Some((tx, mut resumed))) = (completed, session) {
-                tokio::select! {
-                    _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
-                    _ = resumed.changed() => {}
+
+                let response = PublishBuildToolEventStreamResponse {
+                    stream_id: ordered.stream_id.clone(),
+                    sequence_number: ordered.sequence_number,
+                };
+                if ack_tx.send(Ok(response)).await.is_err() {
+                    debug!("ACK channel closed");
+                    break false;
                 }
-                drop(tx);
             }
-        });
-
-        Ok(Response::new(ReceiverStream::new(ack_rx)))
+            None => {
+                info!("gRPC stream completed ({event_count} events received)");
+                break true;
+            }
+            Some(Err(e)) => {
+                error!(error = %safe(&e.to_string()), "Stream error");
+                let _ = ack_tx
+                    .send(Err(Status::internal(format!("Stream error: {e}"))))
+                    .await;
+                break false;
+            }
+        }
+    };
+    // Bazel retries a broken stream under the same invocation_id;
+    // hold the worker open until the retry attaches or grace expires.
+    if let (false, Some(mut attached)) = (completed, session) {
+        tokio::select! {
+            _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
+            _ = attached.resumed.changed() => {}
+        }
+        drop(attached.tx);
     }
 }
 
@@ -362,6 +443,15 @@ const CONCURRENCY_LIMIT_PER_CONNECTION: usize = 32;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+pub(crate) enum DecodedEvent<'a> {
+    Event(crate::build_event_stream::BuildEvent, Option<i64>),
+    Ignored,
+    Malformed {
+        type_url: &'a str,
+        error: prost::DecodeError,
+    },
+}
+
 /// Extract a BEP event from a PublishBuildToolEventStreamRequest.
 ///
 /// The BES protocol wraps events as:
@@ -374,16 +464,22 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// and BES-level event time for direct routing without JSON round-trip.
 pub(crate) fn decode_bep_event_from_request(
     req: &PublishBuildToolEventStreamRequest,
-) -> Option<(crate::build_event_stream::BuildEvent, Option<i64>)> {
-    let ordered = req.ordered_build_event.as_ref()?;
-    let bes_event = ordered.event.as_ref()?;
+) -> DecodedEvent<'_> {
+    let Some(ordered) = req.ordered_build_event.as_ref() else {
+        return DecodedEvent::Ignored;
+    };
+    let Some(bes_event) = ordered.event.as_ref() else {
+        return DecodedEvent::Ignored;
+    };
 
     let event_time_nanos = bes_event
         .event_time
         .as_ref()
         .map(|ts| ts.seconds * 1_000_000_000 + ts.nanos as i64);
 
-    let event = bes_event.event.as_ref()?;
+    let Some(event) = bes_event.event.as_ref() else {
+        return DecodedEvent::Ignored;
+    };
 
     match event {
         BesEvent::BazelEvent(any) => {
@@ -391,37 +487,40 @@ pub(crate) fn decode_bep_event_from_request(
                 && !any.type_url.contains("build_event_stream")
             {
                 debug!(type_url = %safe(&any.type_url), "Unexpected type_url");
-                return None;
+                return DecodedEvent::Ignored;
             }
             use prost::Message;
             match crate::build_event_stream::BuildEvent::decode(any.value.as_ref()) {
-                Ok(build_event) => Some((build_event, event_time_nanos)),
-                Err(e) => {
+                Ok(build_event) => DecodedEvent::Event(build_event, event_time_nanos),
+                Err(error) => {
                     debug!(
                         type_url = %safe(&any.type_url),
-                        error = %e,
+                        error = %safe(&error.to_string()),
                         "Could not decode BuildEvent"
                     );
-                    None
+                    DecodedEvent::Malformed {
+                        type_url: &any.type_url,
+                        error,
+                    }
                 }
             }
         }
         BesEvent::ConsoleOutput(co) => {
             trace!("Console output event (ignored)");
             let _ = co;
-            None
+            DecodedEvent::Ignored
         }
         BesEvent::ComponentStreamFinished(_) => {
             debug!("Component stream finished");
-            None
+            DecodedEvent::Ignored
         }
         BesEvent::BuildToolLogs(_) => {
             debug!("Build tool logs event");
-            None
+            DecodedEvent::Ignored
         }
         _ => {
             debug!("Non-BazelEvent BES event type");
-            None
+            DecodedEvent::Ignored
         }
     }
 }
@@ -439,16 +538,17 @@ pub(crate) fn bep_file_uri(f: &crate::build_event_stream::File) -> Option<String
 /// live invocation (root span marked as cut short) before returning.
 pub async fn run_server(
     addr: SocketAddr,
+    max_sessions: usize,
     make_router: impl Fn() -> EventRouter + Send + Sync + 'static,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let (stop_tx, stop_rx) = watch::channel(false);
-    let sessions = Arc::new(Sessions::new(make_router, stop_rx));
+    let sessions = Arc::new(Sessions::new(make_router, stop_rx, max_sessions));
     let server = BesServer {
         sessions: sessions.clone(),
     };
 
-    info!("Starting BES gRPC server on {}", addr);
+    info!(max_sessions, "Starting BES gRPC server on {}", addr);
     if !addr.ip().is_unspecified() {
         info!("Connect Bazel with: --bes_backend=grpc://{}", addr);
     }
@@ -529,8 +629,8 @@ mod tests {
     async fn concurrent_streams_do_not_share_state() {
         let (tx_a, rx_a) = mpsc::channel(8);
         let (tx_b, rx_b) = mpsc::channel(8);
-        let a = tokio::spawn(route_stream(EventRouter::new(), rx_a, no_stop()));
-        let b = tokio::spawn(route_stream(EventRouter::new(), rx_b, no_stop()));
+        let a = tokio::spawn(route_stream(EventRouter::new(), rx_a, no_stop(), Arc::default()));
+        let b = tokio::spawn(route_stream(EventRouter::new(), rx_b, no_stop(), Arc::default()));
 
         tx_a.send(started(1, "uuid-a", "build")).await.unwrap();
         tx_b.send(started(1, "uuid-b", "test")).await.unwrap();
@@ -546,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn retransmitted_sequence_is_skipped() {
         let (tx, rx) = mpsc::channel(8);
-        let worker = tokio::spawn(route_stream(EventRouter::new(), rx, no_stop()));
+        let worker = tokio::spawn(route_stream(EventRouter::new(), rx, no_stop(), Arc::default()));
         tx.send(started(1, "uuid-a", "build")).await.unwrap();
         tx.send(started(1, "uuid-dup", "test")).await.unwrap();
         drop(tx);
@@ -557,18 +657,18 @@ mod tests {
 
     #[tokio::test]
     async fn retried_stream_resumes_live_invocation() {
-        let sessions = Sessions::new(EventRouter::new, no_stop());
-        let tx = |key| sessions.attach(key).unwrap().0;
-        let (first, first_resumed) = sessions.attach(key("inv-1")).unwrap();
-        assert!(!first_resumed.has_changed().unwrap());
-        let (resumed, resumed_rx) = sessions.attach(key("inv-1")).unwrap();
-        assert!(first.same_channel(&resumed));
-        assert!(first_resumed.has_changed().unwrap(), "broken stream must see the resume");
-        assert!(!resumed_rx.has_changed().unwrap());
-        assert!(!first.same_channel(&tx(key("inv-2"))));
+        let sessions = Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS);
+        let tx = |key| sessions.attach(key).unwrap().tx;
+        let first = sessions.attach(key("inv-1")).unwrap();
+        assert!(!first.resumed.has_changed().unwrap());
+        let resumed = sessions.attach(key("inv-1")).unwrap();
+        assert!(first.tx.same_channel(&resumed.tx));
+        assert!(first.resumed.has_changed().unwrap(), "broken stream must see the resume");
+        assert!(!resumed.resumed.has_changed().unwrap());
+        assert!(!first.tx.same_channel(&tx(key("inv-2"))));
         assert!(!tx(None).same_channel(&tx(None)));
 
-        let weak = first.downgrade();
+        let weak = first.tx.downgrade();
         drop((first, resumed));
         assert!(weak.upgrade().is_none(), "worker must finalize once all streams are gone");
         assert_eq!(tx(key("inv-1")).strong_count(), 1);
@@ -580,7 +680,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         tx.send(started(1, "uuid-a", "build")).await.unwrap();
 
-        let router = route_stream(EventRouter::new(), rx, stop_rx).await;
+        let router = route_stream(EventRouter::new(), rx, stop_rx, Arc::default()).await;
         assert_eq!(router.summary().invocation_id.as_deref(), Some("uuid-a"));
         assert!(tx.is_closed());
         drop(stop_tx);
@@ -589,7 +689,9 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_project_id_is_logged_escaped() {
         let capture = crate::logging::LogCapture::start();
-        let server = BesServer { sessions: Arc::new(Sessions::new(EventRouter::new, no_stop())) };
+        let server = BesServer {
+            sessions: Arc::new(Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS)),
+        };
         let request = PublishLifecycleEventRequest {
             project_id: crate::logging::FORGED.into(),
             ..Default::default()
@@ -601,7 +703,7 @@ mod tests {
     #[tokio::test]
     async fn resumed_session_key_is_logged_escaped() {
         let capture = crate::logging::LogCapture::start();
-        let sessions = Sessions::new(EventRouter::new, no_stop());
+        let sessions = Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS);
         let _first = sessions.attach(key(crate::logging::FORGED)).unwrap();
         let _resumed = sessions.attach(key(crate::logging::FORGED)).unwrap();
         capture.assert_escaped();
@@ -609,9 +711,9 @@ mod tests {
 
     #[test]
     fn bazel_event_type_url_is_logged_escaped() {
-        for (type_url, value) in [
-            (crate::logging::FORGED.to_string(), Vec::new()),
-            (format!("BuildEvent{}", crate::logging::FORGED), vec![0xff, 0xff]),
+        for (type_url, value, expect_malformed) in [
+            (crate::logging::FORGED.to_string(), Vec::new(), false),
+            (format!("BuildEvent{}", crate::logging::FORGED), vec![0xff, 0xff], true),
         ] {
             let capture = crate::logging::LogCapture::start();
             let request = PublishBuildToolEventStreamRequest {
@@ -624,7 +726,8 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            assert!(decode_bep_event_from_request(&request).is_none());
+            let decoded = decode_bep_event_from_request(&request);
+            assert_eq!(matches!(decoded, DecodedEvent::Malformed { .. }), expect_malformed);
             capture.assert_escaped();
         }
     }
@@ -632,15 +735,221 @@ mod tests {
     #[tokio::test]
     async fn shutdown_finalizes_attached_invocations() {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let sessions = Sessions::new(EventRouter::new, stop_rx);
-        let (tx, _) = sessions.attach(key("inv-1")).unwrap();
-        tx.send(started(1, "uuid-a", "build")).await.unwrap();
+        let sessions = Arc::new(Sessions::new(EventRouter::new, stop_rx, DEFAULT_MAX_SESSIONS));
+        let attached = sessions.attach(key("inv-1")).unwrap();
+        attached.tx.send(started(1, "uuid-a", "build")).await.unwrap();
 
-        stop_tx.send_replace(true);
-        assert!(sessions.attach(key("inv-2")).is_none(), "no new invocations once stopping");
+        // Hold `stop`'s write lock until the resume thread acquires `live` and
+        // blocks on `self.stop.borrow()`, then set `*stopped = true`.
+        let mut waiter = None;
+        stop_tx.send_modify(|stopped| {
+            let s = Arc::clone(&sessions);
+            let handle = tokio::runtime::Handle::current();
+            waiter = Some(std::thread::spawn(move || {
+                let _enter = handle.enter();
+                s.attach(key("inv-1"))
+            }));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match sessions.live.try_lock() {
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                    Ok(guard) => {
+                        drop(guard);
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "resume thread did not acquire live mutex in time"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("live mutex poisoned"),
+                }
+            }
+            *stopped = true;
+        });
+
+        let waited_err = waiter
+            .expect("resume thread spawned")
+            .join()
+            .expect("resume thread should not panic")
+            .expect_err("resume blocked on stop read guard must not succeed after stop");
+        assert_eq!(waited_err.code(), tonic::Code::Unavailable);
+
+        assert_eq!(
+            sessions.attach(key("inv-2")).unwrap_err().code(),
+            tonic::Code::Unavailable,
+            "no new invocations once stopping"
+        );
+        assert_eq!(
+            sessions.attach(key("inv-1")).unwrap_err().code(),
+            tonic::Code::Unavailable,
+            "live invocations must not resume once stopping"
+        );
         let drained = sessions.drain(Duration::from_secs(1)).await;
         assert_eq!(drained.ok(), Some(1), "live stream must not block shutdown");
-        assert!(tx.is_closed());
+        assert!(attached.tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn session_cap_rejects_new_without_spawning_and_allows_live_resume() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new()
+            },
+            no_stop(),
+            2,
+        );
+
+        let first = sessions.attach(key("inv-1")).unwrap();
+        let unkeyed = sessions.attach(None).unwrap();
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        let err = sessions.attach(key("inv-2")).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        let err = sessions.attach(None).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        let resumed = sessions.attach(key("inv-1")).unwrap();
+        assert!(first.tx.same_channel(&resumed.tx));
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        drop(unkeyed);
+        let reclaimed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(attached) = sessions.attach(key("inv-3")) {
+                    return attached;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping a live session must free a slot once its worker exits");
+        assert_eq!(spawned.load(Ordering::SeqCst), 3);
+
+        drop((first, resumed, reclaimed));
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn poisoned_session_locks_recover_for_next_invocation() {
+        let sessions = Arc::new(Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS));
+
+        let s = Arc::clone(&sessions);
+        let _ = std::thread::spawn(move || {
+            let _guard = s.live.lock().unwrap();
+            panic!("poison live mutex");
+        })
+        .join();
+        assert!(sessions.live.is_poisoned());
+
+        let s = Arc::clone(&sessions);
+        let _ = std::thread::spawn(move || {
+            let _guard = s.workers.lock().unwrap();
+            panic!("poison workers mutex");
+        })
+        .join();
+        assert!(sessions.workers.is_poisoned());
+
+        let attached = sessions.attach(key("inv-after-poison")).unwrap();
+        attached.tx.send(started(1, "uuid-after-poison", "build")).await.unwrap();
+        drop(attached);
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_bazel_event_is_counted_and_rate_limited() {
+        use prost::Message;
+
+        let capture = crate::logging::LogCapture::start();
+        let sessions = Arc::new(Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-malformed".into(),
+            invocation_id: "inv-malformed".into(),
+            component: 0,
+        };
+        let req = |sequence_number: i64, event: BesEvent| PublishBuildToolEventStreamRequest {
+            ordered_build_event: Some(crate::bes_proto::OrderedBuildEvent {
+                stream_id: Some(stream_id.clone()),
+                sequence_number,
+                event: Some(crate::bes_events::BuildEvent {
+                    event: Some(event),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+
+        let (_, valid_event, _) = started(1, "uuid-malformed", "build");
+        let valid_bazel_event = BesEvent::BazelEvent(crate::proto_types::Any {
+            type_url: "type.googleapis.com/build_event_stream.BuildEvent".into(),
+            value: valid_event.encode_to_vec(),
+        });
+        let malformed_bazel_event = || {
+            BesEvent::BazelEvent(crate::proto_types::Any {
+                type_url: "type.googleapis.com/build_event_stream.BuildEvent".into(),
+                value: vec![0xff, 0xff],
+            })
+        };
+
+        let requests = vec![
+            req(1, valid_bazel_event),
+            req(2, malformed_bazel_event()),
+            req(3, malformed_bazel_event()),
+            req(4, malformed_bazel_event()),
+            req(5, malformed_bazel_event()),
+            req(6, malformed_bazel_event()),
+            req(7, BesEvent::ConsoleOutput(Default::default())),
+            req(8, BesEvent::ComponentStreamFinished(Default::default())),
+            req(
+                9,
+                BesEvent::BazelEvent(crate::proto_types::Any {
+                    type_url: "type.googleapis.com/other.Event".into(),
+                    value: vec![0xff, 0xff],
+                }),
+            ),
+        ];
+
+        let (ack_tx, mut ack_rx) = mpsc::channel(16);
+        handle_event_stream(
+            tokio_stream::iter(requests.into_iter().map(Ok)),
+            ack_tx,
+            Arc::clone(&sessions),
+        )
+        .await;
+
+        let mut acked = Vec::new();
+        while let Some(res) = ack_rx.recv().await {
+            acked.push(res.expect("malformed events must keep ACK behavior").sequence_number);
+        }
+        assert_eq!(acked, (1..=9).collect::<Vec<_>>());
+
+        // Guard against racing a parallel test's first registration of the drain callsite.
+        tracing::callsite::rebuild_interest_cache();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        let logs = capture.output();
+        let drained_line = logs
+            .lines()
+            .find(|l| l.contains("Routing worker drained"))
+            .unwrap_or_else(|| panic!("expected drained summary log, got:\n{logs}"));
+        assert!(drained_line.contains("routed=1"), "{drained_line}");
+        assert!(drained_line.contains("malformed=5"), "{drained_line}");
+
+        let warn_count = logs
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("Malformed BazelEvent payload"))
+            .count();
+        assert!(
+            (1..5).contains(&warn_count),
+            "expected rate-limited malformed warnings (1..5), got {warn_count}:\n{logs}"
+        );
     }
 
     #[test]
@@ -732,7 +1041,7 @@ mod tests {
             });
 
             let start = std::time::Instant::now();
-            let _router = route_stream(router, rx, no_stop()).await;
+            let _router = route_stream(router, rx, no_stop(), Arc::default()).await;
             let elapsed = start.elapsed();
             let ran_during_drain = sibling_ran.load(Ordering::SeqCst);
 
