@@ -6,6 +6,8 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_wine//wine:windows_binary.bzl", "windows_binary")
+load(":platform_binary.bzl", "platform_binary")
 
 rust_binary(
     name = "gen_bep_sample",
@@ -37,4 +39,26 @@ sh_test(
         "$(location analyze_trace.py)",
     ],
     tags = ["integration"],
+)
+
+platform_binary(
+    name = "conduit_windows_exe",
+    binary = "//rust/conduit:conduit",
+    platform = "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+windows_binary(
+    name = "conduit_windows",
+    binary = ":conduit_windows_exe",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+sh_test(
+    name = "windows_smoke_test",
+    srcs = ["windows_smoke_test.sh"],
+    args = ["$(location :conduit_windows)"],
+    data = [":conduit_windows"],
+    tags = ["integration"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
