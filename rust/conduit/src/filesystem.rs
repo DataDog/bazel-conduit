@@ -166,12 +166,7 @@ impl TrustedRoot {
         }
         let file = File::open(&path)?;
         #[cfg(windows)]
-        if !final_path_for_handle(&file)?.starts_with(&self.path) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "path escapes trusted root",
-            ));
-        }
+        self.verify_handle_confined(&file)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -179,6 +174,17 @@ impl TrustedRoot {
             ));
         }
         Ok(file)
+    }
+
+    #[cfg(windows)]
+    fn verify_handle_confined(&self, file: &File) -> io::Result<()> {
+        if !final_path_for_handle(file)?.starts_with(&self.path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path escapes trusted root",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -201,6 +207,7 @@ fn final_path_for_handle(file: &File) -> io::Result<PathBuf> {
     let handle = file.as_raw_handle();
     let mut buf = vec![0u16; 260];
     loop {
+        // SAFETY: `file` keeps `handle` live, and `buf` is writable for `buf.len()` UTF-16 units.
         let len = unsafe {
             GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
         };
@@ -289,6 +296,18 @@ mod tests {
             .open_read_canonical(&[OsStr::new("missing.txt")])
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn verify_handle_confined_rejects_handle_outside_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let err = trusted
+            .verify_handle_confined(outside.as_file())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[cfg(unix)]
