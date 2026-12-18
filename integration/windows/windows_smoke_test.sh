@@ -17,5 +17,8 @@ case "${version_out}" in
 esac
 
 help_out="$("${CONDUIT_BIN}" --help)"
-grep -q "serve" <<<"${help_out}"
-grep -q "replay" <<<"${help_out}"
+if [[ "${help_out}" != *"serve"* || "${help_out}" != *"replay"* ]]; then
+    echo "unexpected --help output:" >&2
+    printf '%s\n' "${help_out}" >&2
+    exit 1
+fi

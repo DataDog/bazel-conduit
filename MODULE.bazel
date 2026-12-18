@@ -71,7 +71,6 @@ crate.annotation(
     crate = "protoc-gen-tonic",
     gen_binaries = ["protoc-gen-tonic"],
 )
-
 use_repo(crate, "crates")
 
 # =============================================================================
@@ -87,4 +86,8 @@ bazel_dep(name = "rules_wine", version = "0.1.3", dev_dependency = True)
 
 wine = use_extension("@rules_wine//wine/extension:wine.bzl", "wine", dev_dependency = True)
 use_repo(wine, "wine_toolchains")
-register_toolchains("@wine_toolchains//:all", dev_dependency = True)
+
+register_toolchains(
+    "@wine_toolchains//:all",
+    dev_dependency = True,
+)

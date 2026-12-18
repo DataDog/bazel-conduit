@@ -37,8 +37,5 @@ platform_binary = rule(
             providers = [platform_common.PlatformInfo],
             mandatory = True,
         ),
-        "_allowlist_function_transition": attr.label(
-            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
-        ),
     },
 )
