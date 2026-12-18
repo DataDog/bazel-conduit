@@ -9,7 +9,7 @@ module(
 # =============================================================================
 # Core Bazel dependencies
 # =============================================================================
-bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
@@ -58,6 +58,7 @@ crate.from_cargo(
         "x86_64-apple-darwin",
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-gnullvm",
     ],
 )
 
@@ -70,10 +71,23 @@ crate.annotation(
     crate = "protoc-gen-tonic",
     gen_binaries = ["protoc-gen-tonic"],
 )
-
 use_repo(crate, "crates")
 
 # =============================================================================
 # Prost toolchain (using crates from rules_rs for version consistency)
 # =============================================================================
 register_toolchains("//toolchain:prost_toolchain")
+
+# =============================================================================
+# Wine (hermetic Windows runtime for Linux smoke tests)
+# https://github.com/hermeticbuild/rules_wine
+# =============================================================================
+bazel_dep(name = "rules_wine", version = "0.1.3", dev_dependency = True)
+
+wine = use_extension("@rules_wine//wine/extension:wine.bzl", "wine", dev_dependency = True)
+use_repo(wine, "wine_toolchains")
+
+register_toolchains(
+    "@wine_toolchains//:all",
+    dev_dependency = True,
+)
