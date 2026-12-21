@@ -58,7 +58,7 @@ SLSA build provenance before unpacking:
 ```bash
 VERSION="0.1.0-rc1"   # replace with the downloaded release version
 ARCHIVE="conduit-${VERSION}-linux-x86_64.tar.gz"
-sha256sum -c --ignore-missing SHA256SUMS \
+awk -v f="$ARCHIVE" '$2 == f { print }' SHA256SUMS | sha256sum -c - \
   && gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
   && tar -xzf "$ARCHIVE" \
   && "./conduit-${VERSION}-linux-x86_64/conduit" --version
@@ -140,10 +140,11 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
   no records export for 5 s. Traces of builds still running are ended as errors ("conduit shut
   down before the build finished").
 - **Drops are counted, never blocking.** The exporter queues up to 65,536 records (finalization
-  spills into an unbounded overflow queue) and flushes whenever a batch fills (512 records by
-  default via `--otlp-max-export-batch-size`; OTLP gRPC batches also cap estimated size at
-  3 MiB) or on a 200 ms tick, with a bounded retry; anything it cannot queue or export is
-  dropped and the counts are logged on shutdown. BES streams are never slowed down by export.
+  spills into an unbounded overflow queue) and flushes whenever a batch fills (default 512
+  records; configurable for OTLP gRPC via `--otlp-max-export-batch-size`, while `stdout` always
+  uses 512; OTLP gRPC batches also cap estimated size at 3 MiB) or on a 200 ms tick, with a
+  bounded retry; anything it cannot queue or export is dropped and the counts are logged on
+  shutdown. BES streams are never slowed down by export.
 - **No exec log in sidecar mode.** `--exec-log` tails a file on the build machine, so it only
   works when conduit runs where Bazel runs.
 
@@ -205,7 +206,7 @@ which are `serve`-only.
 | `--workspace-root <DIR>` | Restrict local workspace metadata and exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | each build's BEP workspace |
 | `--exec-log-max-message-mib <MIB>` | Cap on one length-delimited exec-log entry (`>= 1`; `0` is rejected), so a corrupt length prefix cannot exhaust memory. | `64` |
 | `--exec-log-max-decompressed-mib <MIB>` | Cap on total decompressed exec-log bytes (`>= 1`; `0` is rejected; zstd bomb guard). | `2048` |
-| `--no-redact` | Disable secret scrubbing. See [Secret redaction](#secret-redaction). | scrubbing on |
+| `--no-redact` | Disable the configurable redactor. See [Secret redaction](#secret-redaction). | scrubbing on |
 | `--redact-name-pattern <SUBSTR>` | Replace the default sensitive-name list (repeatable). | built-in list |
 | `-l, --log-level <LEVEL>` | Conduit's own stderr logging: `trace`, `debug`, `info`, `warn`, `error`. | `info` |
 
@@ -237,9 +238,10 @@ actions without `--exec-log`).
 For very large builds, prefer `--trace-profile lightweight` (the default): when an action is
 evicted from the `--max-action-spans` budget, buffered exec-log spawns that no longer match
 any retained action are discarded immediately (candidates shared with a still-budgeted action
-are kept), and subsequent spawns for evicted actions are dropped on arrival rather than held
-until `finish()`. See [docs/benchmarks.md](docs/benchmarks.md) and [bench/](bench/) for
-measured workloads and container sizing guidance.
+are kept), and subsequent spawns for evicted actions are dropped on arrival when they match no
+open or still-budgeted action rather than held until `finish()`. See
+[docs/benchmarks.md](docs/benchmarks.md) and [bench/](bench/) for measured workloads and
+container sizing guidance.
 
 ## Logs
 
@@ -253,7 +255,7 @@ records, correlated with the invocation's trace:
   are reassembled.
 - **`all`**: groups complete lines per output stream by originating timestamp within each
   event (one event can produce multiple records, and an incomplete trailing line waits for its
-  newline).
+  newline or invocation end).
 - **`none`**: no log records.
 
 Records are redacted, ANSI-stripped, and capped at 64 KiB. Each record carries the BES/BEP
