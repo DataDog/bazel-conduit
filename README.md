@@ -40,11 +40,12 @@ Traces use `service.name=bazel`.
 
 ### From release archives
 
-Tagged releases (`vX.Y.Z`; `-rcN` tags are published as GitHub pre-releases) attach
-pre-built Linux archives to GitHub Releases for this repository:
+Tagged releases (`vX.Y.Z`; `.github/workflows/release.yml` creates a draft GitHub release,
+marked as a pre-release for `-rcN` tags) attach pre-built Linux archives to GitHub Releases
+for this repository:
 
-- `conduit-<version>-linux-x86_64.tar.gz` (glibc ≤ 2.28)
-- `conduit-<version>-linux-arm64.tar.gz` (glibc ≤ 2.28)
+- `conduit-<version>-linux-x86_64.tar.gz` (requires glibc ≥ 2.28)
+- `conduit-<version>-linux-arm64.tar.gz` (requires glibc ≥ 2.28)
 - `SHA256SUMS`
 
 Each archive contains the `conduit` binary along with `LICENSE`, `NOTICE`,
@@ -55,10 +56,12 @@ After downloading an archive and `SHA256SUMS` from a release, verify the checksu
 SLSA build provenance before unpacking:
 
 ```bash
-sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify conduit-<version>-linux-x86_64.tar.gz -R DataDog/bazel-conduit
-tar -xzf conduit-<version>-linux-x86_64.tar.gz
-./conduit-<version>-linux-x86_64/conduit --version
+VERSION="0.1.0-rc1"   # replace with the downloaded release version
+ARCHIVE="conduit-${VERSION}-linux-x86_64.tar.gz"
+sha256sum -c --ignore-missing SHA256SUMS \
+  && gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
+  && tar -xzf "$ARCHIVE" \
+  && "./conduit-${VERSION}-linux-x86_64/conduit" --version
 ```
 
 (`SHA256SUMS` is attested with the same provenance and can also be verified with
@@ -133,11 +136,13 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
 - **Concurrent builds are isolated.** Each BES stream gets its own trace; streams from many
   builds can share one conduit.
 - **Shutdown.** On SIGTERM conduit stops accepting streams, finalizes in-flight traces (up to
-  3 s), then flushes the exporter (stopping if no records export for 5 s). Traces of builds
-  still running are ended as errors ("conduit shut down before the build finished").
-- **Drops are counted, never blocking.** The exporter queues up to 65,536 records (with an
-  overflow queue for invocation-end finalization bursts) and exports batches of up to 512
-  records (and 3 MiB) every 200 ms with a bounded retry; anything it cannot queue or export is
+  3 s), then flushes the exporter, checking for export progress in 5 s windows and stopping if
+  no records export for 5 s. Traces of builds still running are ended as errors ("conduit shut
+  down before the build finished").
+- **Drops are counted, never blocking.** The exporter queues up to 65,536 records (finalization
+  spills into an unbounded overflow queue) and flushes whenever a batch fills (512 records by
+  default via `--otlp-max-export-batch-size`; OTLP gRPC batches also cap estimated size at
+  3 MiB) or on a 200 ms tick, with a bounded retry; anything it cannot queue or export is
   dropped and the counts are logged on shutdown. BES streams are never slowed down by export.
 - **No exec log in sidecar mode.** `--exec-log` tails a file on the build machine, so it only
   works when conduit runs where Bazel runs.
@@ -156,7 +161,8 @@ bazel build //your:target \
 ```
 
 - To send to a local Datadog Agent, [`scripts/setup_datadog_agent.sh`](scripts/README.md)
-  configures its OTLP receiver on loopback (`127.0.0.1`).
+  configures a new OTLP receiver block on loopback (`127.0.0.1`), leaving any existing
+  `otlp_config:` block untouched.
 - To look at traces locally, `docker compose -f dev/docker-compose.yml up -d` starts Jaeger
   on `http://localhost:16686` with OTLP on port 4317.
 - `--export stdout` writes OTLP-JSON (one export request per line) instead of sending it,
@@ -190,10 +196,10 @@ which are `serve`-only.
 | `-p, --port <PORT>` | BES gRPC port. | `8080` |
 | `--export <MODE>` | `none`, `stdout` (OTLP-JSON, one request per line), or `otlp` (gRPC). | `none` |
 | `--otlp-endpoint <URL>` | OTLP gRPC endpoint. | `http://localhost:4317` |
-| `--otlp-max-export-batch-size <N>` | Max spans per OTLP export request (`>= 1`; `0` is rejected). Keep requests under the receiver's gRPC message limit (4 MiB by default; conduit also caps batches at 3 MiB). | `512` |
+| `--otlp-max-export-batch-size <N>` | Max spans per OTLP export request (`>= 1`; `0` is rejected). Keep requests under the receiver's gRPC message limit (4 MiB by default; OTLP gRPC export also caps estimated batch size at 3 MiB). | `512` |
 | `--trace-profile <PROFILE>` | `lightweight` or `full`. See [Trace profiles](#trace-profiles). | `lightweight` |
 | `--max-action-spans <N>` | Lightweight: how many successful actions (the slowest) keep a span per invocation. | `200` |
-| `--trace-min-duration-ms <MS>` | Lightweight: minimum duration for a successful cache-hit spawn to keep a span. | `500` |
+| `--trace-min-duration-ms <MS>` | Lightweight: minimum duration for spawns other than failures and cacheable misses to keep a span. | `500` |
 | `--logs <MODE>` | `errors`, `all`, or `none`. See [Logs](#logs). | `errors` |
 | `--exec-log` | Tail Bazel's compact execution log for per-spawn detail. See [Execution log](#execution-log-enrichment). | off |
 | `--workspace-root <DIR>` | Restrict local workspace metadata and exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | each build's BEP workspace |
@@ -210,7 +216,7 @@ decides how many of them become spans:
 
 | Profile | Behavior |
 |---------|----------|
-| **lightweight** (default) | Failed actions, plus the `--max-action-spans` slowest successful ones, and only the targets those belong to. Exec-log spawns are kept when they fail, miss the cache, or take at least `--trace-min-duration-ms`. Successful actions are held until the invocation ends, so their spans export then. |
+| **lightweight** (default) | Failed actions, plus the `--max-action-spans` slowest successful ones, and only the targets those belong to. Exec-log spawns are kept when they fail, are cacheable misses, or take at least `--trace-min-duration-ms`. Successful actions are held until the invocation ends, so their spans export then. |
 | **full** | Every target, action, and spawn. Complete but verbose. |
 
 Either way, the aggregate `BuildMetrics` stay on the root span, and
@@ -228,11 +234,12 @@ benchmarks ([docs/benchmarks.md](docs/benchmarks.md)), peak RSS scales at roughl
 action (~478 MiB at 50k actions, ~2.4 GiB at 250k actions; compared with ~53 MiB at 50k
 actions without `--exec-log`).
 
-For very large builds, prefer `--trace-profile lightweight` (the default): actions evicted
-from the `--max-action-spans` budget discard their buffered exec-log spawns immediately and
-drop subsequent spawns on arrival rather than holding them until `finish()`. See
-[docs/benchmarks.md](docs/benchmarks.md) and [bench/](bench/) for measured workloads and
-container sizing guidance.
+For very large builds, prefer `--trace-profile lightweight` (the default): when an action is
+evicted from the `--max-action-spans` budget, buffered exec-log spawns that no longer match
+any retained action are discarded immediately (candidates shared with a still-budgeted action
+are kept), and subsequent spawns for evicted actions are dropped on arrival rather than held
+until `finish()`. See [docs/benchmarks.md](docs/benchmarks.md) and [bench/](bench/) for
+measured workloads and container sizing guidance.
 
 ## Logs
 
@@ -244,12 +251,16 @@ records, correlated with the invocation's trace:
   at error severity, and `WARNING:` blocks at warn severity. Progress chatter (`INFO:`,
   `Loading:`, `Analyzing:`, `[N / M] ...`) is dropped. Blocks split across progress events
   are reassembled.
-- **`all`**: one info record per progress event and output stream.
+- **`all`**: groups complete lines per output stream by originating timestamp within each
+  event (one event can produce multiple records, and an incomplete trailing line waits for its
+  newline).
 - **`none`**: no log records.
 
-Records are redacted, ANSI-stripped, and capped at 64 KiB. Each record carries the BEP
+Records are redacted, ANSI-stripped, and capped at 64 KiB. Each record carries the BES/BEP
 event's timestamp (using the starting event when a line or block spans multiple progress
-events, or the local clock when untimed). `ERROR:` blocks keep their beginning, where
+events; during replay without BES timestamps, the router uses the latest known build
+timestamp, falling back to the local clock only when neither exists). `ERROR:` blocks keep
+their beginning, where
 compilers report the first error; test output keeps its banner and its end, where tests
 report the failure. An invocation emits at most 256 records; the rest are counted in
 `bazel.trace.suppressed_logs` on the root span.
@@ -291,8 +302,8 @@ Bazel puts environment, metadata, and header values on the command line
 `--host_action_env=`, `--define=NAME=VALUE`, `--build_metadata=NAME=VALUE`, and HTTP header
 flags such as `--remote_header=` and `--bes_header=`), workspace status (`STABLE_*` keys
 from `--workspace_status_command`) often carries CI tokens, and console output can echo any
-of it. Conduit scrubs all of these before they reach a span or log record
-(`rust/conduit/src/otel/redact.rs`):
+of it. Conduit applies pattern-based scrubbing rules to these surfaces before they reach a
+span or log record (`rust/conduit/src/otel/redact.rs`):
 
 - **Argv tokens**: the explicit command line, action command lines, and spawn command lines.
   Supports both `--flag=NAME=VALUE` and space-separated two-token (`--flag NAME=VALUE`) forms:
@@ -316,7 +327,10 @@ The pass-through form `--client_env=NAME` (no value on the wire) is left alone.
 Default sensitive-name substrings: `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
 `COOKIE`, `APIKEY`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `AUTH`. Plain `KEY` is excluded
 because it would match `MONKEY`. `--redact-name-pattern` (repeatable) replaces the list;
-`--no-redact` turns scrubbing off, which is only safe when the backend is fully trusted.
+`--no-redact` disables the configurable redactor (separate URL-userinfo stripping at call
+sites such as workspace status, `bazel.metadata.*`, action stderr paths, repository URLs, and
+`--otlp-endpoint` startup logging still runs), which is only safe when the backend is fully
+trusted.
 
 For defense in depth, also scrub on the Agent with `apm_config.replace_tags`:
 
@@ -405,16 +419,17 @@ common --build_metadata=REPO_URL=https://github.com/DataDog/datadog-agent
   for sampling.
 - **Exec-log enrichment needs co-location** and arrives in bursts (see above).
 - **`TestProgress` and `ExecRequest` events are ignored.**
-- **Clients are trusted.** There is no cap on concurrent BES streams or on the memory a stream
-  holds. Local workspace metadata and exec-log reads are confined to the build's own workspace
-  directory (as reported in BEP), or to `--workspace-root` when set; expose conduit only to
-  build machines you control.
+- **Clients are trusted.** The BES server caps per-connection fanout (64 concurrent HTTP/2
+  streams and 32 concurrent RPCs per connection), but there is no server-wide cap on concurrent
+  BES sessions or on the memory a session holds. Local workspace metadata and exec-log reads
+  are confined to the build's own workspace directory (as reported in BEP), or to
+  `--workspace-root` when set; expose conduit only to build machines you control.
 - **Linked-worktree Git metadata needs a wider root.** By default a worktree's `.git` pointer
   outside its workspace is not followed. Set `--workspace-root` to a common ancestor of the
   worktree and main checkout when repository URL, branch, and commit fallback are required.
 - **Exec-log draining is time-bounded.** Draining runs asynchronously until EOF with a 2 s
   idle timeout (reset per received spawn) and a 60 s overall cap (1 s on SIGTERM). If the
-  tailer stalls or hits the cap, trailing spawns are truncated and a warning is logged.
+  tailer stalls or hits the cap, conduit logs a warning that trailing spawns may be truncated.
 - **`--trace-profile full` with `--exec-log` retains action spans until finish.** Every
   action span stays open until invocation end so spawns can attach; see
   [Memory sizing](#memory-sizing).
