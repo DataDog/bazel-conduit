@@ -417,8 +417,11 @@ impl EventRouter {
 
         let event_type = bep_event_type_name(id);
         match event_type {
-            "TestResult" | "TestSummary" | "TargetConfigured" | "TargetCompleted" | "Started" | "BuildFinished" => {
+            "Started" | "BuildFinished" => {
                 info!(event_type, "BEP event received");
+            }
+            "TestResult" | "TestSummary" | "TargetConfigured" | "TargetCompleted" => {
+                debug!(event_type, "BEP event received");
             }
             _ => {
                 trace!(event_type, "BEP event received");
@@ -702,7 +705,7 @@ impl EventRouter {
             BepId::TestResult(tr) => {
                 let label = tr.label.clone();
                 if let Some(BepPayload::TestResult(pr)) = &event.payload {
-                    info!(
+                    debug!(
                         label = %safe(&label),
                         status = test_status_name(pr.status),
                         attempt = tr.attempt,
