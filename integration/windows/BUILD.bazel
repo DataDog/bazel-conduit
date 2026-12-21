@@ -1,0 +1,28 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_wine//wine:windows_binary.bzl", "windows_binary")
+load(":platform_binary.bzl", "platform_binary")
+
+platform_binary(
+    name = "conduit_windows_exe",
+    binary = "//rust/conduit:conduit",
+    platform = "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+windows_binary(
+    name = "conduit_windows",
+    binary = ":conduit_windows_exe",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+sh_test(
+    name = "windows_smoke_test",
+    srcs = ["windows_smoke_test.sh"],
+    args = ["$(location :conduit_windows)"],
+    data = [":conduit_windows"],
+    tags = ["integration"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
