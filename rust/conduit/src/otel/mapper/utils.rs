@@ -115,6 +115,7 @@ pub fn clamp_time_range(
 }
 
 pub(super) const COMMAND_LINE_CAP_BYTES: usize = 4096; // 4 KB
+pub(super) const ROOT_SPAN_NAME_CAP_BYTES: usize = 256;
 
 
 /// Truncate `s` to at most `max_bytes` bytes, stepping back to the nearest

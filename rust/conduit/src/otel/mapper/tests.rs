@@ -3512,3 +3512,137 @@ fn canary_secret_does_not_leak_across_untrusted_channels() {
         }
     }
 }
+
+#[test]
+fn root_span_attributes_and_name_are_capped() {
+    struct Case {
+        label: &'static str,
+        command: String,
+        cmd_line: Vec<String>,
+        patterns: Vec<String>,
+        skipped: Vec<String>,
+        name_truncated: bool,
+        attrs_truncated: bool,
+    }
+
+    let exact_cmd = "b".repeat(ROOT_SPAN_NAME_CAP_BYTES - "bazel ".len());
+    let exact_arg = "a".repeat(COMMAND_LINE_CAP_BYTES);
+    let exact_pat = "p".repeat(COMMAND_LINE_CAP_BYTES);
+    let exact_skip = "s".repeat(COMMAND_LINE_CAP_BYTES);
+    let long_cmd = "b".repeat(ROOT_SPAN_NAME_CAP_BYTES + 32);
+    let long_arg = format!("--define={}", "a".repeat(COMMAND_LINE_CAP_BYTES + 64));
+    let long_pat = format!("//pkg:{}", "p".repeat(COMMAND_LINE_CAP_BYTES + 64));
+
+    let cases = [
+        Case {
+            label: "short inputs stay unchanged",
+            command: "build".into(),
+            cmd_line: vec!["--config=ci".into()],
+            patterns: vec!["//pkg:a".into(), "//pkg:b".into()],
+            skipped: vec!["//pkg:skip".into()],
+            name_truncated: false,
+            attrs_truncated: false,
+        },
+        Case {
+            label: "exact-cap root name, cmd line, and skipped patterns stay unchanged",
+            command: exact_cmd,
+            cmd_line: vec![exact_arg],
+            patterns: vec![],
+            skipped: vec![exact_skip],
+            name_truncated: false,
+            attrs_truncated: false,
+        },
+        Case {
+            label: "exact-cap patterns stay unchanged while root name caps",
+            command: "build".into(),
+            cmd_line: vec![],
+            patterns: vec![exact_pat],
+            skipped: vec![],
+            name_truncated: true,
+            attrs_truncated: false,
+        },
+        Case {
+            label: "oversized command without pattern truncates root name",
+            command: long_cmd,
+            cmd_line: vec![],
+            patterns: vec![],
+            skipped: vec![],
+            name_truncated: true,
+            attrs_truncated: false,
+        },
+        Case {
+            label: "oversized explicit cmd line, patterns, and skipped patterns truncate",
+            command: "test".into(),
+            cmd_line: vec![long_arg],
+            patterns: vec![long_pat.clone()],
+            skipped: vec![long_pat],
+            name_truncated: true,
+            attrs_truncated: true,
+        },
+    ];
+
+    for c in &cases {
+        let (sink, collector) = Sink::memory();
+        let mut mapper = OtelMapper::new(Tracer::new(sink), None);
+        mapper.on_build_started("test-uuid", &c.command, Some(1_000_000_000), None);
+        mapper.on_options_parsed(&c.cmd_line);
+        mapper.on_pattern(&c.patterns);
+        mapper.on_pattern_skipped(&c.skipped);
+        mapper.finish();
+
+        let spans = collector.snapshot();
+        let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+
+        let expected_raw_name = if c.patterns.is_empty() {
+            format!("bazel {}", c.command)
+        } else {
+            format!("bazel {} {}", c.command, c.patterns.join(" "))
+        };
+        if c.name_truncated {
+            assert_eq!(root.name.len(), ROOT_SPAN_NAME_CAP_BYTES, "{}", c.label);
+            assert!(root.name.ends_with("..."), "{}: {}", c.label, root.name);
+        } else {
+            assert_eq!(root.name, expected_raw_name, "{}", c.label);
+        }
+
+        if !c.cmd_line.is_empty() {
+            let val = attr_value(&root, BAZEL_EXPLICIT_CMD_LINE).expect("cmd line attr");
+            if c.attrs_truncated {
+                assert_eq!(val.len(), COMMAND_LINE_CAP_BYTES, "{}", c.label);
+                assert!(val.ends_with("...(truncated)"), "{}", c.label);
+            } else {
+                assert_eq!(val, c.cmd_line.join(" "), "{}", c.label);
+            }
+        }
+
+        if !c.patterns.is_empty() {
+            let val = attr_value(&root, BAZEL_PATTERNS).expect("patterns attr");
+            if c.attrs_truncated {
+                assert_eq!(val.len(), COMMAND_LINE_CAP_BYTES, "{}", c.label);
+                assert!(val.ends_with("...(truncated)"), "{}", c.label);
+            } else {
+                assert_eq!(val, c.patterns.join(", "), "{}", c.label);
+            }
+        }
+
+        if !c.skipped.is_empty() {
+            let ev = root
+                .events
+                .iter()
+                .find(|e| e.name == "pattern_skipped")
+                .expect("pattern_skipped event");
+            let val = ev
+                .attributes
+                .iter()
+                .find(|kv| kv.key.as_ref() == BAZEL_PATTERNS)
+                .map(|kv| kv.value.to_string())
+                .expect("skipped patterns attr");
+            if c.attrs_truncated {
+                assert_eq!(val.len(), COMMAND_LINE_CAP_BYTES, "{}", c.label);
+                assert!(val.ends_with("...(truncated)"), "{}", c.label);
+            } else {
+                assert_eq!(val, c.skipped.join(", "), "{}", c.label);
+            }
+        }
+    }
+}

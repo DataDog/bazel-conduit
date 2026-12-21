@@ -10,6 +10,13 @@ use super::{ExecLogState, OtelMapper};
 use crate::logging::safe;
 use crate::otel::span::{self, Context, KeyValue, SpanContext, SpanId, SpanKind};
 
+fn cap_root_value(s: &str, cap: usize, suffix: &str) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    super::truncate_to_byte_limit(s, cap.saturating_sub(suffix.len()), suffix)
+}
+
 impl OtelMapper {
     /// BuildStarted -> create root span `bazel.invocation`, starting at the
     /// command start time (falls back to the BES event time).
@@ -27,7 +34,11 @@ impl OtelMapper {
         let parent_cx =
             Context::new().with_remote_span_context(SpanContext::new(trace_id, SpanId::INVALID));
 
-        let span_name = format!("bazel {command}");
+        let span_name = cap_root_value(
+            &format!("bazel {command}"),
+            super::ROOT_SPAN_NAME_CAP_BYTES,
+            "...",
+        );
         let mut builder = self
             .tracer
             .span_builder(span_name)
@@ -118,7 +129,12 @@ impl OtelMapper {
     pub fn on_options_parsed(&mut self, explicit_cmd_line: &[String]) {
         if !explicit_cmd_line.is_empty() {
             let scrubbed = self.redactor.scrub_args(explicit_cmd_line);
-            self.set_root_attr(KeyValue::new(BAZEL_EXPLICIT_CMD_LINE, scrubbed.join(" ")));
+            let capped = cap_root_value(
+                &scrubbed.join(" "),
+                super::COMMAND_LINE_CAP_BYTES,
+                "...(truncated)",
+            );
+            self.set_root_attr(KeyValue::new(BAZEL_EXPLICIT_CMD_LINE, capped));
         }
     }
 
@@ -231,9 +247,19 @@ impl OtelMapper {
     pub fn on_pattern(&mut self, patterns: &[String]) {
         if !patterns.is_empty() {
             self.cached_patterns = patterns.to_vec();
-            self.set_root_attr(KeyValue::new(BAZEL_PATTERNS, patterns.join(", ")));
+            let capped = cap_root_value(
+                &patterns.join(", "),
+                super::COMMAND_LINE_CAP_BYTES,
+                "...(truncated)",
+            );
+            self.set_root_attr(KeyValue::new(BAZEL_PATTERNS, capped));
             if let (Some(cmd), Some(cx)) = (&self.cached_command, &self.root_context) {
-                cx.span().update_name(format!("bazel {} {}", cmd, patterns.join(" ")));
+                let name = cap_root_value(
+                    &format!("bazel {} {}", cmd, patterns.join(" ")),
+                    super::ROOT_SPAN_NAME_CAP_BYTES,
+                    "...",
+                );
+                cx.span().update_name(name);
             }
         }
     }
@@ -241,9 +267,14 @@ impl OtelMapper {
     /// PatternSkipped -> add skipped patterns as span event on root.
     pub fn on_pattern_skipped(&mut self, patterns: &[String]) {
         if !patterns.is_empty() {
+            let capped = cap_root_value(
+                &patterns.join(", "),
+                super::COMMAND_LINE_CAP_BYTES,
+                "...(truncated)",
+            );
             self.add_root_event(
                 "pattern_skipped",
-                vec![KeyValue::new(BAZEL_PATTERNS, patterns.join(", "))],
+                vec![KeyValue::new(BAZEL_PATTERNS, capped)],
             );
         }
     }
