@@ -728,8 +728,13 @@ impl OtelMapper {
 
     /// Progress with stderr/stdout -> log records filtered by [`LogMode`],
     /// correlated with the root span.
-    pub fn on_progress(&mut self, stderr: Option<&str>, stdout: Option<&str>) {
-        progress::handle_progress(self, stderr, stdout);
+    pub fn on_progress(
+        &mut self,
+        stderr: Option<&str>,
+        stdout: Option<&str>,
+        event_time_nanos: Option<i64>,
+    ) {
+        progress::handle_progress(self, stderr, stdout, event_time_nanos);
     }
 
     // =====================================================================
