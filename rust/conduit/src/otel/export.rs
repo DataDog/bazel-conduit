@@ -34,7 +34,9 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPORT_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+// 3 s gRPC drain + 10 s exporter flush fits inside the 15 s Kubernetes grace period.
+const SHUTDOWN_MAX_DURATION: Duration = Duration::from_secs(10);
 /// W3C trace flags: every span conduit emits is sampled.
 const SAMPLED: u32 = 1;
 
@@ -183,22 +185,36 @@ impl Exporter {
     }
 
     /// Exports everything queued so far, giving up if no records are exported
-    /// for [`SHUTDOWN_TIMEOUT`]. Later records are dropped.
+    /// for [`SHUTDOWN_IDLE_TIMEOUT`] or total elapsed time reaches
+    /// [`SHUTDOWN_MAX_DURATION`]. Later records are dropped.
     pub async fn shutdown(self) -> ExportCounts {
-        self.shutdown_with_idle_timeout(SHUTDOWN_TIMEOUT).await
+        self.shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, SHUTDOWN_MAX_DURATION)
+            .await
     }
 
-    async fn shutdown_with_idle_timeout(self, idle_timeout: Duration) -> ExportCounts {
+    async fn shutdown_with_timeouts(
+        self,
+        idle_timeout: Duration,
+        max_duration: Duration,
+    ) -> ExportCounts {
         let _ = self.stop.send(());
         let mut task = self.task;
         let progress = |s: &Stats| {
             s.exported_spans.load(Ordering::Relaxed) + s.exported_logs.load(Ordering::Relaxed)
         };
         let mut last = progress(&self.queue.stats);
+        let deadline = tokio::time::Instant::now() + max_duration;
         loop {
-            match tokio::time::timeout(idle_timeout, &mut task).await {
+            let step_deadline = (tokio::time::Instant::now() + idle_timeout).min(deadline);
+            match tokio::time::timeout_at(step_deadline, &mut task).await {
                 Ok(_) => break,
                 Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        warn!("Exporter reached overall shutdown deadline of {max_duration:?}");
+                        task.abort();
+                        let _ = task.await;
+                        break;
+                    }
                     let now = progress(&self.queue.stats);
                     if now > last {
                         last = now;
@@ -1031,7 +1047,7 @@ mod tests {
             .end();
         let started = std::time::Instant::now();
         let counts = exporter.shutdown().await;
-        assert!(started.elapsed() < SHUTDOWN_TIMEOUT + Duration::from_secs(1));
+        assert!(started.elapsed() < SHUTDOWN_IDLE_TIMEOUT + Duration::from_secs(1));
         assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 1));
     }
 
@@ -1181,9 +1197,73 @@ mod tests {
                 .end();
         }
         let counts = exporter
-            .shutdown_with_idle_timeout(Duration::from_millis(150))
+            .shutdown_with_timeouts(Duration::from_millis(150), Duration::from_secs(5))
             .await;
         assert_eq!((counts.exported_spans, counts.dropped_spans), (10, 0));
+    }
+
+    #[tokio::test]
+    async fn shutdown_honors_overall_deadline_against_trickle_receiver() {
+        use otlp::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+        use otlp::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+
+        struct SlowAccept;
+        #[tonic::async_trait]
+        impl TraceService for SlowAccept {
+            async fn export(
+                &self,
+                _: tonic::Request<ExportTraceServiceRequest>,
+            ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+            }
+        }
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(SlowAccept))
+                .serve(addr),
+        );
+        let config = ExportConfig::Otlp {
+            endpoint: format!("http://{addr}"),
+            max_export_batch_size: 2,
+        };
+        let exporter = Exporter::start_with_capacity(&config, 4).unwrap().unwrap();
+        let stats = exporter.queue.stats.clone();
+        let tracer = exporter.tracer();
+        let total: u64 = 40;
+        // Fill the primary queue, then spill the rest into the finalization overflow queue.
+        for _ in 0..4 {
+            tracer
+                .build_with_context(tracer.span_builder("s"), &Context::new())
+                .end();
+        }
+        {
+            let _guard = tracer.enter_finalization();
+            for _ in 4..total {
+                tracer
+                    .build_with_context(tracer.span_builder("s"), &Context::new())
+                    .end();
+            }
+        }
+        // 40 spans / batch_size 2 = 20 batches * 100 ms = ~2 s if unbounded.
+        let started = std::time::Instant::now();
+        let counts = exporter
+            .shutdown_with_timeouts(Duration::from_millis(500), Duration::from_millis(600))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "shutdown exceeded overall deadline: {elapsed:?}"
+        );
+        assert!(counts.exported_spans > 0, "expected partial progress before deadline");
+        assert!(counts.dropped_spans > 0, "expected remaining backlog to be dropped");
+        assert_eq!(counts.exported_spans + counts.dropped_spans, total);
+        assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
