@@ -33,3 +33,15 @@ jobs:
 
       - name: test
         run: bazel test //...
+
+      - name: cross-build windows
+        run: |
+          set -euo pipefail
+          bazel build --platforms=@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm //rust/conduit:conduit
+          BIN="bazel-bin/rust/conduit/conduit.exe"
+          info="$(file -L "$BIN")"
+          echo "$info"
+          if [[ "$info" != *"PE32+ executable"*"x86-64"* ]]; then
+            echo "::error::$BIN is not a PE32+ x86-64 executable: $info"
+            exit 1
+          fi
