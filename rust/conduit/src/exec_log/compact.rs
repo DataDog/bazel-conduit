@@ -82,28 +82,41 @@ pub fn read_all(
     Ok(spawns)
 }
 
-/// `Read` adapter that errors with `InvalidData` once `max_bytes` total
-/// bytes have been delivered to the consumer. The internal budget is
-/// `max_bytes + 1` so that a stream of exactly `max_bytes` reads cleanly
-/// (final inner `Ok(0)` propagates as a clean EOF); the +1 byte is only
-/// ever consumed when the underlying stream is actually larger.
+/// `Read` adapter that delivers at most `max_bytes` total bytes and fails
+/// with `InvalidData` on the byte past the cap without delivering it.
 pub(super) struct LimitedReader<R: Read> {
     inner: R,
     remaining: u64,
+    exceeded: bool,
 }
 
 impl<R: Read> LimitedReader<R> {
     pub(super) fn new(inner: R, max_bytes: usize) -> Self {
         Self {
             inner,
-            remaining: (max_bytes as u64).saturating_add(1),
+            remaining: max_bytes as u64,
+            exceeded: false,
         }
     }
 }
 
 impl<R: Read> Read for LimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.exceeded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "execlog decompressed payload exceeds cap",
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            self.exceeded = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "execlog decompressed payload exceeds cap",
@@ -567,6 +580,50 @@ mod tests {
         assert_eq!(s.actual_outputs[0].path, "bazel-out/k8/bin/out.o");
         assert!(s.actual_outputs[0].digest.is_none());
         assert_eq!(s.digest.as_ref().unwrap().hash, "cafebabe");
+    }
+
+    #[test]
+    fn limited_reader_enforces_exact_cap_without_delivering_extra_byte() {
+        let msg = entry(
+            1,
+            EntryType::Invocation(Invocation {
+                hash_function_name: "SHA256".into(),
+                workspace_runfiles_directory: "_main".into(),
+                sibling_repository_layout: false,
+                id: "inv-cap".into(),
+            }),
+        );
+        let mut frame = Vec::new();
+        let mut tmp = [0u8; 10];
+        let n = encode_varint(msg.encoded_len() as u64, &mut tmp);
+        frame.extend_from_slice(&tmp[..n]);
+        msg.encode(&mut frame).unwrap();
+        let exact_len = frame.len();
+
+        // Exact cap accepts the full message and sees clean EOF.
+        let mut exact = BufReader::new(LimitedReader::new(frame.as_slice(), exact_len));
+        let len = read_message_len(&mut exact, DEFAULT_EXECLOG_MAX_MESSAGE_BYTES)
+            .unwrap()
+            .expect("message length");
+        let mut buf = vec![0u8; len];
+        exact.read_exact(&mut buf).unwrap();
+        assert_eq!(ExecLogEntry::decode(buf.as_slice()).unwrap(), msg);
+        assert_eq!(
+            read_message_len(&mut exact, DEFAULT_EXECLOG_MAX_MESSAGE_BYTES).unwrap(),
+            None
+        );
+
+        // Cap of N - 1 must reject byte N immediately during read_exact,
+        // even though byte N would complete the final valid message.
+        let mut short = BufReader::new(LimitedReader::new(frame.as_slice(), exact_len - 1));
+        let len = read_message_len(&mut short, DEFAULT_EXECLOG_MAX_MESSAGE_BYTES)
+            .unwrap()
+            .expect("message length");
+        let mut buf = vec![0u8; len];
+        let err = short
+            .read_exact(&mut buf)
+            .expect_err("byte past cap must fail immediately");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
 
