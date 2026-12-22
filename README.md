@@ -40,9 +40,8 @@ Traces use `service.name=bazel`.
 
 ### From release archives
 
-Tagged releases (`vX.Y.Z`; `.github/workflows/release.yml` creates a draft GitHub release,
-marked as a pre-release for `-rcN` tags) attach pre-built Linux archives to GitHub Releases
-for this repository:
+GitHub Releases for this repository (with pre-releases for hyphenated versions such as
+`-rcN`) attach pre-built Linux archives:
 
 - `conduit-<version>-linux-x86_64.tar.gz` (requires glibc ≥ 2.28)
 - `conduit-<version>-linux-arm64.tar.gz` (requires glibc ≥ 2.28)
@@ -135,10 +134,11 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
   `hostPort`, network policy, or firewall). Conduit warns when bound to a non-loopback address.
 - **Concurrent builds are isolated.** Each BES stream gets its own trace; streams from many
   builds can share one conduit.
-- **Shutdown.** On SIGTERM conduit stops accepting streams, finalizes in-flight traces (up to
+- **Shutdown.** On SIGTERM `serve` stops accepting streams, finalizes in-flight traces (up to
   3 s), then flushes the exporter, checking for export progress in 5 s windows and stopping if
-  no records export for 5 s. Traces of builds still running are ended as errors ("conduit shut
-  down before the build finished").
+  no records export for 5 s or after a 10 s overall flush deadline (this 10 s cap applies to
+  `serve` only). Traces of builds still running are ended as errors ("conduit shut down before
+  the build finished").
 - **Drops are counted, never blocking.** The exporter queues up to 65,536 records (finalization
   spills into an unbounded overflow queue) and flushes whenever a batch fills (default 512
   records; configurable for OTLP gRPC via `--otlp-max-export-batch-size`, while `stdout` always
@@ -183,8 +183,9 @@ A BEP file carries no BES event times, so untimed events are placed on the build
 `replay` waits for queued telemetry while the exporter makes progress. It checks progress
 every 5 seconds and stops waiting after a window with no successful exports. The 10-second
 shutdown deadline applies only to `serve`. If the exporter drops any spans or log records,
-`replay` reports the counts on stderr and exits with a nonzero status. A failed Bazel build
-can still be replayed successfully.
+`replay` reports the counts on stderr and exits with a nonzero status (when both reading the
+BEP file and exporting fail, the BEP read error takes precedence). A failed Bazel build can
+still be replayed successfully.
 
 ## CLI flags
 
