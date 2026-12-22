@@ -144,6 +144,12 @@ python3 integration/analyze_trace.py trace.jsonl   # structure and timing checks
 A BEP file carries no BES event times, so untimed events are placed on the build's own clock
 (the latest start, finish, or action time seen so far).
 
+`replay` waits for queued telemetry while the exporter makes progress. It checks progress
+every 5 seconds and stops waiting after a window with no successful exports. The 10-second
+shutdown deadline applies only to `serve`. If the exporter drops any spans or log records,
+`replay` reports the counts on stderr and exits with a nonzero status. A failed Bazel build
+can still be replayed successfully.
+
 ## CLI flags
 
 `serve` and `replay <FILE>` accept every flag below except `--listen-addr` and `--port`,

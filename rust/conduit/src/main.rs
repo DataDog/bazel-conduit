@@ -270,14 +270,20 @@ async fn main() -> anyhow::Result<()> {
                 .and_then(|f| Ok(replay(f, &mut router)?));
             router.drain_exec_log().await;
             router.finish();
-            replayed.map(|count| {
-                info!(
-                    count,
-                    file = %safe(&file.display().to_string()),
-                    summary = %safe(&router.summary().to_string()),
-                    "Replay completed"
-                )
-            })
+            // Flush even a partial replay, preserving the original read error.
+            let flushed = match exporter {
+                Some(exporter) => exporter.finish_replay().await,
+                None => Ok(()),
+            };
+            let count = replayed?;
+            flushed?;
+            info!(
+                count,
+                file = %safe(&file.display().to_string()),
+                summary = %safe(&router.summary().to_string()),
+                "Replay completed"
+            );
+            return Ok(());
         }
         Command::Serve { port, listen_addr, .. } => serve(SocketAddr::new(listen_addr, port), make_router).await,
     };

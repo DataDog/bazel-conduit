@@ -1,7 +1,7 @@
 # Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rust_binary(
@@ -46,5 +46,25 @@ sh_test(
         ":gen_stream",
         ":otlp_sink",
         "//rust/conduit:conduit",
+    ],
+)
+
+rust_test(
+    name = "replay_otlp_test",
+    srcs = ["replay_otlp_test.rs"],
+    data = [
+        ":gen_stream",
+        "//rust/conduit:conduit",
+    ],
+    env = {
+        "CONDUIT": "$(rootpath //rust/conduit:conduit)",
+        "GEN_STREAM": "$(rootpath :gen_stream)",
+    },
+    tags = ["integration"],
+    deps = [
+        "//proto/opentelemetry:otlp_rust_proto",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+        "@crates//:tonic",
     ],
 )

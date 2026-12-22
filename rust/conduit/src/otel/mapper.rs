@@ -63,7 +63,7 @@ use self::utils::{
     detect_workspace_name, nanos_to_system_time, read_git_info, repository_name_from_url,
     resolve_existing_under, resolve_under, spawn_time_range, strip_ansi, strip_url_credentials,
     wall_clock_now_nanos,
-    COMMAND_LINE_CAP_BYTES,
+    COMMAND_LINE_CAP_BYTES, ROOT_SPAN_NAME_CAP_BYTES,
 };
 
 pub use self::progress::LogMode;

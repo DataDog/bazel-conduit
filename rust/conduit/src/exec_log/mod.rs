@@ -14,6 +14,7 @@
 //! `finish()`.
 
 use crate::otel::span::{Context, KeyValue, Span, SpanKind, Status, Tracer};
+use std::collections::HashSet;
 use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -117,12 +118,16 @@ fn nanos_to_system_time(nanos: i64) -> SystemTime {
 pub(crate) fn spawn_exec_candidate_keys(s: &SpawnExec) -> Vec<ActionSpanKey> {
     let label = s.target_label.as_str();
     let mnemonic = s.mnemonic.as_str();
-    let mut keys = Vec::new();
+    let cap = s.listed_outputs.len() + s.actual_outputs.len();
+    let mut seen = HashSet::with_capacity(cap);
+    let mut keys = Vec::with_capacity(cap);
     for out in &s.listed_outputs {
-        keys.push(ActionSpanKey::new(Some(label), Some(mnemonic), Some(out)));
+        if seen.insert(out.as_str()) {
+            keys.push(ActionSpanKey::new(Some(label), Some(mnemonic), Some(out)));
+        }
     }
     for f in &s.actual_outputs {
-        if !f.path.is_empty() && !keys.iter().any(|k| k.primary_output == f.path) {
+        if !f.path.is_empty() && seen.insert(f.path.as_str()) {
             keys.push(ActionSpanKey::new(
                 Some(label),
                 Some(mnemonic),

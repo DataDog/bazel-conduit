@@ -4,7 +4,7 @@
 use crate::otel::span::{KeyValue, SpanKind, Status};
 use crate::logging::safe;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::super::attributes::*;
 use super::{build_test_attrs, build_test_span_name, test_status};
@@ -84,7 +84,7 @@ impl OtelMapper {
             end_nanos,
         );
 
-        info!(label = %safe(label), "Created test result span");
+        debug!(label = %safe(label), "Created test result span");
     }
 
     /// TestSummary -> attributes on the target span, still open because
