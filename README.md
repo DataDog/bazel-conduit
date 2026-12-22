@@ -134,11 +134,12 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
   `hostPort`, network policy, or firewall). Conduit warns when bound to a non-loopback address.
 - **Concurrent builds are isolated.** Each BES stream gets its own trace; streams from many
   builds can share one conduit.
-- **Shutdown.** On SIGTERM `serve` stops accepting streams, finalizes in-flight traces (up to
-  3 s), then flushes the exporter, checking for export progress in 5 s windows and stopping if
-  no records export for 5 s or after a 10 s overall flush deadline (this 10 s cap applies to
-  `serve` only). Traces of builds still running are ended as errors ("conduit shut down before
-  the build finished").
+- **Shutdown.** On SIGTERM `serve` stops accepting streams (new sessions and live-session
+  resumes are refused with gRPC `UNAVAILABLE`), finalizes in-flight traces (up to 3 s), then
+  flushes the exporter, checking for export progress in 5 s windows and stopping if no records
+  export for 5 s or after a 10 s overall flush deadline (this 10 s cap applies to `serve`
+  only). Traces of builds still running are ended as errors ("conduit shut down before the
+  build finished").
 - **Drops are counted, never blocking.** The exporter queues up to 65,536 records (finalization
   spills into an unbounded overflow queue) and flushes whenever a batch fills (default 512
   records; configurable for OTLP gRPC via `--otlp-max-export-batch-size`, while `stdout` always
@@ -189,13 +190,14 @@ still be replayed successfully.
 
 ## CLI flags
 
-`serve` and `replay <FILE>` accept every flag below except `--listen-addr` and `--port`,
-which are `serve`-only.
+`serve` and `replay <FILE>` accept every flag below except `--listen-addr`, `--port`, and
+`--max-sessions`, which are `serve`-only.
 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--listen-addr <IP>` | Bind address for the BES gRPC server. Use `0.0.0.0` only when access is restricted otherwise; conduit has no auth or TLS. | `127.0.0.1` |
 | `-p, --port <PORT>` | BES gRPC port. | `8080` |
+| `--max-sessions <COUNT>` | Max concurrent BES invocations (`>= 1`; `0` is rejected). Excess new sessions get gRPC `RESOURCE_EXHAUSTED` (retried by Bazel's BES client); live-session resumes remain allowed. | `256` |
 | `--export <MODE>` | `none`, `stdout` (OTLP-JSON, one request per line), or `otlp` (gRPC). | `none` |
 | `--otlp-endpoint <URL>` | OTLP gRPC endpoint. | `http://localhost:4317` |
 | `--otlp-max-export-batch-size <N>` | Max spans per OTLP export request (`>= 1`; `0` is rejected). Keep requests under the receiver's gRPC message limit (4 MiB by default; OTLP gRPC export also caps estimated batch size at 3 MiB). | `512` |
@@ -423,9 +425,11 @@ common --build_metadata=REPO_URL=https://github.com/DataDog/datadog-agent
 - **Exec-log enrichment needs co-location** and arrives in bursts (see above).
 - **`TestProgress` and `ExecRequest` events are ignored.**
 - **Clients are trusted.** The BES server caps per-connection fanout (64 concurrent HTTP/2
-  streams and 32 concurrent RPCs per connection), but there is no server-wide cap on concurrent
-  BES sessions or on the memory a session holds. Local workspace metadata and exec-log reads
-  are confined to the build's own workspace directory (as reported in BEP), or to
+  streams and 32 concurrent RPCs per connection) and concurrent BES sessions
+  (`--max-sessions`, default 256), but there is no auth/TLS or per-session memory cap.
+  Malformed `BazelEvent` payloads are dropped and counted per session with rate-limited
+  warnings while preserving ACK behavior. Local workspace metadata and exec-log reads are
+  confined to the build's own workspace directory (as reported in BEP), or to
   `--workspace-root` when set; expose conduit only to build machines you control.
 - **Linked-worktree Git metadata needs a wider root.** By default a worktree's `.git` pointer
   outside its workspace is not followed. Set `--workspace-root` to a common ancestor of the
