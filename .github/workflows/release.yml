@@ -117,8 +117,25 @@ jobs:
           # The glibc 2.28 floor comes from //platforms:local_gnu, not the runner.
           - platform: linux-x86_64
             runner: ubuntu-24.04
+            bazel_platform: ""
+            build_target: //rust/conduit:conduit
+            binary_path: bazel-bin/rust/conduit/conduit
+            archive_ext: tar.gz
+            binary_name: conduit
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
+            bazel_platform: ""
+            build_target: //rust/conduit:conduit
+            binary_path: bazel-bin/rust/conduit/conduit
+            archive_ext: tar.gz
+            binary_name: conduit
+          - platform: windows-x86_64
+            runner: ubuntu-24.04
+            bazel_platform: "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm"
+            build_target: //integration/windows:conduit_windows_exe
+            binary_path: bazel-bin/integration/windows/conduit_windows_exe.exe
+            archive_ext: zip
+            binary_name: conduit.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,39 +170,63 @@ jobs:
           repository-cache: true
 
       - name: test
-        run: bazel test -c opt //...
+        env:
+          BAZEL_PLATFORM: ${{ matrix.bazel_platform }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$BAZEL_PLATFORM" ]]; then
+            bazel test -c opt //integration/windows:windows_smoke_test
+          else
+            bazel test -c opt //...
+          fi
 
       - name: build
-        run: bazel build -c opt //rust/conduit:conduit
+        env:
+          BUILD_TARGET: ${{ matrix.build_target }}
+        run: bazel build -c opt "$BUILD_TARGET"
 
       - name: check licenses
         run: ./scripts/check_licenses.sh
 
-      - name: smoke test and glibc floor
+      - name: smoke test
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          BAZEL_PLATFORM: ${{ matrix.bazel_platform }}
+          BINARY_PATH: ${{ matrix.binary_path }}
         run: |
           set -euo pipefail
-          BIN="bazel-bin/rust/conduit/conduit"
-          reported="$("$BIN" --version)"
-          echo "$reported"
-
+          BIN="$BINARY_PATH"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             expected="$(sed -nE 's/^VERSION = "([^"]+)"$/\1/p' rust/conduit/BUILD.bazel)"
           else
             expected="$RELEASE_VERSION"
           fi
+
+          if [[ -n "$BAZEL_PLATFORM" ]]; then
+            info="$(file -L "$BIN")"
+            echo "$info"
+            if [[ "$info" != *"PE32+ executable"*"x86-64"* ]]; then
+              echo "::error::$BIN is not a PE32+ x86-64 executable: $info"
+              exit 1
+            fi
+            reported="$(bazel run -c opt //integration/windows:conduit_windows -- --version | tr -d '\r')"
+          else
+            reported="$("$BIN" --version)"
+          fi
+          echo "$reported"
           if [[ "$reported" != "conduit ${expected}" ]]; then
             echo "::error::$BIN reports '$reported', expected 'conduit ${expected}'"
             exit 1
           fi
 
-          glibc="$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -1)"
-          echo "max GLIBC symbol: $glibc"
-          if [[ -z "$glibc" || "$(printf '%s\n' "$glibc" 2.28 | sort -V | tail -1)" != "2.28" ]]; then
-            echo "::error::$BIN needs glibc '${glibc:-unknown}', above the 2.28 floor"
-            exit 1
+          if [[ -z "$BAZEL_PLATFORM" ]]; then
+            glibc="$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -1)"
+            echo "max GLIBC symbol: $glibc"
+            if [[ -z "$glibc" || "$(printf '%s\n' "$glibc" 2.28 | sort -V | tail -1)" != "2.28" ]]; then
+              echo "::error::$BIN needs glibc '${glibc:-unknown}', above the 2.28 floor"
+              exit 1
+            fi
           fi
 
       - name: package archive
@@ -193,6 +234,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
+          BAZEL_PLATFORM: ${{ matrix.bazel_platform }}
+          BINARY_PATH: ${{ matrix.binary_path }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          BINARY_NAME: ${{ matrix.binary_name }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
@@ -206,18 +251,40 @@ jobs:
           manifest="stage/license-manifest.tsv"
           mkdir -p "$stage" out
 
-          cp -L bazel-bin/rust/conduit/conduit "$stage/conduit"
-          chmod 0755 "$stage/conduit"
-          ./scripts/check_licenses.sh --collect-licenses "$stage" "$manifest"
+          cp -L "$BINARY_PATH" "$stage/${BINARY_NAME}"
+          chmod 0755 "$stage/${BINARY_NAME}"
+          collect_args=(--collect-licenses)
+          if [[ -n "$BAZEL_PLATFORM" ]]; then
+            collect_args+=(--platform "$BAZEL_PLATFORM")
+          fi
+          ./scripts/check_licenses.sh "${collect_args[@]}" "$stage" "$manifest"
 
-          archive="out/${pkg}.tar.gz"
-          tar -C stage -czf "$archive" "$pkg"
+          archive="out/${pkg}.${ARCHIVE_EXT}"
+          if [[ "$ARCHIVE_EXT" == "tar.gz" ]]; then
+            tar -C stage -czf "$archive" "$pkg"
+          elif [[ "$ARCHIVE_EXT" == "zip" ]]; then
+            python3 - "$archive" "$pkg" <<'PY'
+          import pathlib, sys, zipfile
+
+          archive_path = pathlib.Path(sys.argv[1])
+          pkg = sys.argv[2]
+          stage_root = pathlib.Path("stage")
+          pkg_dir = stage_root / pkg
+          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(pkg_dir.rglob("*")):
+                  if path.is_file():
+                      zf.write(path, path.relative_to(stage_root).as_posix())
+          PY
+          else
+            echo "::error::Unsupported archive extension: ${ARCHIVE_EXT}"
+            exit 1
+          fi
           ./scripts/check_licenses.sh --verify-archive "$archive" "$manifest"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conduit-${{ matrix.platform }}
-          path: out/*.tar.gz
+          path: out/conduit-*.${{ matrix.archive_ext }}
           if-no-files-found: error
           retention-days: 7
 
@@ -246,6 +313,7 @@ jobs:
           expected=(
             "conduit-${version}-linux-arm64.tar.gz"
             "conduit-${version}-linux-x86_64.tar.gz"
+            "conduit-${version}-windows-x86_64.zip"
           )
 
           mapfile -t actual < <(find artifacts -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
@@ -269,6 +337,7 @@ jobs:
         with:
           subject-path: |
             artifacts/conduit-*.tar.gz
+            artifacts/conduit-*.zip
             artifacts/SHA256SUMS
 
       - name: prepare release source predicate
@@ -300,6 +369,7 @@ jobs:
         with:
           subject-path: |
             artifacts/conduit-*.tar.gz
+            artifacts/conduit-*.zip
             artifacts/SHA256SUMS
           predicate-type: https://github.com/DataDog/bazel-conduit/attestations/release-source/v1
           predicate-path: ${{ runner.temp }}/release-source-predicate.json
@@ -325,4 +395,5 @@ jobs:
           gh release create "$TAG_NAME" \
             "${release_args[@]}" \
             artifacts/conduit-*.tar.gz \
+            artifacts/conduit-*.zip \
             artifacts/SHA256SUMS
