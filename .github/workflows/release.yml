@@ -1,75 +1,112 @@
 name: release
 
 on:
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (SemVer without leading 'v', e.g. 0.1.0-rc1 or 0.1.0)"
+        required: true
+        type: string
   pull_request:
 
 permissions: {}
 
 jobs:
-  validate:
-    name: validate tag
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-22.04
+  prepare:
+    name: prepare release branch
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: protected-main-env
     permissions:
-      contents: read
+      contents: write
+    outputs:
+      version: ${{ steps.stamp.outputs.version }}
+      tag: ${{ steps.stamp.outputs.tag }}
+      release_branch: ${{ steps.stamp.outputs.release_branch }}
+      release_sha: ${{ steps.stamp.outputs.release_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: validate tag format, main ancestry, and version sync
+      - name: stamp version and push release branch
+        id: stamp
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Tag '$TAG_NAME' does not match vX.Y.Z or vX.Y.Z-prerelease"
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Release workflow must be dispatched from refs/heads/main (got '$GITHUB_REF')"
             exit 1
           fi
 
-          if ! git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1; then
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          fi
+          ./scripts/stamp_version.py "$INPUT_VERSION"
 
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
-            echo "::error::Tag '$TAG_NAME' ($GITHUB_SHA) is not an ancestor of origin/main"
+          TAG="v${INPUT_VERSION}"
+          BRANCH="release/${TAG}"
+
+          auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth_b64}"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+
+          existing_branch="$(git ls-remote --heads origin "refs/heads/${BRANCH}")"
+          if [[ -n "$existing_branch" ]]; then
+            echo "::error::Release branch '${BRANCH}' already exists on origin"
             exit 1
           fi
 
-          EXPECTED="${TAG_NAME#v}"
-          python3 - "$EXPECTED" <<'PY'
-          import pathlib, re, sys
+          existing_tag="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          if [[ -n "$existing_tag" ]]; then
+            echo "::error::Tag '${TAG}' already exists on origin"
+            exit 1
+          fi
 
-          expected = sys.argv[1]
-          checks = [
-              ("rust/conduit/Cargo.toml", r'(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"'),
-              ("MODULE.bazel", r'(?ms)^module\s*\(.*?version\s*=\s*"([^"]+)"'),
-              ("rust/conduit/BUILD.bazel", r'(?m)^VERSION\s*=\s*"([^"]+)"'),
-          ]
-          errors = []
-          for path, pattern in checks:
-              text = pathlib.Path(path).read_text(encoding="utf-8")
-              m = re.search(pattern, text)
-              if not m:
-                  errors.append(f"{path}: could not extract version")
-              elif m.group(1) != expected:
-                  errors.append(f"{path}: version '{m.group(1)}' != tag version '{expected}'")
-          if errors:
-              for e in errors:
-                  print(f"::error::{e}", file=sys.stderr)
-              sys.exit(1)
-          print(f"OK: tag v{expected} matches Cargo.toml, MODULE.bazel, and BUILD.bazel")
-          PY
+          expected_files=(
+            " M MODULE.bazel"
+            " M rust/conduit/BUILD.bazel"
+            " M rust/conduit/Cargo.lock"
+            " M rust/conduit/Cargo.toml"
+          )
+          mapfile -t actual_files < <(git status --porcelain | LC_ALL=C sort)
+          if [[ "${#actual_files[@]}" -ne "${#expected_files[@]}" ]]; then
+            echo "::error::Expected exactly 4 modified version files, got ${#actual_files[@]}: ${actual_files[*]:-none}"
+            exit 1
+          fi
+          for i in "${!expected_files[@]}"; do
+            if [[ "${actual_files[$i]}" != "${expected_files[$i]}" ]]; then
+              echo "::error::Unexpected git status entry '${actual_files[$i]}', expected '${expected_files[$i]}'"
+              exit 1
+            fi
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- MODULE.bazel rust/conduit/Cargo.toml rust/conduit/Cargo.lock rust/conduit/BUILD.bazel
+          git commit -m "chore(release): prepare ${TAG}"
+          RELEASE_SHA="$(git rev-parse HEAD)"
+
+          push_output="$(git push --porcelain --force-with-lease="refs/heads/${BRANCH}:" origin "HEAD:refs/heads/${BRANCH}")"
+          printf '%s\n' "$push_output"
+          if ! printf '%s\n' "$push_output" | awk -F'\t' -v ref="refs/heads/${BRANCH}" '$1 == "*" && ($2 == ref || $2 == "HEAD:" ref) { found = 1 } END { exit !found }'; then
+            echo "::error::Expected push to create new branch '${BRANCH}', got: ${push_output}"
+            exit 1
+          fi
+
+          {
+            echo "version=${INPUT_VERSION}"
+            echo "tag=${TAG}"
+            echo "release_branch=${BRANCH}"
+            echo "release_sha=${RELEASE_SHA}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.platform }})
-    needs: [validate]
-    if: "!cancelled() && (github.event_name == 'pull_request' || needs.validate.result == 'success')"
+    needs: [prepare]
+    if: "!cancelled() && (github.event_name == 'pull_request' || needs.prepare.result == 'success')"
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -79,19 +116,40 @@ jobs:
         include:
           # The glibc 2.28 floor comes from //platforms:local_gnu, not the runner.
           - platform: linux-x86_64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - platform: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.release_sha || '' }}
           persist-credentials: false
 
-      # Tag builds skip disk/bazelisk caches so attested artifacts compile cleanly; repository-cache is SHA-256 verified.
+      - name: check version sync
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          ./scripts/stamp_version.py --self-test
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            actual_sha="$(git rev-parse HEAD)"
+            if [[ "$actual_sha" != "$RELEASE_SHA" ]]; then
+              echo "::error::Checked out SHA '$actual_sha' != expected release SHA '$RELEASE_SHA'"
+              exit 1
+            fi
+            expected="$RELEASE_VERSION"
+          else
+            expected="$(sed -nE 's/^VERSION = "([^"]+)"$/\1/p' rust/conduit/BUILD.bazel)"
+          fi
+          ./scripts/stamp_version.py --check "$expected"
+
+      # Release builds skip disk/bazelisk caches so attested artifacts compile cleanly; repository-cache is SHA-256 verified.
       - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
         with:
-          bazelisk-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
-          disk-cache: ${{ startsWith(github.ref, 'refs/tags/') && 'false' || format('release-{0}', matrix.platform) }}
+          bazelisk-cache: ${{ github.event_name != 'workflow_dispatch' }}
+          disk-cache: ${{ github.event_name == 'workflow_dispatch' && 'false' || format('release-{0}', matrix.platform) }}
           repository-cache: true
 
       - name: test
@@ -106,7 +164,7 @@ jobs:
       - name: smoke test and glibc floor
         env:
           EVENT_NAME: ${{ github.event_name }}
-          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           BIN="bazel-bin/rust/conduit/conduit"
@@ -116,7 +174,7 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             expected="$(sed -nE 's/^VERSION = "([^"]+)"$/\1/p' rust/conduit/BUILD.bazel)"
           else
-            expected="${TAG_NAME#v}"
+            expected="$RELEASE_VERSION"
           fi
           if [[ "$reported" != "conduit ${expected}" ]]; then
             echo "::error::$BIN reports '$reported', expected 'conduit ${expected}'"
@@ -133,14 +191,14 @@ jobs:
       - name: package archive
         env:
           EVENT_NAME: ${{ github.event_name }}
-          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             version="$(sed -nE 's/^VERSION = "([^"]+)"$/\1/p' rust/conduit/BUILD.bazel)"
           else
-            version="${TAG_NAME#v}"
+            version="$RELEASE_VERSION"
           fi
 
           pkg="conduit-${version}-${PLATFORM}"
@@ -165,9 +223,9 @@ jobs:
 
   release:
     name: draft release
-    needs: [validate, build]
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-22.04
+    needs: [prepare, build]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     environment: protected-main-env
     permissions:
       contents: write
@@ -181,10 +239,10 @@ jobs:
 
       - name: verify artifacts and generate checksums
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          version="${TAG_NAME#v}"
+          version="$RELEASE_VERSION"
           expected=(
             "conduit-${version}-linux-arm64.tar.gz"
             "conduit-${version}-linux-x86_64.tar.gz"
@@ -213,20 +271,55 @@ jobs:
             artifacts/conduit-*.tar.gz
             artifacts/SHA256SUMS
 
+      - name: prepare release source predicate
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          RELEASE_BRANCH: ${{ needs.prepare.outputs.release_branch }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > "$RUNNER_TEMP/release-source-predicate.json"
+          import json, os
+
+          predicate = {
+              "repository": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}",
+              "version": os.environ["RELEASE_VERSION"],
+              "tag": os.environ["TAG_NAME"],
+              "releaseBranch": f"refs/heads/{os.environ['RELEASE_BRANCH']}",
+              "releaseCommit": os.environ["RELEASE_SHA"],
+              "baseRef": os.environ["GITHUB_REF"],
+              "baseCommit": os.environ["GITHUB_SHA"],
+          }
+          print(json.dumps(predicate, indent=2))
+          PY
+
+      # Default SLSA provenance binds OIDC GITHUB_SHA (main); attest the stamped release_sha separately.
+      - name: attest release source commit
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/conduit-*.tar.gz
+            artifacts/SHA256SUMS
+          predicate-type: https://github.com/DataDog/bazel-conduit/attestations/release-source/v1
+          predicate-path: ${{ runner.temp }}/release-source-predicate.json
+
       - name: create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
         run: |
           set -euo pipefail
           release_args=(
             --repo "$GITHUB_REPOSITORY"
             --title "$TAG_NAME"
+            --target "$RELEASE_SHA"
             --draft
-            --verify-tag
             --generate-notes
           )
-          if [[ "$TAG_NAME" == *-* ]]; then
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
             release_args+=(--prerelease)
           fi
           gh release create "$TAG_NAME" \
