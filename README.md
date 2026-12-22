@@ -38,6 +38,44 @@ Traces use `service.name=bazel`.
 
 ## Install
 
+### From release archives
+
+Once published, GitHub Releases for this repository (with pre-releases for hyphenated
+versions such as `-rcN`) attach pre-built Linux archives:
+
+- `conduit-<version>-linux-x86_64.tar.gz` (requires glibc ≥ 2.28)
+- `conduit-<version>-linux-arm64.tar.gz` (requires glibc ≥ 2.28)
+- `SHA256SUMS`
+
+Each archive contains the `conduit` binary along with `LICENSE`, `NOTICE`,
+`LICENSE-3rdparty.csv`, and the bundled third-party license texts under `licenses/`.
+`darwin-arm64` (macOS) release archives are not yet available; build from source on macOS.
+
+After downloading an archive and `SHA256SUMS` from a release, verify the checksum and
+SLSA build provenance before unpacking:
+
+```bash
+VERSION="0.1.0-rc1"   # replace with the downloaded release version
+ARCHIVE="conduit-${VERSION}-linux-x86_64.tar.gz"
+awk -v f="$ARCHIVE" '$2 == f { print }' SHA256SUMS | sha256sum -c - \
+  && gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
+  && tar -xzf "$ARCHIVE" \
+  && "./conduit-${VERSION}-linux-x86_64/conduit" --version
+```
+
+The default SLSA provenance attestation identifies the `main` commit that dispatched the
+release workflow. A separate attestation records the version-stamped `releaseCommit` and can
+be verified with:
+
+```bash
+gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
+  --predicate-type https://github.com/DataDog/bazel-conduit/attestations/release-source/v1
+```
+
+(`SHA256SUMS` carries both attestations and can be verified the same way.)
+
+### From source
+
 Build the single `conduit` binary from source:
 
 ```bash
@@ -102,14 +140,23 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
 
 - **No auth or TLS.** Keep port 8080 reachable only from build machines (node-local
   `hostPort`, network policy, or firewall). Conduit warns when bound to a non-loopback address.
-- **Concurrent builds are isolated.** Each BES stream gets its own trace; streams from many
-  builds can share one conduit.
-- **Shutdown.** On SIGTERM conduit stops accepting streams, finalizes in-flight traces (up to
-  3 s), then flushes the exporter (up to 5 s). Traces of builds still running are ended as
-  errors ("conduit shut down before the build finished").
-- **Drops are counted, never blocking.** The exporter queues up to 65,536 records and exports
-  batches of 512 every 200 ms with a bounded retry; anything it cannot queue or export is
-  dropped and the counts are logged on shutdown. BES streams are never slowed down by export.
+- **Concurrent builds are isolated.** Each BES invocation gets its own routing worker and
+  trace (a resumed stream reuses the live invocation's worker and trace); many builds can
+  share one conduit.
+- **Shutdown.** On SIGTERM `serve` stops the listener (new sessions and live-session resumes
+  that reach admission after shutdown starts are refused with gRPC `UNAVAILABLE`, while
+  clients connecting after the listener closes see a transport failure), finalizes in-flight
+  traces within a 3 s drain budget, then flushes the exporter, checking for export progress in
+  5 s windows and stopping if no records export for 5 s or after a 10 s overall flush deadline
+  (this 10 s cap applies to `serve` only). Running builds finalized within the 3 s drain
+  budget have their traces ended as errors ("conduit shut down before the build finished"); if
+  the drain times out, those traces may be incomplete.
+- **Drops are counted, never blocking.** The exporter queues up to 65,536 records (finalization
+  spills into an unbounded overflow queue) and flushes whenever a batch fills (default 512
+  records; configurable for OTLP gRPC via `--otlp-max-export-batch-size`, while `stdout` always
+  uses 512; OTLP gRPC batches also cap estimated size at 3 MiB) or on a 200 ms tick, with a
+  bounded retry; anything it cannot queue or export is dropped and the counts are logged on
+  shutdown. BES streams are never slowed down by export.
 - **No exec log in sidecar mode.** `--exec-log` tails a file on the build machine, so it only
   works when conduit runs where Bazel runs.
 
@@ -127,7 +174,8 @@ bazel build //your:target \
 ```
 
 - To send to a local Datadog Agent, [`scripts/setup_datadog_agent.sh`](scripts/README.md)
-  configures its OTLP receiver.
+  configures a new OTLP receiver block on loopback (`127.0.0.1`), leaving any existing
+  `otlp_config:` block untouched.
 - To look at traces locally, `docker compose -f dev/docker-compose.yml up -d` starts Jaeger
   on `http://localhost:16686` with OTLP on port 4317.
 - `--export stdout` writes OTLP-JSON (one export request per line) instead of sending it,
@@ -147,32 +195,35 @@ A BEP file carries no BES event times, so untimed events are placed on the build
 `replay` waits for queued telemetry while the exporter makes progress. It checks progress
 every 5 seconds and stops waiting after a window with no successful exports. The 10-second
 shutdown deadline applies only to `serve`. If the exporter drops any spans or log records,
-`replay` reports the counts on stderr and exits with a nonzero status. A failed Bazel build
-can still be replayed successfully.
+`replay` exits with a nonzero status and reports the counts on stderr when reading the BEP
+file succeeded; when both reading the BEP file and exporting fail, the BEP read error takes
+precedence (drop counts are still logged in the `info`-level exporter summary). A failed
+Bazel build can still be replayed successfully.
 
 ## CLI flags
 
-`serve` and `replay <FILE>` accept every flag below except `--listen-addr` and `--port`,
-which are `serve`-only.
+`serve` and `replay <FILE>` accept every flag below except `--listen-addr`, `--port`, and
+`--max-sessions`, which are `serve`-only.
 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--listen-addr <IP>` | Bind address for the BES gRPC server. Use `0.0.0.0` only when access is restricted otherwise; conduit has no auth or TLS. | `127.0.0.1` |
-| `--port <PORT>` | BES gRPC port. | `8080` |
+| `-p, --port <PORT>` | BES gRPC port. | `8080` |
+| `--max-sessions <COUNT>` | Max concurrent BES invocations (`>= 1`; `0` is rejected). Excess new sessions get gRPC `RESOURCE_EXHAUSTED` (retried by Bazel's BES client); live-session resumes remain allowed. | `256` |
 | `--export <MODE>` | `none`, `stdout` (OTLP-JSON, one request per line), or `otlp` (gRPC). | `none` |
 | `--otlp-endpoint <URL>` | OTLP gRPC endpoint. | `http://localhost:4317` |
-| `--otlp-max-export-batch-size <N>` | Max spans per OTLP export request. Keep requests under the receiver's gRPC message limit (4 MiB by default). | `512` |
+| `--otlp-max-export-batch-size <N>` | Max spans per OTLP export request (`>= 1`; `0` is rejected). Keep requests under the receiver's gRPC message limit (4 MiB by default; OTLP gRPC export also caps estimated batch size at 3 MiB). | `512` |
 | `--trace-profile <PROFILE>` | `lightweight` or `full`. See [Trace profiles](#trace-profiles). | `lightweight` |
 | `--max-action-spans <N>` | Lightweight: how many successful actions (the slowest) keep a span per invocation. | `200` |
-| `--trace-min-duration-ms <MS>` | Lightweight: minimum duration for a successful cache-hit spawn to keep a span. | `500` |
+| `--trace-min-duration-ms <MS>` | Lightweight: minimum duration for spawns other than failures and cacheable misses to keep a span. | `500` |
 | `--logs <MODE>` | `errors`, `all`, or `none`. See [Logs](#logs). | `errors` |
 | `--exec-log` | Tail Bazel's compact execution log for per-spawn detail. See [Execution log](#execution-log-enrichment). | off |
 | `--workspace-root <DIR>` | Restrict local workspace metadata and exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | each build's BEP workspace |
-| `--exec-log-max-message-mib <MIB>` | Cap on one length-delimited exec-log entry, so a corrupt length prefix cannot exhaust memory. | `64` |
-| `--exec-log-max-decompressed-mib <MIB>` | Cap on total decompressed exec-log bytes (zstd bomb guard). | `2048` |
-| `--no-redact` | Disable secret scrubbing. See [Secret redaction](#secret-redaction). | scrubbing on |
+| `--exec-log-max-message-mib <MIB>` | Cap on one length-delimited exec-log entry (`>= 1`; `0` is rejected), so a corrupt length prefix cannot exhaust memory. | `64` |
+| `--exec-log-max-decompressed-mib <MIB>` | Cap on total decompressed exec-log bytes (`>= 1`; `0` is rejected; zstd bomb guard). | `2048` |
+| `--no-redact` | Disable the configurable redactor. See [Secret redaction](#secret-redaction). | scrubbing on |
 | `--redact-name-pattern <SUBSTR>` | Replace the default sensitive-name list (repeatable). | built-in list |
-| `--log-level <LEVEL>` | Conduit's own stderr logging: `trace`, `debug`, `info`, `warn`, `error`. | `info` |
+| `-l, --log-level <LEVEL>` | Conduit's own stderr logging: `trace`, `debug`, `info`, `warn`, `error`. | `info` |
 
 ## Trace profiles
 
@@ -181,7 +232,7 @@ decides how many of them become spans:
 
 | Profile | Behavior |
 |---------|----------|
-| **lightweight** (default) | Failed actions, plus the `--max-action-spans` slowest successful ones, and only the targets those belong to. Exec-log spawns are kept when they fail, miss the cache, or take at least `--trace-min-duration-ms`. Successful actions are held until the invocation ends, so their spans export then. |
+| **lightweight** (default) | Failed actions, plus the `--max-action-spans` slowest successful ones, and only the targets those belong to. Exec-log spawns are kept when they fail, are cacheable misses, or take at least `--trace-min-duration-ms`. Successful actions are held until the invocation ends, so their spans export then. |
 | **full** | Every target, action, and spawn. Complete but verbose. |
 
 Either way, the aggregate `BuildMetrics` stay on the root span, and
@@ -190,6 +241,22 @@ Either way, the aggregate `BuildMetrics` stay on the root span, and
 To reduce volume further, layer backend controls on top: Agent caps (`DD_APM_MAX_TPS`,
 `DD_APM_FILTER_TAGS_REJECT`), span-generated metrics for long-term numbers, and retention
 filters for indexed storage.
+
+### Memory sizing
+
+Under `--trace-profile full` with `--exec-log`, conduit holds every action span open until
+the invocation ends so out-of-order spawns can attach to their parent action. In synthetic
+benchmarks ([docs/benchmarks.md](docs/benchmarks.md)), peak RSS scales at roughly 9.6 KiB per
+action (~478 MiB at 50k actions, ~2.4 GiB at 250k actions; compared with ~53 MiB at 50k
+actions without `--exec-log`).
+
+For very large builds, prefer `--trace-profile lightweight` (the default): when an action is
+evicted from the `--max-action-spans` budget, buffered exec-log spawns that no longer match
+any retained action are discarded immediately (candidates shared with a still-budgeted action
+are kept), and subsequent spawns for evicted actions are dropped on arrival when they match no
+open or still-budgeted action rather than held until `finish()`. See
+[docs/benchmarks.md](docs/benchmarks.md) and [bench/](bench/) for measured workloads and
+container sizing guidance.
 
 ## Logs
 
@@ -201,13 +268,19 @@ records, correlated with the invocation's trace:
   at error severity, and `WARNING:` blocks at warn severity. Progress chatter (`INFO:`,
   `Loading:`, `Analyzing:`, `[N / M] ...`) is dropped. Blocks split across progress events
   are reassembled.
-- **`all`**: one info record per progress event and output stream.
+- **`all`**: groups complete lines per output stream by originating timestamp within each
+  event (one event can produce multiple records, and an incomplete trailing line waits for its
+  newline or invocation end).
 - **`none`**: no log records.
 
-Records are redacted, ANSI-stripped, and capped at 64 KiB. `ERROR:` blocks keep their
-beginning, where compilers report the first error; test output keeps its banner and its end,
-where tests report the failure. An invocation emits at most 256 records; the rest are counted
-in `bazel.trace.suppressed_logs` on the root span.
+Records are redacted, ANSI-stripped, and capped at 64 KiB. Each record carries the BES/BEP
+event's timestamp (using the starting event when a line or block spans multiple progress
+events; during replay without BES timestamps, the router uses the latest known build
+timestamp, falling back to the local clock only when neither exists). `ERROR:` blocks keep
+their beginning, where
+compilers report the first error; test output keeps its banner and its end, where tests
+report the failure. An invocation emits at most 256 records; the rest are counted in
+`bazel.trace.suppressed_logs` on the root span.
 
 ## Execution log enrichment
 
@@ -235,29 +308,46 @@ Notes:
   `--execution_log_json_file` lack the dedup table that makes streaming possible; conduit
   logs a warning and ignores them.
 - Streaming is chunky: Bazel's zstd stream emits a block per 128 KiB of uncompressed input
-  and is only flushed at `close()`, so spawns arrive in bursts of a few hundred, and
-  `finish()` waits up to 2 s for the final chunk.
+  and is only flushed at `close()`, so spawns arrive in bursts of a few hundred. At
+  invocation end, conduit drains the tailer asynchronously until EOF with a 2 s idle timeout
+  (reset on each received spawn) and a 60 s overall cap (1 s on SIGTERM).
 
 ## Secret redaction
 
-Bazel puts environment and user-defined values on the command line (`--client_env=NAME=VALUE`,
-`--action_env=`, `--test_env=`, `--repo_env=`, `--host_action_env=`, `--define=NAME=VALUE`),
-workspace status (`STABLE_*` keys from `--workspace_status_command`) often carries CI tokens,
-and console output can echo any of it. Conduit scrubs all of these before they reach a span or
-log record (`rust/conduit/src/otel/redact.rs`):
+Bazel puts environment, metadata, and header values on the command line
+(`--client_env=NAME=VALUE`, `--action_env=`, `--test_env=`, `--repo_env=`,
+`--host_action_env=`, `--define=NAME=VALUE`, `--build_metadata=NAME=VALUE`, and HTTP header
+flags such as `--remote_header=` and `--bes_header=`), workspace status (`STABLE_*` keys
+from `--workspace_status_command`) often carries CI tokens, and console output can echo any
+of it. Conduit applies pattern-based scrubbing rules to these surfaces before they reach a
+span or log record (`rust/conduit/src/otel/redact.rs`):
 
 - **Argv tokens**: the explicit command line, action command lines, and spawn command lines.
-  The `VALUE` in `--flag=NAME=VALUE` becomes `***` when `NAME` matches.
-- **Name/value pairs**: workspace status entries, by key name.
-- **URLs**: userinfo in the repository URL, from `REPO_URL` build metadata or `.git`.
-- **Free text**: console output in log records, token by token.
+  Supports both `--flag=NAME=VALUE` and space-separated two-token (`--flag NAME=VALUE`) forms:
+  env/define/`--build_metadata` flags replace `VALUE` with `***` when `NAME` matches, and
+  HTTP header flags (`--remote_header`, `--remote_cache_header`, `--remote_exec_header`,
+  `--remote_downloader_header`, `--bes_header`) always replace `VALUE` regardless of header
+  name. Boundary-matched `--<name>=<value>` flags (e.g. `--api-key=...`) and bare
+  `NAME=VALUE` assignments are also scrubbed.
+- **Name/value pairs**: workspace status entries and non-VCS `--build_metadata` root-span
+  attributes (`bazel.metadata.<KEY>`), scrubbed by key name and stripped of URL credentials.
+- **URLs**: `user:pass@` userinfo is stripped from `scheme://` URLs in repository URLs
+  (`REPO_URL` build metadata or `.git`), workspace status values, `bazel.metadata.*` values,
+  action stderr paths (`bazel.action.stderr`), command-line and log tokens, and conduit's
+  startup log for `--otlp-endpoint`.
+- **Free text**: console output in log records, token by token, including space-separated
+  two-token flags, HTTP auth-scheme credentials (`Bearer`, `Basic`, etc.), URLs, and
+  single- or double-quoted tokens (including multi-token quoted values).
 
 The pass-through form `--client_env=NAME` (no value on the wire) is left alone.
 
 Default sensitive-name substrings: `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
 `COOKIE`, `APIKEY`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `AUTH`. Plain `KEY` is excluded
 because it would match `MONKEY`. `--redact-name-pattern` (repeatable) replaces the list;
-`--no-redact` turns scrubbing off, which is only safe when the backend is fully trusted.
+`--no-redact` disables the configurable redactor (separate URL-userinfo stripping at call
+sites such as workspace status, `bazel.metadata.*`, action stderr paths, repository URLs, and
+`--otlp-endpoint` startup logging still runs), which is only safe when the backend is fully
+trusted.
 
 For defense in depth, also scrub on the Agent with `apm_config.replace_tags`:
 
@@ -346,22 +436,27 @@ common --build_metadata=REPO_URL=https://github.com/DataDog/datadog-agent
   for sampling.
 - **Exec-log enrichment needs co-location** and arrives in bursts (see above).
 - **`TestProgress` and `ExecRequest` events are ignored.**
-- **Clients are trusted.** There is no cap on concurrent BES streams or on the memory a stream
-  holds. Local workspace metadata and exec-log reads are confined to the build's own workspace
-  directory (as reported in BEP), or to `--workspace-root` when set; expose conduit only to
-  build machines you control.
+- **Clients are trusted.** The BES server caps per-connection fanout (64 concurrent HTTP/2
+  streams and 32 concurrent RPCs per connection) and concurrent BES sessions
+  (`--max-sessions`, default 256), but there is no auth/TLS or per-session memory cap.
+  Malformed `BazelEvent` payloads are dropped and counted per session with rate-limited
+  warnings while preserving ACK behavior. Local workspace metadata and exec-log reads are
+  confined to the build's own workspace directory (as reported in BEP), or to
+  `--workspace-root` when set; expose conduit only to build machines you control.
 - **Linked-worktree Git metadata needs a wider root.** By default a worktree's `.git` pointer
   outside its workspace is not followed. Set `--workspace-root` to a common ancestor of the
   worktree and main checkout when repository URL, branch, and commit fallback are required.
-- **Exec-log draining blocks a runtime thread.** Finalizing an invocation with `--exec-log`
-  waits on one of conduit's async threads for up to 2 s for the log's last chunk. With many
-  such builds finishing at once, other streams stall meanwhile, and at SIGTERM some may miss
-  the 3 s finalize budget.
+- **Exec-log draining is time-bounded.** Draining runs asynchronously until EOF with a 2 s
+  idle timeout (reset per received spawn) and a 60 s overall cap (1 s on SIGTERM). If the
+  tailer stalls or hits the cap, conduit logs a warning that trailing spawns may be truncated.
+- **`--trace-profile full` with `--exec-log` retains action spans until finish.** Every
+  action span stays open until invocation end so spawns can attach; see
+  [Memory sizing](#memory-sizing).
 - **Test spans are held until the invocation ends.** They are emitted in one burst at
-  finish, so memory grows with the number of test results, and spans beyond the exporter's
-  65,536-entry queue are dropped; the `dropped_spans` count is logged when conduit stops.
-- **`scripts/setup_datadog_agent.sh` detects OTLP shallowly.** Any `otlp_config:` block with an
-  `endpoint:` counts as configured, even if traces or logs are off in it.
+  finish (spilling to an overflow queue if the exporter's 65,536-entry queue fills), so
+  memory grows with the number of test results.
+- **`scripts/setup_datadog_agent.sh` detects OTLP shallowly.** Any top-level `otlp_config:`
+  block counts as configured, even if traces or logs are off in it.
 
 ## Development
 
@@ -372,20 +467,24 @@ and dependency resolution only.
 bazel build //rust/conduit:conduit
 bazel test //...                      # unit tests, router tests, hermetic trace test
 ./integration/run_full_trace_scenario.sh   # real build against `conduit serve --exec-log`
+cargo deny --manifest-path rust/conduit/Cargo.toml check
+./scripts/check_licenses.sh           # verify LICENSE-3rdparty.csv, NOTICE, and licenses/
 ```
 
 | Path | Contents |
 |------|----------|
 | `rust/conduit/src/bep/` | BEP replay and the event router |
-| `rust/conduit/src/grpc/` | BES gRPC server, one routing worker per stream |
+| `rust/conduit/src/grpc/` | BES gRPC server, one routing worker per invocation |
 | `rust/conduit/src/otel/` | Mapper (BEP to spans and logs), span model, OTLP exporter, attributes, redaction |
 | `rust/conduit/src/exec_log/` | Compact exec-log decoder and live tailer |
 | `rust/conduit/src/state/` | Trace profile and policy |
 | `proto/` | Vendored Bazel BEP, BES, spawn, and OTLP protos |
 | `integration/` | Hermetic trace test, full scenario script, trace analyzer |
-| `scripts/` | Local Datadog Agent setup |
+| `bench/` | Benchmark harness and synthetic stream generator ([docs/benchmarks.md](docs/benchmarks.md)) |
+| `scripts/` | Local Datadog Agent setup and third-party license checks |
+| `licenses/` | Allowed SPDX license texts verified against `LICENSE-3rdparty.csv` and `rust/conduit/deny.toml` |
 | `dev/` | Jaeger for local viewing |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute. Licensed under the
-[Apache License 2.0](LICENSE); third-party licenses are listed in
-[LICENSE-3rdparty.csv](LICENSE-3rdparty.csv).
+[Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)); third-party licenses are listed in
+[LICENSE-3rdparty.csv](LICENSE-3rdparty.csv) with texts in [licenses/](licenses/).
