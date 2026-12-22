@@ -89,7 +89,7 @@ jobs:
           git commit -m "chore(release): prepare ${TAG}"
           RELEASE_SHA="$(git rev-parse HEAD)"
 
-          git push origin "HEAD:refs/heads/${BRANCH}"
+          git push --force-with-lease="refs/heads/${BRANCH}:" origin "HEAD:refs/heads/${BRANCH}"
 
           {
             echo "version=${INPUT_VERSION}"
@@ -265,6 +265,39 @@ jobs:
           subject-path: |
             artifacts/conduit-*.tar.gz
             artifacts/SHA256SUMS
+
+      - name: prepare release source predicate
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          RELEASE_BRANCH: ${{ needs.prepare.outputs.release_branch }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > "$RUNNER_TEMP/release-source-predicate.json"
+          import json, os
+
+          predicate = {
+              "repository": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}",
+              "version": os.environ["RELEASE_VERSION"],
+              "tag": os.environ["TAG_NAME"],
+              "releaseBranch": f"refs/heads/{os.environ['RELEASE_BRANCH']}",
+              "releaseCommit": os.environ["RELEASE_SHA"],
+              "baseRef": os.environ["GITHUB_REF"],
+              "baseCommit": os.environ["GITHUB_SHA"],
+          }
+          print(json.dumps(predicate, indent=2))
+          PY
+
+      # Default SLSA provenance binds OIDC GITHUB_SHA (main); attest the stamped release_sha separately.
+      - name: attest release source commit
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/conduit-*.tar.gz
+            artifacts/SHA256SUMS
+          predicate-type: https://github.com/DataDog/bazel-conduit/attestations/release-source/v1
+          predicate-path: ${{ runner.temp }}/release-source-predicate.json
 
       - name: create draft release
         env:
