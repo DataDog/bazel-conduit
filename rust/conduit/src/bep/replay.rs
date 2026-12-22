@@ -7,6 +7,7 @@
 use super::EventRouter;
 use crate::build_event_stream::BuildEvent;
 use crate::exec_log::read_message_len;
+use crate::logging::safe;
 use prost::Message;
 use std::io::{BufReader, Read};
 use tracing::warn;
@@ -27,7 +28,7 @@ pub fn replay<R: Read>(reader: R, router: &mut EventRouter) -> anyhow::Result<us
         let event = BuildEvent::decode(buf.as_slice())?;
         count += 1;
         if let Err(e) = router.route_build_event(&event, None) {
-            warn!(error = %e, "Failed to route BEP event");
+            warn!(error = %safe(&e.to_string()), "Failed to route BEP event");
         }
         if event.last_message {
             break;
