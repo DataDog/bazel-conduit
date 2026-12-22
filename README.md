@@ -41,26 +41,47 @@ Traces use `service.name=bazel`.
 ### From release archives
 
 Once published, GitHub Releases for this repository (with pre-releases for hyphenated
-versions such as `-rcN`) attach pre-built Linux archives:
+versions such as `-rcN`) attach pre-built Linux and Windows archives:
 
 - `conduit-<version>-linux-x86_64.tar.gz` (requires glibc ≥ 2.28)
 - `conduit-<version>-linux-arm64.tar.gz` (requires glibc ≥ 2.28)
+- `conduit-<version>-windows-x86_64.zip`
 - `SHA256SUMS`
 
-Each archive contains the `conduit` binary along with `LICENSE`, `NOTICE`,
-`LICENSE-3rdparty.csv`, and the bundled third-party license texts under `licenses/`.
-`darwin-arm64` (macOS) release archives are not yet available; build from source on macOS.
+Each archive contains the `conduit` (`conduit.exe` on Windows) binary along with
+`LICENSE`, `NOTICE`, `LICENSE-3rdparty.csv`, and the bundled third-party license texts
+under `licenses/`. Windows binaries currently ship unsigned; verify downloads with
+`SHA256SUMS` and the SLSA provenance attestations below. `darwin-arm64` (macOS) release
+archives are not yet available; build from source on macOS.
 
 After downloading an archive and `SHA256SUMS` from a release, verify the checksum and
-SLSA build provenance before unpacking:
+SLSA build provenance before unpacking.
+
+Linux (bash):
 
 ```bash
-VERSION="0.1.0-rc1"   # replace with the downloaded release version
+VERSION="0.1.0-rc2"   # replace with the downloaded release version
 ARCHIVE="conduit-${VERSION}-linux-x86_64.tar.gz"
 awk -v f="$ARCHIVE" '$2 == f { print }' SHA256SUMS | sha256sum -c - \
   && gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
   && tar -xzf "$ARCHIVE" \
   && "./conduit-${VERSION}-linux-x86_64/conduit" --version
+```
+
+Windows (PowerShell):
+
+```powershell
+$Version = "0.1.0-rc2"   # replace with the downloaded release version
+$Archive = "conduit-$Version-windows-x86_64.zip"
+$Match = Select-String -Path SHA256SUMS -Pattern "\s+$([regex]::Escape($Archive))$" | Select-Object -First 1
+if (-not $Match) { throw "No SHA256SUMS entry for $Archive" }
+$Expected = ($Match.Line -split '\s+')[0].ToLowerInvariant()
+$Actual = (Get-FileHash -Algorithm SHA256 -Path $Archive).Hash.ToLowerInvariant()
+if ($Actual -ne $Expected) { throw "Checksum mismatch for $Archive" }
+gh attestation verify $Archive -R DataDog/bazel-conduit
+if ($LASTEXITCODE -ne 0) { throw "Attestation verification failed" }
+Expand-Archive -Path $Archive -DestinationPath . -Force
+& ".\conduit-$Version-windows-x86_64\conduit.exe" --version
 ```
 
 The default SLSA provenance attestation identifies the `main` commit that dispatched the
