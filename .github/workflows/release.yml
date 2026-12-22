@@ -15,7 +15,7 @@ jobs:
   prepare:
     name: prepare release branch
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     environment: protected-main-env
     permissions:
       contents: write
@@ -89,7 +89,12 @@ jobs:
           git commit -m "chore(release): prepare ${TAG}"
           RELEASE_SHA="$(git rev-parse HEAD)"
 
-          git push --force-with-lease="refs/heads/${BRANCH}:" origin "HEAD:refs/heads/${BRANCH}"
+          push_output="$(git push --porcelain --force-with-lease="refs/heads/${BRANCH}:" origin "HEAD:refs/heads/${BRANCH}")"
+          printf '%s\n' "$push_output"
+          if ! printf '%s\n' "$push_output" | awk -F'\t' -v ref="refs/heads/${BRANCH}" '$1 == "*" && ($2 == ref || $2 == "HEAD:" ref) { found = 1 } END { exit !found }'; then
+            echo "::error::Expected push to create new branch '${BRANCH}', got: ${push_output}"
+            exit 1
+          fi
 
           {
             echo "version=${INPUT_VERSION}"
@@ -111,9 +116,9 @@ jobs:
         include:
           # The glibc 2.28 floor comes from //platforms:local_gnu, not the runner.
           - platform: linux-x86_64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - platform: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -220,7 +225,7 @@ jobs:
     name: draft release
     needs: [prepare, build]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     environment: protected-main-env
     permissions:
       contents: write
