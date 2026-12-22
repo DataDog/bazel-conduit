@@ -31,6 +31,14 @@ jobs:
           disk-cache: test-${{ matrix.platform }}
           repository-cache: true
 
+      - name: rustfmt
+        if: matrix.platform == 'linux-x86_64'
+        run: bazel build --config=rustfmt //...
+
+      - name: clippy
+        if: matrix.platform == 'linux-x86_64'
+        run: bazel build --config=clippy //...
+
       - name: test
         run: bazel test //...
 
