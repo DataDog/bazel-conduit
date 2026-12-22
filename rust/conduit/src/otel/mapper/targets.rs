@@ -1,8 +1,8 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
-use crate::otel::span::{Context, KeyValue, SpanKind, Status};
 use crate::logging::safe;
+use crate::otel::span::{Context, KeyValue, SpanKind, Status};
 use std::borrow::Cow;
 use std::time::SystemTime;
 
@@ -72,10 +72,7 @@ impl OtelMapper {
             attrs.push(KeyValue::new(BAZEL_TARGET_KIND, k.clone()));
         }
         if !configured.tags.is_empty() {
-            attrs.push(KeyValue::new(
-                BAZEL_TARGET_TAGS,
-                configured.tags.join(", "),
-            ));
+            attrs.push(KeyValue::new(BAZEL_TARGET_TAGS, configured.tags.join(", ")));
         }
         if let Some(ts) = &configured.test_size {
             attrs.push(KeyValue::new(BAZEL_TARGET_TEST_SIZE, ts.clone()));
@@ -233,7 +230,10 @@ impl OtelMapper {
         let (_, effective_end) = self.clamp_to_invocation(None, event_time_nanos);
         // Completion is deferred to finish, so tests and actions reported after
         // TargetCompleted can end later than it.
-        let effective_end = match (effective_end, self.target_child_end_nanos.get(label).copied()) {
+        let effective_end = match (
+            effective_end,
+            self.target_child_end_nanos.get(label).copied(),
+        ) {
             (Some(end), Some(child_end)) => Some(end.max(child_end)),
             (end, child_end) => end.or(child_end),
         };
@@ -247,10 +247,7 @@ impl OtelMapper {
         // diagnostic signal, so drop it. `target_contexts` only holds a target
         // once a retained child lazily created it, so its presence is our
         // "has an interesting child" test. Failed targets always survive.
-        if success
-            && !self.trace_policy.is_full()
-            && !self.target_contexts.contains_key(label)
-        {
+        if success && !self.trace_policy.is_full() && !self.target_contexts.contains_key(label) {
             self.synthetic_target_labels.remove(label);
             self.target_child_end_nanos.remove(label);
             self.target_start_nanos.remove(label);
@@ -282,7 +279,8 @@ impl OtelMapper {
             .set_attribute(KeyValue::new(BAZEL_TARGET_SUCCESS, success));
 
         if let Some(&cached) = self.target_cached.get(label) {
-            cx.span().set_attribute(KeyValue::new(BAZEL_TARGET_CACHED, cached));
+            cx.span()
+                .set_attribute(KeyValue::new(BAZEL_TARGET_CACHED, cached));
         }
 
         if !tags.is_empty() {
@@ -305,7 +303,9 @@ impl OtelMapper {
         self.end_open_actions_for_target(label, effective_end);
 
         match effective_end {
-            Some(nanos) => cx.span().end_with_timestamp(super::nanos_to_system_time(nanos)),
+            Some(nanos) => cx
+                .span()
+                .end_with_timestamp(super::nanos_to_system_time(nanos)),
             None => cx.span().end(),
         }
         self.synthetic_target_labels.remove(label);
@@ -340,7 +340,9 @@ impl OtelMapper {
         let had_span = self.target_contexts.remove(label).map(|existing| {
             existing.span().set_status(Status::Unset);
             match end {
-                Some(nanos) => existing.span().end_with_timestamp(super::nanos_to_system_time(nanos)),
+                Some(nanos) => existing
+                    .span()
+                    .end_with_timestamp(super::nanos_to_system_time(nanos)),
                 None => existing.span().end(),
             }
             debug!(label = %safe(label), "Ended leaked target span on skip");

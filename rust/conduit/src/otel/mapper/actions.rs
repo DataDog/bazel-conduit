@@ -7,12 +7,12 @@ use spawn_proto::tools::protos::SpawnExec;
 use tracing::{debug, warn};
 
 use super::super::attributes::*;
-use super::{action_status, build_action_attrs, build_action_span_name};
 use super::test_results::DeferredTest;
 use super::{
-    clamp_time_range, ActionCompletedEvent, ActionSpanInfo, ActionSpanKey, BudgetedAction,
-    OpenAction, OtelMapper,
+    ActionCompletedEvent, ActionSpanInfo, ActionSpanKey, BudgetedAction, OpenAction, OtelMapper,
+    clamp_time_range,
 };
+use super::{action_status, build_action_attrs, build_action_span_name};
 use std::cmp::Reverse;
 
 impl OtelMapper {
@@ -91,7 +91,12 @@ impl OtelMapper {
                 let (start, end) = self.action_time_range(&ev);
                 (start.or(end), Child::Action(ev))
             })
-            .chain(tests.into_values().flatten().map(|t| (t.start_nanos, Child::Test(t))))
+            .chain(
+                tests
+                    .into_values()
+                    .flatten()
+                    .map(|t| (t.start_nanos, Child::Test(t))),
+            )
             .collect();
         children.sort_by_key(|(start, _)| *start);
         for (_, child) in children {
@@ -137,7 +142,8 @@ impl OtelMapper {
             start,
             end,
             self.root_span_start_nanos,
-            self.root_span_end_from_wall_nanos.or(self.finish_time_nanos),
+            self.root_span_end_from_wall_nanos
+                .or(self.finish_time_nanos),
         );
         let parent = match label {
             Some(label) => self
@@ -249,7 +255,10 @@ impl OtelMapper {
         // matching, and we'd rather emit a child span under a synthesised
         // parent at finish() than misattribute attrs onto a sibling action.
         let mut keys = crate::exec_log::spawn_exec_candidate_keys(&spawn);
-        if let Some(pos) = keys.iter().position(|k| self.action_span_cache.contains_key(k)) {
+        if let Some(pos) = keys
+            .iter()
+            .position(|k| self.action_span_cache.contains_key(k))
+        {
             let key = keys.swap_remove(pos);
             self.apply_spawn_to_action(&key, spawn);
             return;
@@ -273,9 +282,7 @@ impl OtelMapper {
                 .get_mut(key)
                 .expect("apply_spawn_to_action called with key not in cache");
             let is_first = action.spawn_count == 0;
-            if is_first
-                && let Some(span) = action.span.as_mut()
-            {
+            if is_first && let Some(span) = action.span.as_mut() {
                 crate::exec_log::apply_spawn_attrs_to_action(span, &spawn);
             }
             action.spawn_count = action.spawn_count.saturating_add(1);
@@ -325,7 +332,10 @@ impl OtelMapper {
             }
         } else if let Some(bucket_key) = self.pending_spawn_aliases.get(key)
             && (self.budget_keys.contains_key(bucket_key)
-                || self.pending_spawns.get(bucket_key).is_some_and(|s| protected(s)))
+                || self
+                    .pending_spawns
+                    .get(bucket_key)
+                    .is_some_and(|s| protected(s)))
         {
             self.pending_spawn_aliases.remove(key);
             return Vec::new();
@@ -399,7 +409,10 @@ impl OtelMapper {
     }
 
     fn finalize_action_summary_attrs(span: &mut Span, spawn_count: u32) {
-        span.set_attribute(KeyValue::new(BAZEL_ACTION_SPAWN_COUNT, i64::from(spawn_count)));
+        span.set_attribute(KeyValue::new(
+            BAZEL_ACTION_SPAWN_COUNT,
+            i64::from(spawn_count),
+        ));
     }
 
     /// Finalize and end the in-place action span for `key`. No-op if the span

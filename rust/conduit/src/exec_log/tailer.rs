@@ -39,11 +39,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::logging::safe;
 use prost::Message;
 use spawn_proto::tools::protos::{ExecLogEntry, SpawnExec};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use crate::logging::safe;
 
 use super::compact::{LimitedReader, State};
 use super::{
@@ -402,10 +402,7 @@ mod tests {
     /// per invocation, but our decoder doesn't actually care because the
     /// underlying file is read as a continuous byte stream.
     fn append_frame(path: &Path, entries: &[ExecLogEntry]) {
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         let mut enc = zstd::Encoder::new(file, 0).unwrap();
         for e in entries {
             let len = e.encoded_len() as u64;
@@ -652,10 +649,18 @@ mod tests {
     async fn decompressed_cap_applies_after_zstd() {
         const CAP: usize = 4096;
         let f = NamedTempFile::new().unwrap();
-        append_frame(f.path(), &spawn_log(&format!("//pkg:{}", "a".repeat(4 * CAP))));
+        append_frame(
+            f.path(),
+            &spawn_log(&format!("//pkg:{}", "a".repeat(4 * CAP))),
+        );
         assert!(std::fs::metadata(f.path()).unwrap().len() < CAP as u64);
 
-        let mut handle = spawn(f.path().to_path_buf(), None, DEFAULT_EXECLOG_MAX_MESSAGE_BYTES, CAP);
+        let mut handle = spawn(
+            f.path().to_path_buf(),
+            None,
+            DEFAULT_EXECLOG_MAX_MESSAGE_BYTES,
+            CAP,
+        );
         let got = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv()).await;
         handle.shutdown();
         let error = loop {
@@ -665,7 +670,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         handle.wait().await.unwrap();
-        assert!(matches!(got, Ok(None)), "oversized spawn must not be delivered");
+        assert!(
+            matches!(got, Ok(None)),
+            "oversized spawn must not be delivered"
+        );
         assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }
 }

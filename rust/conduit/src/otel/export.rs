@@ -10,6 +10,7 @@
 use super::span::{
     Item, KeyValue, LogData, Logger, Severity, Sink, SpanData, SpanKind, Status, Tracer, Value,
 };
+use crate::logging::safe;
 use otlp_proto::opentelemetry::proto as otlp;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -18,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
-use crate::logging::safe;
 
 /// Default max records per OTLP export RPC. Sized below gRPC's 4 MiB default
 /// receive limit so conduit works against off-the-shelf receivers.
@@ -195,7 +195,9 @@ impl Exporter {
     /// Offline replay has no server termination deadline. Keep draining while
     /// exports make progress, but still stop if the receiver stalls.
     pub async fn finish_replay(self) -> anyhow::Result<()> {
-        let counts = self.shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None).await;
+        let counts = self
+            .shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None)
+            .await;
         anyhow::ensure!(
             counts.dropped_spans == 0 && counts.dropped_logs == 0,
             "incomplete replay export: dropped_spans={} dropped_logs={}",
@@ -220,7 +222,10 @@ impl Exporter {
         loop {
             let idle_deadline = tokio::time::Instant::now() + idle_timeout;
             let step_deadline = deadline.map_or(idle_deadline, |end| end.min(idle_deadline));
-            if tokio::time::timeout_at(step_deadline, &mut task).await.is_ok() {
+            if tokio::time::timeout_at(step_deadline, &mut task)
+                .await
+                .is_ok()
+            {
                 break;
             }
             if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
@@ -360,7 +365,10 @@ async fn flush(
     while !spans.is_empty() {
         let n = span_batch_len(spans, batch_size, max_bytes);
         if n == 0 {
-            warn!(bytes = span_size(&spans[0]), "Dropping span over the export size limit");
+            warn!(
+                bytes = span_size(&spans[0]),
+                "Dropping span over the export size limit"
+            );
             spans.remove(0);
             continue;
         }
@@ -380,7 +388,10 @@ async fn flush(
     while !logs.is_empty() {
         let n = log_batch_len(logs, batch_size, max_bytes);
         if n == 0 {
-            warn!(bytes = log_size(&logs[0]), "Dropping log record over the export size limit");
+            warn!(
+                bytes = log_size(&logs[0]),
+                "Dropping log record over the export size limit"
+            );
             logs.remove(0);
             continue;
         }
@@ -901,7 +912,10 @@ mod tests {
     fn receiver_messages_are_logged_escaped() {
         let forged = crate::logging::FORGED;
         let capture = crate::logging::LogCapture::start();
-        assert_eq!(outcome("log", 1, 2, Ok(Ok(Some((1, forged.into()))))), Some(1));
+        assert_eq!(
+            outcome("log", 1, 2, Ok(Ok(Some((1, forged.into()))))),
+            Some(1)
+        );
         capture.assert_escaped();
 
         let capture = crate::logging::LogCapture::start();
@@ -1038,7 +1052,10 @@ mod tests {
             body: "x".repeat(5 << 20),
             attributes: Vec::new(),
         };
-        assert_eq!(log_batch_len(std::slice::from_ref(&big), 512, MAX_LOG_BATCH_BYTES), 0);
+        assert_eq!(
+            log_batch_len(std::slice::from_ref(&big), 512, MAX_LOG_BATCH_BYTES),
+            0
+        );
         assert_eq!(log_batch_len(&[big.clone(), big], 512, usize::MAX), 2);
     }
 
@@ -1114,7 +1131,10 @@ mod tests {
             (counts.exported_spans, counts.dropped_spans),
             (DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE as u64, 1)
         );
-        assert!(rpcs.load(Ordering::Relaxed) >= 2, "expected multiple span RPCs");
+        assert!(
+            rpcs.load(Ordering::Relaxed) >= 2,
+            "expected multiple span RPCs"
+        );
     }
 
     #[test]
@@ -1150,10 +1170,7 @@ mod tests {
         }
         assert_eq!(stats.submitted_spans.load(Ordering::Relaxed), 5);
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 3);
-        let first_warnings = capture
-            .output()
-            .matches("Exporter queue full")
-            .count();
+        let first_warnings = capture.output().matches("Exporter queue full").count();
         assert_eq!(first_warnings, 1);
 
         // Drain one item, enqueue one success (clears burst flag), then overflow again.
@@ -1270,8 +1287,14 @@ mod tests {
             elapsed < Duration::from_millis(850),
             "shutdown exceeded overall deadline: {elapsed:?}"
         );
-        assert!(counts.exported_spans > 0, "expected partial progress before deadline");
-        assert!(counts.dropped_spans > 0, "expected remaining backlog to be dropped");
+        assert!(
+            counts.exported_spans > 0,
+            "expected partial progress before deadline"
+        );
+        assert!(
+            counts.dropped_spans > 0,
+            "expected remaining backlog to be dropped"
+        );
         assert_eq!(counts.exported_spans + counts.dropped_spans, total);
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
     }

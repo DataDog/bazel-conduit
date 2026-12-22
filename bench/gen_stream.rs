@@ -65,7 +65,11 @@ fn spawn_ts(offset_ms: i64) -> Option<SpawnTimestamp> {
     })
 }
 
-fn write_msg<M: Message, W: Write>(w: &mut W, msg: &M, scratch: &mut Vec<u8>) -> anyhow::Result<()> {
+fn write_msg<M: Message, W: Write>(
+    w: &mut W,
+    msg: &M,
+    scratch: &mut Vec<u8>,
+) -> anyhow::Result<()> {
     scratch.clear();
     msg.encode_length_delimited(scratch)?;
     w.write_all(scratch)?;
@@ -89,7 +93,10 @@ fn make_args(cmd_bytes: usize, action_idx: usize) -> Vec<String> {
     let mut len: usize = args.iter().map(String::len).sum();
     let mut i = 0;
     while len < cmd_bytes {
-        let flag = format!("-Ibazel-out/k8-opt/bin/pkg/dep_{:04}/include_{i:02}", (action_idx + i) % 512);
+        let flag = format!(
+            "-Ibazel-out/k8-opt/bin/pkg/dep_{:04}/include_{i:02}",
+            (action_idx + i) % 512
+        );
         len += flag.len() + 1;
         args.push(flag);
         i += 1;
@@ -100,8 +107,12 @@ fn make_args(cmd_bytes: usize, action_idx: usize) -> Vec<String> {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let targets = args.targets.max(1);
-    let exec_abs = std::fs::canonicalize(args.exec_log_out.parent().unwrap_or(std::path::Path::new(".")))?
-        .join(args.exec_log_out.file_name().unwrap());
+    let exec_abs = std::fs::canonicalize(
+        args.exec_log_out
+            .parent()
+            .unwrap_or(std::path::Path::new(".")),
+    )?
+    .join(args.exec_log_out.file_name().unwrap());
     let ws_dir = match &args.workspace_dir {
         Some(p) => std::fs::canonicalize(p)?,
         None => exec_abs.parent().unwrap().to_path_buf(),
@@ -109,7 +120,10 @@ fn main() -> anyhow::Result<()> {
     let ws_str = ws_dir.to_string_lossy().into_owned();
 
     let mut bep = BufWriter::with_capacity(256 * 1024, File::create(&args.bep_out)?);
-    let mut zstd_enc = zstd::Encoder::new(BufWriter::with_capacity(256 * 1024, File::create(&exec_abs)?), 1)?;
+    let mut zstd_enc = zstd::Encoder::new(
+        BufWriter::with_capacity(256 * 1024, File::create(&exec_abs)?),
+        1,
+    )?;
     let mut buf = Vec::with_capacity(8192);
 
     write_msg(
@@ -164,7 +178,10 @@ fn main() -> anyhow::Result<()> {
         write_msg(
             &mut bep,
             &ev(
-                Id::TargetConfigured(TargetConfiguredId { label, ..Default::default() }),
+                Id::TargetConfigured(TargetConfiguredId {
+                    label,
+                    ..Default::default()
+                }),
                 Payload::Configured(TargetConfigured {
                     target_kind: "cc_library rule".into(),
                     ..Default::default()
@@ -227,7 +244,10 @@ fn main() -> anyhow::Result<()> {
                 let path = if o == 0 {
                     primary.clone()
                 } else {
-                    format!("bazel-out/k8-opt/bin/pkg/mod_{:04}/out_{a}_s{s}_{o}.d", t % 64)
+                    format!(
+                        "bazel-out/k8-opt/bin/pkg/mod_{:04}/out_{a}_s{s}_{o}.d",
+                        t % 64
+                    )
                 };
                 write_msg(
                     &mut zstd_enc,
@@ -244,7 +264,9 @@ fn main() -> anyhow::Result<()> {
                     },
                     &mut buf,
                 )?;
-                outputs.push(Output { r#type: Some(OutputType::OutputId(id)) });
+                outputs.push(Output {
+                    r#type: Some(OutputType::OutputId(id)),
+                });
             }
             if s == 0 && a % 10 == 0 {
                 let dir_id = next_id;
@@ -270,7 +292,9 @@ fn main() -> anyhow::Result<()> {
                     },
                     &mut buf,
                 )?;
-                outputs.push(Output { r#type: Some(OutputType::OutputId(dir_id)) });
+                outputs.push(Output {
+                    r#type: Some(OutputType::OutputId(dir_id)),
+                });
             }
             write_msg(
                 &mut zstd_enc,
@@ -290,8 +314,14 @@ fn main() -> anyhow::Result<()> {
                         cache_hit: a % 3 == 0,
                         metrics: Some(SpawnMetrics {
                             start_time: spawn_ts(start_ms),
-                            total_time: Some(ProtoDuration { seconds: 0, nanos: 45_000_000 }),
-                            execution_wall_time: Some(ProtoDuration { seconds: 0, nanos: 30_000_000 }),
+                            total_time: Some(ProtoDuration {
+                                seconds: 0,
+                                nanos: 45_000_000,
+                            }),
+                            execution_wall_time: Some(ProtoDuration {
+                                seconds: 0,
+                                nanos: 30_000_000,
+                            }),
                             input_files: 120,
                             input_bytes: 512_000,
                             ..Default::default()
@@ -308,9 +338,15 @@ fn main() -> anyhow::Result<()> {
         write_msg(
             &mut bep,
             &ev(
-                Id::Progress(ProgressId { opaque_count: l as i32 }),
+                Id::Progress(ProgressId {
+                    opaque_count: l as i32,
+                }),
                 Payload::Progress(Progress {
-                    stderr: format!("INFO: [{l}/{}] Compiling pkg/mod_{}/src_{l}.cc\n", args.log_lines, l % 64),
+                    stderr: format!(
+                        "INFO: [{l}/{}] Compiling pkg/mod_{}/src_{l}.cc\n",
+                        args.log_lines,
+                        l % 64
+                    ),
                     ..Default::default()
                 }),
             ),
@@ -323,8 +359,14 @@ fn main() -> anyhow::Result<()> {
         write_msg(
             &mut bep,
             &ev(
-                Id::TargetCompleted(TargetCompletedId { label, ..Default::default() }),
-                Payload::Completed(TargetComplete { success: true, ..Default::default() }),
+                Id::TargetCompleted(TargetCompletedId {
+                    label,
+                    ..Default::default()
+                }),
+                Payload::Completed(TargetComplete {
+                    success: true,
+                    ..Default::default()
+                }),
             ),
             &mut buf,
         )?;
@@ -333,7 +375,10 @@ fn main() -> anyhow::Result<()> {
     let mut finished = ev(
         Id::BuildFinished(BuildFinishedId {}),
         Payload::Finished(BuildFinished {
-            exit_code: Some(ExitCode { name: "SUCCESS".into(), code: 0 }),
+            exit_code: Some(ExitCode {
+                name: "SUCCESS".into(),
+                code: 0,
+            }),
             finish_time: bep_ts(total_ms),
             ..Default::default()
         }),

@@ -14,15 +14,15 @@
 //! the [`TracerProvider`] / [`LoggerProvider`] it uses are owned by `main`
 //! and live for the whole conduit process.
 
-use crate::otel::span::{Logger, Tracer};
-use crate::logging::safe;
+use crate::build_event_stream::BuildEvent;
 use crate::build_event_stream::build_event::Payload as BepPayload;
 use crate::build_event_stream::build_event_id::Id as BepId;
-use crate::build_event_stream::BuildEvent;
+use crate::logging::safe;
 use crate::otel::mapper::is_failure_abort;
+use crate::otel::span::{Logger, Tracer};
 use crate::otel::{ActionCompletedEvent, LogMode, OtelMapper, Redactor, TestResultEvent};
 use crate::state::{
-    TracePolicy, TraceProfile, DEFAULT_MAX_ACTION_SPANS, DEFAULT_TRACE_MIN_DURATION_MS,
+    DEFAULT_MAX_ACTION_SPANS, DEFAULT_TRACE_MIN_DURATION_MS, TracePolicy, TraceProfile,
 };
 use std::path::PathBuf;
 use thiserror::Error;
@@ -225,11 +225,7 @@ impl EventRouter {
 
     /// Attach OTel export. Per-invocation attributes go on the root span,
     /// not on the resource, which is shared by every invocation.
-    pub fn with_export(
-        mut self,
-        tracer: Tracer,
-        logger: Logger,
-    ) -> Self {
+    pub fn with_export(mut self, tracer: Tracer, logger: Logger) -> Self {
         let mapper = self.configure(OtelMapper::new(tracer, Some(logger)));
         self.mapper = Some(
             mapper
@@ -583,22 +579,14 @@ impl EventRouter {
                         self.summary.failed_targets += 1;
                     }
                     if let Some(mapper) = &mut self.mapper {
-                        mapper.on_target_completed(
-                            &label,
-                            c.success,
-                            &tags,
-                            event_time_nanos,
-                        );
+                        mapper.on_target_completed(&label, c.success, &tags, event_time_nanos);
                     }
                 }
                 Ok(())
             }
             BepId::ActionCompleted(a) => {
                 if let Some(BepPayload::Action(act)) = &event.payload {
-                    let configuration = a
-                        .configuration
-                        .as_ref()
-                        .map(|c| c.id.clone());
+                    let configuration = a.configuration.as_ref().map(|c| c.id.clone());
                     let stdout_uri = act
                         .stdout
                         .as_ref()
@@ -607,12 +595,14 @@ impl EventRouter {
                         .stderr
                         .as_ref()
                         .and_then(crate::grpc::server::bep_file_uri);
-                    let start_nanos = act.start_time.as_ref().map(|ts| {
-                        ts.seconds * 1_000_000_000 + i64::from(ts.nanos)
-                    });
-                    let end_nanos = act.end_time.as_ref().map(|ts| {
-                        ts.seconds * 1_000_000_000 + i64::from(ts.nanos)
-                    });
+                    let start_nanos = act
+                        .start_time
+                        .as_ref()
+                        .map(|ts| ts.seconds * 1_000_000_000 + i64::from(ts.nanos));
+                    let end_nanos = act
+                        .end_time
+                        .as_ref()
+                        .map(|ts| ts.seconds * 1_000_000_000 + i64::from(ts.nanos));
                     let (cached, runner) = spawn_strategy(
                         act.strategy_details
                             .iter()
@@ -713,18 +703,22 @@ impl EventRouter {
                     );
                     let ei = pr.execution_info.as_ref();
                     let strategy: Option<&str> = ei.map(|e| e.strategy.as_str());
-                    let hostname: Option<&str> = ei
-                        .map(|e| e.hostname.as_str())
-                        .filter(|h| !h.is_empty());
+                    let hostname: Option<&str> =
+                        ei.map(|e| e.hostname.as_str()).filter(|h| !h.is_empty());
                     let cached_remotely: Option<bool> = ei.map(|e| e.cached_remotely);
-                    let start_time_nanos = pr.test_attempt_start.as_ref()
+                    let start_time_nanos = pr
+                        .test_attempt_start
+                        .as_ref()
                         .map(|ts| ts.seconds * 1_000_000_000 + i64::from(ts.nanos));
-                    let duration_nanos = pr.test_attempt_duration.as_ref()
+                    let duration_nanos = pr
+                        .test_attempt_duration
+                        .as_ref()
                         .map(|d| d.seconds * 1_000_000_000 + i64::from(d.nanos));
-                    let (start_time_nanos, duration_nanos) = match (start_time_nanos, duration_nanos) {
-                        (Some(start), Some(duration)) => (Some(start), Some(duration)),
-                        _ => (event_time_nanos, event_time_nanos.map(|_| 0)),
-                    };
+                    let (start_time_nanos, duration_nanos) =
+                        match (start_time_nanos, duration_nanos) {
+                            (Some(start), Some(duration)) => (Some(start), Some(duration)),
+                            _ => (event_time_nanos, event_time_nanos.map(|_| 0)),
+                        };
                     if let Some(mapper) = &mut self.mapper {
                         mapper.on_test_result(&TestResultEvent {
                             label: &label,
@@ -811,7 +805,10 @@ fn spawn_strategy<'a>(
     runners.sort_unstable();
     runners.dedup();
     let cached = spawns.iter().all(|s| s.cache_hit);
-    (Some(cached), (!runners.is_empty()).then(|| runners.join(",")))
+    (
+        Some(cached),
+        (!runners.is_empty()).then(|| runners.join(",")),
+    )
 }
 
 /// Prost's enum getters map values newer than the vendored proto to the
@@ -826,7 +823,10 @@ fn payload_time_nanos(event: &BuildEvent) -> Option<i64> {
         BepPayload::Action(a) => a.end_time.as_ref(),
         BepPayload::Finished(f) => f.finish_time.as_ref(),
         BepPayload::TestResult(t) => {
-            let (start, duration) = (t.test_attempt_start.as_ref()?, t.test_attempt_duration.as_ref()?);
+            let (start, duration) = (
+                t.test_attempt_start.as_ref()?,
+                t.test_attempt_duration.as_ref()?,
+            );
             let start = start.seconds * 1_000_000_000 + i64::from(start.nanos);
             return Some(start + duration.seconds * 1_000_000_000 + i64::from(duration.nanos));
         }
@@ -886,7 +886,10 @@ mod tests {
             "--experimental_execution_log_compact_file=b.zst",
             "--execution_log_compact_file=c.zst",
         ];
-        assert_eq!(extract_exec_log(&options, None), Some(PathBuf::from("c.zst")));
+        assert_eq!(
+            extract_exec_log(&options, None),
+            Some(PathBuf::from("c.zst"))
+        );
     }
 
     #[test]
@@ -913,7 +916,10 @@ mod tests {
 
     #[test]
     fn spawn_strategy_all_hits_is_cached() {
-        let (a, b) = (spawn("remote cache hit", true), spawn("disk cache hit", true));
+        let (a, b) = (
+            spawn("remote cache hit", true),
+            spawn("disk cache hit", true),
+        );
         let details = [(SPAWN_URL, &a[..]), (SPAWN_URL, &b[..])];
         assert_eq!(
             spawn_strategy(details.into_iter()),
@@ -923,7 +929,10 @@ mod tests {
 
     #[test]
     fn spawn_strategy_any_miss_is_not_cached() {
-        let (a, b) = (spawn("remote cache hit", true), spawn("linux-sandbox", false));
+        let (a, b) = (
+            spawn("remote cache hit", true),
+            spawn("linux-sandbox", false),
+        );
         let other = b"ignored".to_vec();
         let details = [
             (SPAWN_URL, &a[..]),
@@ -941,8 +950,8 @@ mod tests {
         use crate::build_event_stream::build_event::Payload;
         use crate::build_event_stream::build_event_id::{ActionCompletedId, Id};
         use crate::build_event_stream::{ActionExecuted, BuildEvent, BuildEventId, BuildStarted};
-        use crate::otel::span::{Sink, Tracer};
         use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
         use crate::state::{TracePolicy, TraceProfile};
 
         let ts = |seconds: i64| spawn_proto::timestamp_proto::google::protobuf::Timestamp {
@@ -1000,7 +1009,10 @@ mod tests {
             .filter(|n| n.starts_with("action "))
             .collect();
         names.sort();
-        assert_eq!(names, ["action Genrule //:broken", "action Genrule //:slow"]);
+        assert_eq!(
+            names,
+            ["action Genrule //:broken", "action Genrule //:slow"]
+        );
     }
 
     #[test]
@@ -1008,66 +1020,106 @@ mod tests {
         use crate::build_event_stream::build_event::Payload;
         use crate::build_event_stream::build_event_id::{Id, TestResultId};
         use crate::build_event_stream::{BuildEvent, BuildEventId, BuildStarted, TestResult};
-        use crate::otel::span::{Sink, Tracer};
         use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
         use std::time::{Duration, UNIX_EPOCH};
 
         let started = BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::Started(Default::default())) }),
+            id: Some(BuildEventId {
+                id: Some(Id::Started(Default::default())),
+            }),
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "u".into(),
                 command: "test".into(),
-                start_time: Some(spawn_proto::timestamp_proto::google::protobuf::Timestamp { seconds: 100, nanos: 0 }),
+                start_time: Some(spawn_proto::timestamp_proto::google::protobuf::Timestamp {
+                    seconds: 100,
+                    nanos: 0,
+                }),
                 ..Default::default()
             })),
             ..Default::default()
         };
         let result = BuildEvent {
             id: Some(BuildEventId {
-                id: Some(Id::TestResult(TestResultId { label: "//:t".into(), attempt: 1, ..Default::default() })),
+                id: Some(Id::TestResult(TestResultId {
+                    label: "//:t".into(),
+                    attempt: 1,
+                    ..Default::default()
+                })),
             }),
-            payload: Some(Payload::TestResult(TestResult { status: 1, ..Default::default() })),
+            payload: Some(Payload::TestResult(TestResult {
+                status: 1,
+                ..Default::default()
+            })),
             ..Default::default()
         };
 
         let mut timed = result.clone();
         if let Some(Payload::TestResult(t)) = &mut timed.payload {
-            t.test_attempt_start = Some(spawn_proto::timestamp_proto::google::protobuf::Timestamp { seconds: 101, nanos: 0 });
-            t.test_attempt_duration = Some(spawn_proto::duration_proto::google::protobuf::Duration { seconds: 4, nanos: 0 });
+            t.test_attempt_start =
+                Some(spawn_proto::timestamp_proto::google::protobuf::Timestamp {
+                    seconds: 101,
+                    nanos: 0,
+                });
+            t.test_attempt_duration =
+                Some(spawn_proto::duration_proto::google::protobuf::Duration {
+                    seconds: 4,
+                    nanos: 0,
+                });
         }
-        if let Some(BuildEventId { id: Some(Id::TestResult(id)) }) = &mut timed.id {
+        if let Some(BuildEventId {
+            id: Some(Id::TestResult(id)),
+        }) = &mut timed.id
+        {
             id.attempt = 2;
         }
 
         let (sink, spans) = Sink::memory();
-        let mut router = super::EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink), None));
+        let mut router =
+            super::EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink), None));
         router.route_build_event(&started, None).unwrap();
         router.route_build_event(&result, None).unwrap();
         router.route_build_event(&timed, None).unwrap();
         router.finish();
 
         let spans = spans.snapshot();
-        let test = spans.iter().find(|s| s.name.contains("attempt=1 ")).expect("untimed test span");
+        let test = spans
+            .iter()
+            .find(|s| s.name.contains("attempt=1 "))
+            .expect("untimed test span");
         let build_clock = UNIX_EPOCH + Duration::from_secs(100);
         assert_eq!((test.start_time, test.end_time), (build_clock, build_clock));
-        let root = spans.iter().find(|s| s.name.starts_with("bazel ")).expect("root span");
-        assert_eq!(root.end_time, UNIX_EPOCH + Duration::from_secs(105), "no BuildFinished: root ends on the build clock");
+        let root = spans
+            .iter()
+            .find(|s| s.name.starts_with("bazel "))
+            .expect("root span");
+        assert_eq!(
+            root.end_time,
+            UNIX_EPOCH + Duration::from_secs(105),
+            "no BuildFinished: root ends on the build clock"
+        );
     }
 
     #[test]
     fn unsetting_the_workspace_fence_reaches_the_mapper() {
         use crate::build_event_stream::build_event::Payload;
         use crate::build_event_stream::{BuildEvent, BuildEventId, BuildStarted};
+        use crate::otel::OtelMapper;
         use crate::otel::attributes::VCS_REPOSITORY_NAME;
         use crate::otel::span::{Sink, Tracer};
-        use crate::otel::OtelMapper;
 
         let fence = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("MODULE.bazel"), "module(name = \"inside\")\n").unwrap();
+        std::fs::write(
+            ws.path().join("MODULE.bazel"),
+            "module(name = \"inside\")\n",
+        )
+        .unwrap();
         let started = BuildEvent {
             id: Some(BuildEventId {
-                id: Some(crate::build_event_stream::build_event_id::Id::Started(Default::default())),
+                id: Some(crate::build_event_stream::build_event_id::Id::Started(
+                    Default::default(),
+                )),
             }),
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "u".into(),
@@ -1087,19 +1139,30 @@ mod tests {
         router.finish();
 
         let spans = spans.snapshot();
-        let root = spans.iter().find(|s| s.name.starts_with("bazel ")).expect("root span");
-        let name = root.attributes.iter().find(|kv| kv.key.as_ref() == VCS_REPOSITORY_NAME);
-        assert_eq!(name.map(|kv| kv.value.to_string()).as_deref(), Some("inside"));
+        let root = spans
+            .iter()
+            .find(|s| s.name.starts_with("bazel "))
+            .expect("root span");
+        let name = root
+            .attributes
+            .iter()
+            .find(|kv| kv.key.as_ref() == VCS_REPOSITORY_NAME);
+        assert_eq!(
+            name.map(|kv| kv.value.to_string()).as_deref(),
+            Some("inside")
+        );
     }
 
     #[test]
     fn every_skipped_target_gets_one_span() {
-        use crate::build_event_stream::build_event::Payload;
-        use crate::build_event_stream::build_event_id::{ConfiguredLabelId, Id, TargetConfiguredId};
         use crate::build_event_stream::aborted::AbortReason;
+        use crate::build_event_stream::build_event::Payload;
+        use crate::build_event_stream::build_event_id::{
+            ConfiguredLabelId, Id, TargetConfiguredId,
+        };
         use crate::build_event_stream::{Aborted, BuildEvent, BuildEventId, BuildStarted};
-        use crate::otel::span::{Sink, Tracer};
         use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
 
         let event = |id: Id, payload: Payload| BuildEvent {
             id: Some(BuildEventId { id: Some(id) }),
@@ -1107,22 +1170,42 @@ mod tests {
             ..Default::default()
         };
         let aborted = || {
-            Payload::Aborted(Aborted { reason: AbortReason::AnalysisFailure as i32, ..Default::default() })
+            Payload::Aborted(Aborted {
+                reason: AbortReason::AnalysisFailure as i32,
+                ..Default::default()
+            })
         };
         let configured = |label: &str| {
-            event(Id::TargetConfigured(TargetConfiguredId { label: label.into(), ..Default::default() }), aborted())
+            event(
+                Id::TargetConfigured(TargetConfiguredId {
+                    label: label.into(),
+                    ..Default::default()
+                }),
+                aborted(),
+            )
         };
         let started = event(
             Id::Started(Default::default()),
-            Payload::Started(BuildStarted { uuid: "u".into(), command: "build".into(), ..Default::default() }),
+            Payload::Started(BuildStarted {
+                uuid: "u".into(),
+                command: "build".into(),
+                ..Default::default()
+            }),
         );
 
         let (sink, spans) = Sink::memory();
-        let mut router = super::EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink), None));
+        let mut router =
+            super::EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink), None));
         // Bazel 9 order for an analysis failure and the target that depends on it.
         for ev in [
             started,
-            event(Id::ConfiguredLabel(ConfiguredLabelId { label: "//:broken".into(), ..Default::default() }), aborted()),
+            event(
+                Id::ConfiguredLabel(ConfiguredLabelId {
+                    label: "//:broken".into(),
+                    ..Default::default()
+                }),
+                aborted(),
+            ),
             configured("//:broken"),
             configured("//:needs_broken"),
         ] {
@@ -1142,16 +1225,22 @@ mod tests {
 
     #[test]
     fn only_failure_aborts_count_as_failed_targets() {
+        use crate::build_event_stream::aborted::AbortReason;
         use crate::build_event_stream::build_event::Payload;
         use crate::build_event_stream::build_event_id::{Id, TargetCompletedId};
-        use crate::build_event_stream::aborted::AbortReason;
         use crate::build_event_stream::{Aborted, BuildEvent, BuildEventId};
 
         let aborted = |label: &str, reason: AbortReason| BuildEvent {
             id: Some(BuildEventId {
-                id: Some(Id::TargetCompleted(TargetCompletedId { label: label.into(), ..Default::default() })),
+                id: Some(Id::TargetCompleted(TargetCompletedId {
+                    label: label.into(),
+                    ..Default::default()
+                })),
             }),
-            payload: Some(Payload::Aborted(Aborted { reason: reason as i32, ..Default::default() })),
+            payload: Some(Payload::Aborted(Aborted {
+                reason: reason as i32,
+                ..Default::default()
+            })),
             ..Default::default()
         };
 
@@ -1184,7 +1273,9 @@ mod tests {
         let test_a_secs = 1_700_000_010i64;
         let test_b_secs = 1_700_000_020i64;
         let started = BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::Started(Default::default())) }),
+            id: Some(BuildEventId {
+                id: Some(Id::Started(Default::default())),
+            }),
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "u".into(),
                 command: "build".into(),
@@ -1197,7 +1288,9 @@ mod tests {
             ..Default::default()
         };
         let progress = |stderr: &str, stdout: &str| BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::Progress(ProgressId::default())) }),
+            id: Some(BuildEventId {
+                id: Some(Id::Progress(ProgressId::default())),
+            }),
             payload: Some(Payload::Progress(Progress {
                 stderr: stderr.into(),
                 stdout: stdout.into(),
@@ -1235,13 +1328,19 @@ mod tests {
             .unwrap();
         router
             .route_build_event(
-                &progress("", "==================== Test output for //:a:\nfailure in a\n"),
+                &progress(
+                    "",
+                    "==================== Test output for //:a:\nfailure in a\n",
+                ),
                 Some(test_a_secs * 1_000_000_000),
             )
             .unwrap();
         router
             .route_build_event(
-                &progress("", "==================== Test output for //:b:\nfailure in b\n"),
+                &progress(
+                    "",
+                    "==================== Test output for //:b:\nfailure in b\n",
+                ),
                 Some(test_b_secs * 1_000_000_000),
             )
             .unwrap();
@@ -1261,13 +1360,14 @@ mod tests {
 
         let before = std::time::SystemTime::now();
         let (all_sink, all_logs) = Sink::memory_logs();
-        let all_mapper =
-            OtelMapper::new(Tracer::new(Sink::default()), Some(Logger::new(all_sink)));
+        let all_mapper = OtelMapper::new(Tracer::new(Sink::default()), Some(Logger::new(all_sink)));
         let mut all_router = super::EventRouter::new()
             .with_mapper(all_mapper)
             .with_log_mode(LogMode::All);
         let untimed_started = BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::Started(Default::default())) }),
+            id: Some(BuildEventId {
+                id: Some(Id::Started(Default::default())),
+            }),
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "u2".into(),
                 command: "build".into(),
@@ -1275,13 +1375,23 @@ mod tests {
             })),
             ..Default::default()
         };
-        all_router.route_build_event(&untimed_started, None).unwrap();
-        all_router.route_build_event(&progress("untimed ", ""), None).unwrap();
         all_router
-            .route_build_event(&progress("line\n", ""), Some(split_start_secs * 1_000_000_000))
+            .route_build_event(&untimed_started, None)
             .unwrap();
         all_router
-            .route_build_event(&progress("split ", ""), Some(split_start_secs * 1_000_000_000))
+            .route_build_event(&progress("untimed ", ""), None)
+            .unwrap();
+        all_router
+            .route_build_event(
+                &progress("line\n", ""),
+                Some(split_start_secs * 1_000_000_000),
+            )
+            .unwrap();
+        all_router
+            .route_build_event(
+                &progress("split ", ""),
+                Some(split_start_secs * 1_000_000_000),
+            )
             .unwrap();
         all_router
             .route_build_event(
@@ -1294,14 +1404,23 @@ mod tests {
         let all = all_logs.lock().unwrap();
         assert_eq!(all.len(), 3, "{all:?}");
         assert_eq!(all[0].body, "untimed line");
-        assert!(all[0].timestamp >= before, "untimed opening line keeps wall-clock fallback");
+        assert!(
+            all[0].timestamp >= before,
+            "untimed opening line keeps wall-clock fallback"
+        );
         assert_eq!(
             (all[1].body.as_str(), all[1].timestamp),
-            ("split done", UNIX_EPOCH + Duration::from_secs(split_start_secs as u64)),
+            (
+                "split done",
+                UNIX_EPOCH + Duration::from_secs(split_start_secs as u64)
+            ),
         );
         assert_eq!(
             (all[2].body.as_str(), all[2].timestamp),
-            ("fresh line", UNIX_EPOCH + Duration::from_secs(split_end_secs as u64)),
+            (
+                "fresh line",
+                UNIX_EPOCH + Duration::from_secs(split_end_secs as u64)
+            ),
         );
     }
 

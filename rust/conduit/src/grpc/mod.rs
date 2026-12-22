@@ -5,4 +5,4 @@
 
 pub mod server;
 
-pub use server::{run_server, DEFAULT_MAX_SESSIONS};
+pub use server::{DEFAULT_MAX_SESSIONS, run_server};

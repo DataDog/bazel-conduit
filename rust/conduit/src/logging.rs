@@ -62,7 +62,10 @@ impl LogCapture {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish();
-        Self { buffer, _guard: tracing::subscriber::set_default(subscriber) }
+        Self {
+            buffer,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
     }
 
     pub(crate) fn output(&self) -> String {
@@ -72,8 +75,14 @@ impl LogCapture {
     /// Asserts `FORGED` was logged, escaped, without forging a record.
     pub(crate) fn assert_escaped(&self) {
         let logs = self.output();
-        assert!(logs.contains("x\\nFORGED"), "expected escaped input in:\n{logs}");
-        assert!(!logs.lines().any(|l| l.starts_with("FORGED")), "forged log line:\n{logs}");
+        assert!(
+            logs.contains("x\\nFORGED"),
+            "expected escaped input in:\n{logs}"
+        );
+        assert!(
+            !logs.lines().any(|l| l.starts_with("FORGED")),
+            "forged log line:\n{logs}"
+        );
     }
 }
 
@@ -83,7 +92,10 @@ mod tests {
 
     #[test]
     fn escapes_log_forging_characters() {
-        assert_eq!(safe("label\nforged\r\x1b[31m"), "label\\nforged\\r\\u{1b}[31m");
+        assert_eq!(
+            safe("label\nforged\r\x1b[31m"),
+            "label\\nforged\\r\\u{1b}[31m"
+        );
     }
 
     #[test]

@@ -1,14 +1,14 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
-use crate::otel::span::{KeyValue, SpanKind, Status};
 use crate::logging::safe;
+use crate::otel::span::{KeyValue, SpanKind, Status};
 
 use tracing::{debug, warn};
 
 use super::super::attributes::*;
-use super::{build_test_attrs, build_test_span_name, test_status};
 use super::{OtelMapper, TestResultEvent};
+use super::{build_test_attrs, build_test_span_name, test_status};
 
 impl OtelMapper {
     /// Fetch -> root counters only: BEP `Fetch` carries no timing, so a span
@@ -35,14 +35,17 @@ impl OtelMapper {
                 (ev.start_time_nanos.or(now), now)
             }
         };
-        self.deferred_tests.entry(ev.label.to_string()).or_default().push(DeferredTest {
-            label: ev.label.to_string(),
-            name: build_test_span_name(ev),
-            attrs: build_test_attrs(ev),
-            status: test_status(ev),
-            start_nanos,
-            end_nanos,
-        });
+        self.deferred_tests
+            .entry(ev.label.to_string())
+            .or_default()
+            .push(DeferredTest {
+                label: ev.label.to_string(),
+                name: build_test_span_name(ev),
+                attrs: build_test_attrs(ev),
+                status: test_status(ev),
+                start_nanos,
+                end_nanos,
+            });
     }
 
     /// Emit `label`'s deferred tests and summary while its open span can
@@ -128,14 +131,19 @@ impl OtelMapper {
             self.apply_test_summary(label, attrs);
         } else {
             // Opening the target now would start it before its deferred tests.
-            self.pending_test_summaries.entry(label.to_string()).or_default().extend(attrs);
+            self.pending_test_summaries
+                .entry(label.to_string())
+                .or_default()
+                .extend(attrs);
         }
     }
 
     /// Summaries held for targets that only open once deferred children are
     /// emitted at [`OtelMapper::finish`].
     pub(super) fn apply_pending_test_summaries(&mut self) {
-        let mut pending: Vec<_> = std::mem::take(&mut self.pending_test_summaries).into_iter().collect();
+        let mut pending: Vec<_> = std::mem::take(&mut self.pending_test_summaries)
+            .into_iter()
+            .collect();
         pending.sort_by(|a, b| a.0.cmp(&b.0));
         for (label, attrs) in pending {
             self.apply_test_summary(&label, attrs);

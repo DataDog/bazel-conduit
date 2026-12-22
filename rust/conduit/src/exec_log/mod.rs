@@ -18,10 +18,11 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-
-use crate::otel::attributes::*;
-use crate::otel::mapper::{ActionSpanInfo, ActionSpanKey, clamp_time_range, truncate_to_byte_limit};
 use crate::otel::Redactor;
+use crate::otel::attributes::*;
+use crate::otel::mapper::{
+    ActionSpanInfo, ActionSpanKey, clamp_time_range, truncate_to_byte_limit,
+};
 use spawn_proto::tools::protos::SpawnExec;
 
 pub mod compact;
@@ -211,10 +212,7 @@ fn duration_to_ms_raw(seconds: i64, nanos: i32) -> i64 {
 /// summary mirror of [`build_spawn_attributes`]: the fields engineers reach
 /// for first when triaging a slow action (which runner ran it, was it a
 /// cache hit, where did the time go).
-pub(crate) fn apply_spawn_attrs_to_action(
-    span: &mut Span,
-    s: &SpawnExec,
-) {
+pub(crate) fn apply_spawn_attrs_to_action(span: &mut Span, s: &SpawnExec) {
     if !s.runner.is_empty() {
         span.set_attribute(KeyValue::new(BAZEL_ACTION_SPAWN_RUNNER, s.runner.clone()));
     }

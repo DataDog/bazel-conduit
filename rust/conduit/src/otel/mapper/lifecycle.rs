@@ -101,7 +101,10 @@ impl OtelMapper {
                             name.to_string(),
                         ));
                     }
-                    let root = self.workspace_root.as_deref().unwrap_or(std::path::Path::new(""));
+                    let root = self
+                        .workspace_root
+                        .as_deref()
+                        .unwrap_or(std::path::Path::new(""));
                     warn!(
                         workspace = %safe(v),
                         root = %safe(&root.display().to_string()),
@@ -167,7 +170,10 @@ impl OtelMapper {
         let candidate = if path.is_absolute() {
             path
         } else {
-            let Some(base) = self.working_directory.as_ref().or(self.workspace_directory.as_ref())
+            let Some(base) = self
+                .working_directory
+                .as_ref()
+                .or(self.workspace_directory.as_ref())
             else {
                 warn!(
                     path = %safe(&path.display().to_string()),

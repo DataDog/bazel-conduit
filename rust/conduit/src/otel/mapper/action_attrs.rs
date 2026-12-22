@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::super::attributes::*;
-use super::{shorten_label, truncate_to_byte_limit, ActionCompletedEvent, Redactor, COMMAND_LINE_CAP_BYTES};
+use super::{
+    ActionCompletedEvent, COMMAND_LINE_CAP_BYTES, Redactor, shorten_label, truncate_to_byte_limit,
+};
 
 pub(super) fn build_action_span_name(ev: &ActionCompletedEvent) -> String {
     match (ev.label.as_deref(), ev.mnemonic.as_deref()) {
@@ -71,9 +73,11 @@ pub(super) fn build_action_attrs(
         attrs.push(KeyValue::new(BAZEL_ACTION_COMMAND_LINE, capped));
     }
     if let Some(v) = ev.stderr_path.as_deref() {
-        attrs.push(KeyValue::new(BAZEL_ACTION_STDERR, super::strip_url_credentials(v)));
+        attrs.push(KeyValue::new(
+            BAZEL_ACTION_STDERR,
+            super::strip_url_credentials(v),
+        ));
     }
 
     attrs
 }
-

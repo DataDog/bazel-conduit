@@ -141,7 +141,6 @@ pub const BAZEL_METRICS_ACTION_CACHE_MISSES: &str = "bazel.metrics.action_cache_
 pub const BAZEL_METRICS_BYTES_SENT: &str = "bazel.metrics.bytes_sent";
 pub const BAZEL_METRICS_BYTES_RECV: &str = "bazel.metrics.bytes_recv";
 
-
 // Test extended
 pub const BAZEL_TEST_RUN_COUNT: &str = "bazel.test.run_count";
 pub const BAZEL_TEST_ATTEMPT_COUNT: &str = "bazel.test.attempt_count";
@@ -183,7 +182,10 @@ mod tests {
 
     #[test]
     fn shorten_label_external_repo() {
-        assert_eq!(shorten_label("@rules_rust//rust:defs.bzl"), "//rust:defs.bzl");
+        assert_eq!(
+            shorten_label("@rules_rust//rust:defs.bzl"),
+            "//rust:defs.bzl"
+        );
     }
 
     #[test]
