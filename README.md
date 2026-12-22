@@ -40,8 +40,8 @@ Traces use `service.name=bazel`.
 
 ### From release archives
 
-GitHub Releases for this repository (with pre-releases for hyphenated versions such as
-`-rcN`) attach pre-built Linux archives:
+Once published, GitHub Releases for this repository (with pre-releases for hyphenated
+versions such as `-rcN`) attach pre-built Linux archives:
 
 - `conduit-<version>-linux-x86_64.tar.gz` (requires glibc ≥ 2.28)
 - `conduit-<version>-linux-arm64.tar.gz` (requires glibc ≥ 2.28)
@@ -63,8 +63,16 @@ awk -v f="$ARCHIVE" '$2 == f { print }' SHA256SUMS | sha256sum -c - \
   && "./conduit-${VERSION}-linux-x86_64/conduit" --version
 ```
 
-(`SHA256SUMS` is attested with the same provenance and can also be verified with
-`gh attestation verify SHA256SUMS -R DataDog/bazel-conduit`.)
+The default SLSA provenance attestation identifies the `main` commit that dispatched the
+release workflow. A separate attestation records the version-stamped `releaseCommit` and can
+be verified with:
+
+```bash
+gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
+  --predicate-type https://github.com/DataDog/bazel-conduit/attestations/release-source/v1
+```
+
+(`SHA256SUMS` carries both attestations and can be verified the same way.)
 
 ### From source
 
@@ -132,14 +140,17 @@ BEP reports only failed ones. `nowait_for_upload_complete` keeps builds from wai
 
 - **No auth or TLS.** Keep port 8080 reachable only from build machines (node-local
   `hostPort`, network policy, or firewall). Conduit warns when bound to a non-loopback address.
-- **Concurrent builds are isolated.** Each BES stream gets its own trace; streams from many
-  builds can share one conduit.
-- **Shutdown.** On SIGTERM `serve` stops accepting streams (new sessions and live-session
-  resumes are refused with gRPC `UNAVAILABLE`), finalizes in-flight traces (up to 3 s), then
-  flushes the exporter, checking for export progress in 5 s windows and stopping if no records
-  export for 5 s or after a 10 s overall flush deadline (this 10 s cap applies to `serve`
-  only). Traces of builds still running are ended as errors ("conduit shut down before the
-  build finished").
+- **Concurrent builds are isolated.** Each BES invocation gets its own routing worker and
+  trace (a resumed stream reuses the live invocation's worker and trace); many builds can
+  share one conduit.
+- **Shutdown.** On SIGTERM `serve` stops the listener (new sessions and live-session resumes
+  that reach admission after shutdown starts are refused with gRPC `UNAVAILABLE`, while
+  clients connecting after the listener closes see a transport failure), finalizes in-flight
+  traces within a 3 s drain budget, then flushes the exporter, checking for export progress in
+  5 s windows and stopping if no records export for 5 s or after a 10 s overall flush deadline
+  (this 10 s cap applies to `serve` only). Running builds finalized within the 3 s drain
+  budget have their traces ended as errors ("conduit shut down before the build finished"); if
+  the drain times out, those traces may be incomplete.
 - **Drops are counted, never blocking.** The exporter queues up to 65,536 records (finalization
   spills into an unbounded overflow queue) and flushes whenever a batch fills (default 512
   records; configurable for OTLP gRPC via `--otlp-max-export-batch-size`, while `stdout` always
@@ -184,9 +195,10 @@ A BEP file carries no BES event times, so untimed events are placed on the build
 `replay` waits for queued telemetry while the exporter makes progress. It checks progress
 every 5 seconds and stops waiting after a window with no successful exports. The 10-second
 shutdown deadline applies only to `serve`. If the exporter drops any spans or log records,
-`replay` reports the counts on stderr and exits with a nonzero status (when both reading the
-BEP file and exporting fail, the BEP read error takes precedence). A failed Bazel build can
-still be replayed successfully.
+`replay` exits with a nonzero status and reports the counts on stderr when reading the BEP
+file succeeded; when both reading the BEP file and exporting fail, the BEP read error takes
+precedence (drop counts are still logged in the `info`-level exporter summary). A failed
+Bazel build can still be replayed successfully.
 
 ## CLI flags
 
@@ -462,7 +474,7 @@ cargo deny --manifest-path rust/conduit/Cargo.toml check
 | Path | Contents |
 |------|----------|
 | `rust/conduit/src/bep/` | BEP replay and the event router |
-| `rust/conduit/src/grpc/` | BES gRPC server, one routing worker per stream |
+| `rust/conduit/src/grpc/` | BES gRPC server, one routing worker per invocation |
 | `rust/conduit/src/otel/` | Mapper (BEP to spans and logs), span model, OTLP exporter, attributes, redaction |
 | `rust/conduit/src/exec_log/` | Compact exec-log decoder and live tailer |
 | `rust/conduit/src/state/` | Trace profile and policy |
