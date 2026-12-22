@@ -348,7 +348,7 @@ async fn handle_event_stream<S>(
                     DecodedEvent::Event(event, time) => {
                         if attached
                             .tx
-                            .send((ordered.sequence_number, *event, time))
+                            .send((ordered.sequence_number, event, time))
                             .await
                             .is_err()
                         {
@@ -446,8 +446,10 @@ const CONCURRENCY_LIMIT_PER_CONNECTION: usize = 32;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+// Hot path: boxing Event would heap-allocate on every live BEP event only to immediately unbox on channel send.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DecodedEvent<'a> {
-    Event(Box<crate::build_event_stream::BuildEvent>, Option<i64>),
+    Event(crate::build_event_stream::BuildEvent, Option<i64>),
     Ignored,
     Malformed {
         type_url: &'a str,
@@ -493,7 +495,7 @@ pub(crate) fn decode_bep_event_from_request(
             }
             use prost::Message;
             match crate::build_event_stream::BuildEvent::decode(any.value.as_ref()) {
-                Ok(build_event) => DecodedEvent::Event(Box::new(build_event), event_time_nanos),
+                Ok(build_event) => DecodedEvent::Event(build_event, event_time_nanos),
                 Err(error) => {
                     debug!(
                         type_url = %safe(&any.type_url),
