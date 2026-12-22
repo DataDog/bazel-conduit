@@ -40,29 +40,29 @@ impl OtelMapper {
             seq: self.action_seq,
             event: ev,
         }));
-        if self.action_budget.len() > self.trace_policy.max_action_spans() {
-            if let Some(Reverse(dropped)) = self.action_budget.pop() {
-                self.suppressed_actions = self.suppressed_actions.saturating_add(1);
-                if self.compact_streaming_active {
-                    let key = dropped.event.key();
-                    let still_budgeted = match self.budget_keys.get_mut(&key) {
-                        Some(count) if *count > 1 => {
-                            *count -= 1;
-                            true
-                        }
-                        Some(_) => {
-                            self.budget_keys.remove(&key);
-                            false
-                        }
-                        None => false,
-                    };
-                    if !still_budgeted {
-                        let dropped_spawns = self.drop_pending_spawns_for_evicted_action(&key);
-                        self.suppressed_spawns = self
-                            .suppressed_spawns
-                            .saturating_add(dropped_spawns.len() as u64);
-                        self.budget_dropped.insert(key);
+        if self.action_budget.len() > self.trace_policy.max_action_spans()
+            && let Some(Reverse(dropped)) = self.action_budget.pop()
+        {
+            self.suppressed_actions = self.suppressed_actions.saturating_add(1);
+            if self.compact_streaming_active {
+                let key = dropped.event.key();
+                let still_budgeted = match self.budget_keys.get_mut(&key) {
+                    Some(count) if *count > 1 => {
+                        *count -= 1;
+                        true
                     }
+                    Some(_) => {
+                        self.budget_keys.remove(&key);
+                        false
+                    }
+                    None => false,
+                };
+                if !still_budgeted {
+                    let dropped_spawns = self.drop_pending_spawns_for_evicted_action(&key);
+                    self.suppressed_spawns = self
+                        .suppressed_spawns
+                        .saturating_add(dropped_spawns.len() as u64);
+                    self.budget_dropped.insert(key);
                 }
             }
         }
@@ -109,12 +109,10 @@ impl OtelMapper {
     /// the moment Bazel reported it. Before Bazel 10 `cached` is unknown, and
     /// a start before the build is the only sign of a cache hit.
     fn action_time_range(&self, ev: &ActionCompletedEvent) -> (Option<i64>, Option<i64>) {
-        let cached = ev.cached.unwrap_or_else(|| {
-            matches!(
-                (ev.start_time_nanos, self.build_start_nanos),
-                (Some(start), Some(build_start)) if start < build_start
-            )
-        });
+        let cached = ev.cached.unwrap_or(matches!(
+            (ev.start_time_nanos, self.build_start_nanos),
+            (Some(start), Some(build_start)) if start < build_start
+        ));
         if cached {
             let at = ev.event_time_nanos.or(ev.end_time_nanos);
             (at, at)
@@ -179,7 +177,7 @@ impl OtelMapper {
             let key = ev.key();
             let target_label = label.unwrap_or_default().to_string();
             let info = ActionSpanInfo {
-                span_context: span.span_context().clone(),
+                span_context: span.span_context(),
                 start_nanos: clamped_start,
                 end_nanos: clamped_end,
             };
@@ -275,10 +273,10 @@ impl OtelMapper {
                 .get_mut(key)
                 .expect("apply_spawn_to_action called with key not in cache");
             let is_first = action.spawn_count == 0;
-            if is_first {
-                if let Some(span) = action.span.as_mut() {
-                    crate::exec_log::apply_spawn_attrs_to_action(span, &spawn);
-                }
+            if is_first
+                && let Some(span) = action.span.as_mut()
+            {
+                crate::exec_log::apply_spawn_attrs_to_action(span, &spawn);
             }
             action.spawn_count = action.spawn_count.saturating_add(1);
             (action.info.clone(), is_first)
@@ -325,13 +323,12 @@ impl OtelMapper {
             if protected(spawns) {
                 return Vec::new();
             }
-        } else if let Some(bucket_key) = self.pending_spawn_aliases.get(key) {
-            if self.budget_keys.contains_key(bucket_key)
-                || self.pending_spawns.get(bucket_key).is_some_and(|s| protected(s))
-            {
-                self.pending_spawn_aliases.remove(key);
-                return Vec::new();
-            }
+        } else if let Some(bucket_key) = self.pending_spawn_aliases.get(key)
+            && (self.budget_keys.contains_key(bucket_key)
+                || self.pending_spawns.get(bucket_key).is_some_and(|s| protected(s)))
+        {
+            self.pending_spawn_aliases.remove(key);
+            return Vec::new();
         }
         self.take_pending_spawns_for_action(key)
     }

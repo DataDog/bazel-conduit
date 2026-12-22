@@ -54,10 +54,10 @@ fn extract_exec_log(options: &[&str], mapper: Option<&mut OtelMapper>) -> Option
             if !p.is_empty() {
                 unsupported.push(("--execution_log_binary_file", p.to_string()));
             }
-        } else if let Some(p) = opt.strip_prefix(EXEC_LOG_JSON_PREFIX) {
-            if !p.is_empty() {
-                unsupported.push(("--execution_log_json_file", p.to_string()));
-            }
+        } else if let Some(p) = opt.strip_prefix(EXEC_LOG_JSON_PREFIX)
+            && !p.is_empty()
+        {
+            unsupported.push(("--execution_log_json_file", p.to_string()));
         }
     }
 
@@ -368,12 +368,12 @@ impl EventRouter {
             &args.cmd_line
         };
         let options: Vec<&str> = options.iter().map(String::as_str).collect();
-        if self.exec_log {
-            if let Some(path) = extract_exec_log(&options, self.mapper.as_mut()) {
-                self.summary.exec_log = Some(path.clone());
-                if let Some(mapper) = &mut self.mapper {
-                    mapper.on_exec_log_detected(path);
-                }
+        if self.exec_log
+            && let Some(path) = extract_exec_log(&options, self.mapper.as_mut())
+        {
+            self.summary.exec_log = Some(path.clone());
+            if let Some(mapper) = &mut self.mapper {
+                mapper.on_exec_log_detected(path);
             }
         }
 
@@ -478,19 +478,19 @@ impl EventRouter {
                             items.insert(i.key.clone(), i.value.clone());
                         }
                     }
-                    if !items.is_empty() {
-                        if let Some(mapper) = &mut self.mapper {
-                            mapper.on_workspace_status(&items);
-                        }
+                    if !items.is_empty()
+                        && let Some(mapper) = &mut self.mapper
+                    {
+                        mapper.on_workspace_status(&items);
                     }
                 }
                 Ok(())
             }
             BepId::Configuration(c) => {
-                if let Some(BepPayload::Configuration(cfg)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_configuration(&c.id, &cfg.mnemonic);
-                    }
+                if let Some(BepPayload::Configuration(cfg)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_configuration(&c.id, &cfg.mnemonic);
                 }
                 Ok(())
             }
@@ -510,18 +510,18 @@ impl EventRouter {
                 Ok(())
             }
             BepId::BuildMetrics(_) => {
-                if let Some(BepPayload::BuildMetrics(m)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_build_metrics(m);
-                    }
+                if let Some(BepPayload::BuildMetrics(m)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_build_metrics(m);
                 }
                 Ok(())
             }
             BepId::Pattern(p) => {
-                if let Some(BepPayload::Expanded(_)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_pattern(&p.pattern);
-                    }
+                if let Some(BepPayload::Expanded(_)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_pattern(&p.pattern);
                 }
                 Ok(())
             }
@@ -547,15 +547,15 @@ impl EventRouter {
                         );
                     }
                 }
-                if let Some(BepPayload::Aborted(a)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_target_skipped(
-                            &t.label,
-                            Some(a.reason().as_str_name()),
-                            Some(a.description.as_str()),
-                            event_time_nanos,
-                        );
-                    }
+                if let Some(BepPayload::Aborted(a)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_target_skipped(
+                        &t.label,
+                        Some(a.reason().as_str_name()),
+                        Some(a.description.as_str()),
+                        event_time_nanos,
+                    );
                 }
                 Ok(())
             }
@@ -640,30 +640,30 @@ impl EventRouter {
                 Ok(())
             }
             BepId::Fetch(_) => {
-                if let Some(BepPayload::Fetch(p)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_fetch(p.success);
-                    }
+                if let Some(BepPayload::Fetch(p)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_fetch(p.success);
                 }
                 Ok(())
             }
             BepId::Progress(_) => {
-                if let Some(BepPayload::Progress(pr)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_progress(
-                            Some(pr.stderr.as_str()),
-                            Some(pr.stdout.as_str()),
-                            event_time_nanos,
-                        );
-                    }
+                if let Some(BepPayload::Progress(pr)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_progress(
+                        Some(pr.stderr.as_str()),
+                        Some(pr.stdout.as_str()),
+                        event_time_nanos,
+                    );
                 }
                 Ok(())
             }
             BepId::BuildMetadata(_) => {
-                if let Some(BepPayload::BuildMetadata(bm)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_build_metadata(bm);
-                    }
+                if let Some(BepPayload::BuildMetadata(bm)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_build_metadata(bm);
                 }
                 Ok(())
             }
@@ -676,29 +676,29 @@ impl EventRouter {
             }
             BepId::UnconfiguredLabel(t) => {
                 let label = t.label.clone();
-                if let Some(BepPayload::Aborted(a)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_target_skipped(
-                            &label,
-                            Some(a.reason().as_str_name()),
-                            Some(a.description.as_str()),
-                            event_time_nanos,
-                        );
-                    }
+                if let Some(BepPayload::Aborted(a)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_target_skipped(
+                        &label,
+                        Some(a.reason().as_str_name()),
+                        Some(a.description.as_str()),
+                        event_time_nanos,
+                    );
                 }
                 Ok(())
             }
             BepId::ConfiguredLabel(t) => {
                 let label = t.label.clone();
-                if let Some(BepPayload::Aborted(a)) = &event.payload {
-                    if let Some(mapper) = &mut self.mapper {
-                        mapper.on_target_skipped(
-                            &label,
-                            Some(a.reason().as_str_name()),
-                            Some(a.description.as_str()),
-                            event_time_nanos,
-                        );
-                    }
+                if let Some(BepPayload::Aborted(a)) = &event.payload
+                    && let Some(mapper) = &mut self.mapper
+                {
+                    mapper.on_target_skipped(
+                        &label,
+                        Some(a.reason().as_str_name()),
+                        Some(a.description.as_str()),
+                        event_time_nanos,
+                    );
                 }
                 Ok(())
             }
@@ -1201,7 +1201,6 @@ mod tests {
             payload: Some(Payload::Progress(Progress {
                 stderr: stderr.into(),
                 stdout: stdout.into(),
-                ..Default::default()
             })),
             ..Default::default()
         };

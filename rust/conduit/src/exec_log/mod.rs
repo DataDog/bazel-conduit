@@ -160,10 +160,10 @@ fn spawn_operation_name(s: &SpawnExec) -> String {
 /// Derive a short human-readable identifier for the spawn.
 /// For compiles: the source file basename. For archives/links: the output name.
 fn derive_short_identifier(s: &SpawnExec) -> Option<String> {
-    if s.mnemonic.contains("Compile") || s.mnemonic.contains("compile") {
-        if let Some(source) = find_source_in_command(s) {
-            return Some(short_path(&source));
-        }
+    if (s.mnemonic.contains("Compile") || s.mnemonic.contains("compile"))
+        && let Some(source) = find_source_in_command(s)
+    {
+        return Some(short_path(&source));
     }
 
     let primary = s
@@ -171,17 +171,17 @@ fn derive_short_identifier(s: &SpawnExec) -> Option<String> {
         .first()
         .map(String::as_str)
         .or_else(|| s.actual_outputs.first().map(|f| f.path.as_str()));
-    primary.map(|p| short_path(p))
+    primary.map(short_path)
 }
 
 /// Find the source file being compiled from command_args (looks for `-c <file>`).
 fn find_source_in_command(s: &SpawnExec) -> Option<String> {
     let args = &s.command_args;
     for (i, arg) in args.iter().enumerate() {
-        if arg == "-c" {
-            if let Some(next) = args.get(i + 1) {
-                return Some(next.clone());
-            }
+        if arg == "-c"
+            && let Some(next) = args.get(i + 1)
+        {
+            return Some(next.clone());
         }
     }
     None
@@ -223,10 +223,10 @@ pub(crate) fn apply_spawn_attrs_to_action(
         BAZEL_ACTION_SPAWN_REMOTE_CACHEABLE,
         s.remote_cacheable,
     ));
-    if let Some(d) = s.digest.as_ref() {
-        if !d.hash.is_empty() {
-            span.set_attribute(KeyValue::new(BAZEL_ACTION_SPAWN_DIGEST, d.hash.clone()));
-        }
+    if let Some(d) = s.digest.as_ref()
+        && !d.hash.is_empty()
+    {
+        span.set_attribute(KeyValue::new(BAZEL_ACTION_SPAWN_DIGEST, d.hash.clone()));
     }
     if let Some(m) = s.metrics.as_ref() {
         for (key, dur) in [
@@ -261,7 +261,7 @@ pub(crate) fn emit_spawn_span(
     s: &SpawnExec,
     redactor: &Redactor,
 ) {
-    let parent_ctx = Context::new().with_remote_span_context(parent_info.span_context.clone());
+    let parent_ctx = Context::new().with_remote_span_context(parent_info.span_context);
     let name = spawn_operation_name(s);
 
     let attrs = build_spawn_attributes(s, redactor);
@@ -329,7 +329,7 @@ fn build_spawn_attributes(s: &SpawnExec, redactor: &Redactor) -> Vec<KeyValue> {
             attrs.push(KeyValue::new(BAZEL_SPAWN_INPUT_BYTES, m.input_bytes));
         }
         if m.input_files != 0 {
-            attrs.push(KeyValue::new(BAZEL_SPAWN_INPUT_FILES, m.input_files as i64));
+            attrs.push(KeyValue::new(BAZEL_SPAWN_INPUT_FILES, m.input_files));
         }
 
         if let Some(ref d) = m.execution_wall_time {

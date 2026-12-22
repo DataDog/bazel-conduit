@@ -436,10 +436,10 @@ fn strip_token_quotes(token: &str) -> (Option<char>, &str, Option<char>) {
         return (None, token, None);
     };
     let rest = &token[1..];
-    if scan_quote_state(None, token).is_none() {
-        if let Some(inner) = rest.strip_suffix(q) {
-            return (Some(q), inner, Some(q));
-        }
+    if scan_quote_state(None, token).is_none()
+        && let Some(inner) = rest.strip_suffix(q)
+    {
+        return (Some(q), inner, Some(q));
     }
     (Some(q), rest, None)
 }

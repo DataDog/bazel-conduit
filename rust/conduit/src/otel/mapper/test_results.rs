@@ -74,15 +74,19 @@ impl OtelMapper {
         let end_nanos = end_nanos.max(start_nanos);
         self.record_target_child_end(label, end_nanos);
 
-        self.build_and_end_child_span(
+        let mut span = self.build_child_span(
             &parent,
             test.name,
             SpanKind::Internal,
             test.attrs,
-            test.status,
             start_nanos,
-            end_nanos,
         );
+        span.set_status(test.status);
+        if let Some(nanos) = end_nanos {
+            span.end_with_timestamp(super::nanos_to_system_time(nanos));
+        } else {
+            span.end();
+        }
 
         debug!(label = %safe(label), "Created test result span");
     }

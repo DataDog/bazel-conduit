@@ -161,13 +161,13 @@ pub const BAZEL_TEST_HOSTNAME: &str = "bazel.test.hostname";
 ///
 /// Full label remains available on spans via attributes (e.g. `bazel.target.label`).
 pub fn shorten_label(label: &str) -> &str {
-    if label.starts_with("@@") {
-        return &label[2..];
+    if let Some(stripped) = label.strip_prefix("@@") {
+        return stripped;
     }
-    if label.starts_with('@') {
-        if let Some(idx) = label.find("//") {
-            return &label[idx..];
-        }
+    if label.starts_with('@')
+        && let Some(idx) = label.find("//")
+    {
+        return &label[idx..];
     }
     label
 }

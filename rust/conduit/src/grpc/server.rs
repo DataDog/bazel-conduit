@@ -104,16 +104,16 @@ impl Sessions {
             return Err(Status::unavailable("conduit is shutting down"));
         }
         live.retain(|_, s| s.tx.strong_count() > 0);
-        if let Some(s) = key.as_ref().and_then(|k| live.get(k)) {
-            if let Some(tx) = s.tx.upgrade() {
-                info!(?key, "Resuming BES stream for live invocation");
-                s.resumed.send_modify(|n| *n += 1);
-                return Ok(AttachedSession {
-                    tx,
-                    resumed: s.resumed.subscribe(),
-                    malformed: Arc::clone(&s.malformed),
-                });
-            }
+        if let Some(s) = key.as_ref().and_then(|k| live.get(k))
+            && let Some(tx) = s.tx.upgrade()
+        {
+            info!(?key, "Resuming BES stream for live invocation");
+            s.resumed.send_modify(|n| *n += 1);
+            return Ok(AttachedSession {
+                tx,
+                resumed: s.resumed.subscribe(),
+                malformed: Arc::clone(&s.malformed),
+            });
         }
         drop(stopped);
         let mut workers = lock_or_recover(&self.workers);
@@ -256,26 +256,25 @@ impl PublishBuildEvent for BesServer {
             "Received lifecycle event"
         );
 
-        if let Some(ordered) = &req.build_event {
-            if let Some(bes_event) = &ordered.event {
-                if let Some(event) = &bes_event.event {
-                    match event {
-                        BesEvent::InvocationAttemptStarted(s) => {
-                            info!(attempt = s.attempt_number, "Invocation attempt started");
-                        }
-                        BesEvent::InvocationAttemptFinished(_) => {
-                            info!("Invocation attempt finished");
-                        }
-                        BesEvent::BuildEnqueued(_) => {
-                            info!("Build enqueued");
-                        }
-                        BesEvent::BuildFinished(_) => {
-                            info!("Build finished (lifecycle)");
-                        }
-                        _ => {
-                            debug!("Other lifecycle event");
-                        }
-                    }
+        if let Some(ordered) = &req.build_event
+            && let Some(bes_event) = &ordered.event
+            && let Some(event) = &bes_event.event
+        {
+            match event {
+                BesEvent::InvocationAttemptStarted(s) => {
+                    info!(attempt = s.attempt_number, "Invocation attempt started");
+                }
+                BesEvent::InvocationAttemptFinished(_) => {
+                    info!("Invocation attempt finished");
+                }
+                BesEvent::BuildEnqueued(_) => {
+                    info!("Build enqueued");
+                }
+                BesEvent::BuildFinished(_) => {
+                    info!("Build finished (lifecycle)");
+                }
+                _ => {
+                    debug!("Other lifecycle event");
                 }
             }
         }
@@ -348,7 +347,7 @@ async fn handle_event_stream<S>(
                 // Enqueue before ACK: an ACKed event must reach the trace.
                 match decode_bep_event_from_request(&req) {
                     DecodedEvent::Event(event, time) => {
-                        if attached.tx.send((ordered.sequence_number, event, time)).await.is_err() {
+                        if attached.tx.send((ordered.sequence_number, *event, time)).await.is_err() {
                             warn!("Routing worker channel closed");
                             let status = Status::unavailable("conduit is shutting down");
                             let _ = ack_tx.send(Err(status)).await;
@@ -444,7 +443,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) enum DecodedEvent<'a> {
-    Event(crate::build_event_stream::BuildEvent, Option<i64>),
+    Event(Box<crate::build_event_stream::BuildEvent>, Option<i64>),
     Ignored,
     Malformed {
         type_url: &'a str,
@@ -491,7 +490,7 @@ pub(crate) fn decode_bep_event_from_request(
             }
             use prost::Message;
             match crate::build_event_stream::BuildEvent::decode(any.value.as_ref()) {
-                Ok(build_event) => DecodedEvent::Event(build_event, event_time_nanos),
+                Ok(build_event) => DecodedEvent::Event(Box::new(build_event), event_time_nanos),
                 Err(error) => {
                     debug!(
                         type_url = %safe(&any.type_url),

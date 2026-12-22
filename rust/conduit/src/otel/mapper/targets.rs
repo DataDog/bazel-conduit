@@ -393,10 +393,10 @@ impl OtelMapper {
         if failed {
             attrs.push(KeyValue::new(BAZEL_TARGET_SUCCESS, false));
         }
-        if let Some(configured) = &configured {
-            if let Some(k) = &configured.kind {
-                attrs.push(KeyValue::new(BAZEL_TARGET_KIND, k.clone()));
-            }
+        if let Some(configured) = &configured
+            && let Some(k) = &configured.kind
+        {
+            attrs.push(KeyValue::new(BAZEL_TARGET_KIND, k.clone()));
         }
         if let Some(r) = reason {
             attrs.push(KeyValue::new(BAZEL_TARGET_ABORT_REASON, r.to_string()));

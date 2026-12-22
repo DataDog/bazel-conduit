@@ -25,7 +25,7 @@ pub fn safe(value: &str) -> String {
         }
     }
     if truncated {
-        output.push_str("…");
+        output.push('…');
     }
     output
 }

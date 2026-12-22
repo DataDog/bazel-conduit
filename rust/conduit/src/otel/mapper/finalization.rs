@@ -102,9 +102,7 @@ fn finish_tailer_drain(
 /// `None` when no tailer ran, otherwise its outcome (`Err` carries the
 /// worker error).
 pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<(), String>> {
-    let Some(mut state) = mapper.exec_log_state.take() else {
-        return None;
-    };
+    let mut state = mapper.exec_log_state.take()?;
     state.handle.shutdown();
     let start = std::time::Instant::now();
     let hard_deadline = start + tailer_drain_max_timeout(mapper.shut_down);
@@ -168,9 +166,7 @@ pub(super) async fn drain_and_stop_tailer_async(
     mapper: &mut OtelMapper,
     mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Option<Result<(), String>> {
-    let Some(mut state) = mapper.exec_log_state.take() else {
-        return None;
-    };
+    let mut state = mapper.exec_log_state.take()?;
     state.handle.shutdown();
 
     let start = tokio::time::Instant::now();
@@ -432,7 +428,7 @@ fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spa
     }
 
     let mut span = mapper.build_child_span(&parent, span_name, SpanKind::Internal, attrs, clamped_start);
-    let span_context = span.span_context().clone();
+    let span_context = span.span_context();
     if let Some(first) = spawns.first() {
         crate::exec_log::apply_spawn_attrs_to_action(&mut span, first);
     }

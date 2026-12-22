@@ -670,28 +670,6 @@ impl OtelMapper {
         self.tracer.build_with_context(builder, parent)
     }
 
-    /// Build a child span, set its status, and end it. Returns the finished
-    /// span's `SpanContext` for cache/linking purposes.
-    fn build_and_end_child_span(
-        &self,
-        parent: &Context,
-        name: String,
-        kind: SpanKind,
-        attrs: Vec<KeyValue>,
-        status: Status,
-        start_time: Option<i64>,
-        end_time: Option<i64>,
-    ) -> SpanContext {
-        let mut span = self.build_child_span(parent, name, kind, attrs, start_time);
-        let span_cx = span.span_context().clone();
-        span.set_status(status);
-        if let Some(nanos) = end_time {
-            span.end_with_timestamp(nanos_to_system_time(nanos));
-        } else {
-            span.end();
-        }
-        span_cx
-    }
 
     /// Lazily create a group span (e.g. "skipped targets") under the root
     /// span. Returns the existing context if already created.

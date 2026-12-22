@@ -230,14 +230,13 @@ pub fn spawn_with_defaults(path: PathBuf) -> TailerHandle {
 }
 
 fn default_trusted_root(path: &Path) -> PathBuf {
-    let root = if path.is_absolute() {
+    if path.is_absolute() {
         path.parent()
             .and_then(|parent| parent.canonicalize().ok())
             .unwrap_or_else(|| PathBuf::from("."))
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    };
-    root
+    }
 }
 
 fn run(
@@ -263,11 +262,11 @@ fn run(
         reader.read_exact(&mut buf)?;
         let entry = ExecLogEntry::decode(buf.as_slice())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if let Some(spawn) = state.ingest(entry)? {
-            if tx.blocking_send(spawn).is_err() {
-                // Receiver dropped: mapper is gone. Exit quietly.
-                return Ok(());
-            }
+        if let Some(spawn) = state.ingest(entry)?
+            && tx.blocking_send(spawn).is_err()
+        {
+            // Receiver dropped: mapper is gone. Exit quietly.
+            return Ok(());
         }
     }
     Ok(())

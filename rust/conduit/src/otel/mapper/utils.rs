@@ -91,14 +91,15 @@ pub fn clamp_time_range(
     bound_start: Option<i64>,
     bound_end: Option<i64>,
 ) -> (Option<i64>, Option<i64>) {
-    if let (Some(s), Some(e), Some(bs)) = (start, end, bound_start) {
-        if s < bs && e <= bs {
-            let shifted_end = bs.saturating_add(e.saturating_sub(s).max(0));
-            return (
-                Some(bs),
-                Some(bound_end.map_or(shifted_end, |be| shifted_end.min(be)).max(bs)),
-            );
-        }
+    if let (Some(s), Some(e), Some(bs)) = (start, end, bound_start)
+        && s < bs
+        && e <= bs
+    {
+        let shifted_end = bs.saturating_add(e.saturating_sub(s).max(0));
+        return (
+            Some(bs),
+            Some(bound_end.map_or(shifted_end, |be| shifted_end.min(be)).max(bs)),
+        );
     }
     let clamped_start = match (start, bound_start) {
         (Some(s), Some(bs)) => Some(s.max(bs)),
@@ -350,10 +351,10 @@ fn origin_url(common_dir: &Path, trusted_root: &Path) -> Option<String> {
     for line in config.lines().map(str::trim) {
         if line.starts_with('[') {
             in_origin = line == r#"[remote "origin"]"#;
-        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_origin) {
-            if key.trim() == "url" {
-                return Some(value.trim().to_string());
-            }
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_origin)
+            && key.trim() == "url"
+        {
+            return Some(value.trim().to_string());
         }
     }
     None

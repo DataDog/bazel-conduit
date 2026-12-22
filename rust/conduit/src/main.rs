@@ -273,7 +273,7 @@ async fn main() -> anyhow::Result<()> {
             let mut router = make_router();
             let replayed = File::open(&file)
                 .map_err(anyhow::Error::from)
-                .and_then(|f| Ok(replay(f, &mut router)?));
+                .and_then(|f| replay(f, &mut router));
             router.drain_exec_log().await;
             router.finish();
             // Flush even a partial replay, preserving the original read error.

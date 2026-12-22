@@ -1604,7 +1604,7 @@ fn find_span(spans: &[SpanData], pred: impl Fn(&SpanData) -> bool) -> Option<Spa
 }
 
 /// Read a single attribute (returns the rendered display string).
-fn attr_value<'a>(span: &'a SpanData, key: &str) -> Option<String> {
+fn attr_value(span: &SpanData, key: &str) -> Option<String> {
     span.attributes
         .iter()
         .find(|kv| kv.key == key)
