@@ -188,14 +188,27 @@ impl Exporter {
     /// for [`SHUTDOWN_IDLE_TIMEOUT`] or total elapsed time reaches
     /// [`SHUTDOWN_MAX_DURATION`]. Later records are dropped.
     pub async fn shutdown(self) -> ExportCounts {
-        self.shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, SHUTDOWN_MAX_DURATION)
+        self.shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, Some(SHUTDOWN_MAX_DURATION))
             .await
+    }
+
+    /// Offline replay has no server termination deadline. Keep draining while
+    /// exports make progress, but still stop if the receiver stalls.
+    pub async fn finish_replay(self) -> anyhow::Result<()> {
+        let counts = self.shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None).await;
+        anyhow::ensure!(
+            counts.dropped_spans == 0 && counts.dropped_logs == 0,
+            "incomplete replay export: dropped_spans={} dropped_logs={}",
+            counts.dropped_spans,
+            counts.dropped_logs,
+        );
+        Ok(())
     }
 
     async fn shutdown_with_timeouts(
         self,
         idle_timeout: Duration,
-        max_duration: Duration,
+        max_duration: Option<Duration>,
     ) -> ExportCounts {
         let _ = self.stop.send(());
         let mut task = self.task;
@@ -203,29 +216,26 @@ impl Exporter {
             s.exported_spans.load(Ordering::Relaxed) + s.exported_logs.load(Ordering::Relaxed)
         };
         let mut last = progress(&self.queue.stats);
-        let deadline = tokio::time::Instant::now() + max_duration;
+        let deadline = max_duration.map(|duration| tokio::time::Instant::now() + duration);
         loop {
-            let step_deadline = (tokio::time::Instant::now() + idle_timeout).min(deadline);
-            match tokio::time::timeout_at(step_deadline, &mut task).await {
-                Ok(_) => break,
-                Err(_) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        warn!("Exporter reached overall shutdown deadline of {max_duration:?}");
-                        task.abort();
-                        let _ = task.await;
-                        break;
-                    }
-                    let now = progress(&self.queue.stats);
-                    if now > last {
-                        last = now;
-                        continue;
-                    }
-                    warn!("Exporter did not make progress within {idle_timeout:?}");
-                    task.abort();
-                    let _ = task.await;
-                    break;
-                }
+            let idle_deadline = tokio::time::Instant::now() + idle_timeout;
+            let step_deadline = deadline.map_or(idle_deadline, |end| end.min(idle_deadline));
+            if tokio::time::timeout_at(step_deadline, &mut task).await.is_ok() {
+                break;
             }
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                warn!("Exporter reached overall shutdown deadline");
+            } else {
+                let now = progress(&self.queue.stats);
+                if now > last {
+                    last = now;
+                    continue;
+                }
+                warn!("Exporter did not make progress within {idle_timeout:?}");
+            }
+            task.abort();
+            let _ = task.await;
+            break;
         }
         let s = &self.queue.stats;
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -1197,7 +1207,7 @@ mod tests {
                 .end();
         }
         let counts = exporter
-            .shutdown_with_timeouts(Duration::from_millis(150), Duration::from_secs(5))
+            .shutdown_with_timeouts(Duration::from_millis(150), None)
             .await;
         assert_eq!((counts.exported_spans, counts.dropped_spans), (10, 0));
     }
@@ -1253,7 +1263,7 @@ mod tests {
         // 40 spans / batch_size 2 = 20 batches * 100 ms = ~2 s if unbounded.
         let started = std::time::Instant::now();
         let counts = exporter
-            .shutdown_with_timeouts(Duration::from_millis(500), Duration::from_millis(600))
+            .shutdown_with_timeouts(Duration::from_millis(500), Some(Duration::from_millis(600)))
             .await;
         let elapsed = started.elapsed();
         assert!(
