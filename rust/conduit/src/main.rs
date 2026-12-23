@@ -181,6 +181,7 @@ impl Common {
                     self.otlp_max_export_batch_size.get(),
                     &env,
                 )?;
+                otlp.validate_endpoint()?;
                 Ok(ExportConfig::Otlp { otlp, resource })
             }
             other => anyhow::bail!("invalid --export '{other}' (expected none, stdout or otlp)"),
@@ -376,21 +377,33 @@ async fn serve(
 }
 
 fn format_export_config(config: &ExportConfig) -> String {
+    fn service_name(resource: &ResourceConfig) -> &str {
+        resource
+            .log_service_name()
+            .unwrap_or("<from OTEL_RESOURCE_ATTRIBUTES>")
+    }
     match config {
         ExportConfig::None => "None".to_string(),
         ExportConfig::Stdout { resource } => format!(
             "Stdout {{ service_name: {:?}, resource_attributes: {} }}",
-            resource.service_name,
+            service_name(resource),
             resource.attributes.len(),
         ),
-        ExportConfig::Otlp { otlp, resource } => format!(
-            "Otlp {{ endpoint: {:?}, timeout_ms: {}, max_export_batch_size: {}, service_name: {:?}, resource_attributes: {} }}",
-            conduit_lib::otel::redact::strip_url_credentials(&otlp.endpoint).as_ref(),
-            otlp.timeout.as_millis(),
-            otlp.max_export_batch_size,
-            resource.service_name,
-            resource.attributes.len(),
-        ),
+        ExportConfig::Otlp { otlp, resource } => {
+            let endpoint = if otlp.validate_endpoint().is_ok() {
+                conduit_lib::otel::redact::strip_url_credentials(&otlp.endpoint)
+            } else {
+                std::borrow::Cow::Borrowed("<invalid>")
+            };
+            format!(
+                "Otlp {{ endpoint: {:?}, timeout_ms: {}, max_export_batch_size: {}, service_name: {:?}, resource_attributes: {} }}",
+                endpoint.as_ref(),
+                otlp.timeout.as_millis(),
+                otlp.max_export_batch_size,
+                service_name(resource),
+                resource.attributes.len(),
+            )
+        }
     }
 }
 
@@ -416,13 +429,13 @@ mod tests {
 
     #[test]
     fn startup_export_config_log_strips_otlp_endpoint_credentials() {
-        let resource = ResourceConfig {
-            service_name: "bazel-ci".to_string(),
-            attributes: vec![("secret.tag".to_string(), "s3cr3t_attr".to_string())],
-        };
+        let resource = ResourceConfig::new(
+            "bazel-ci",
+            vec![("secret.tag".to_string(), "s3cr3t_attr".to_string())],
+        );
         let otlp = ExportConfig::Otlp {
             otlp: OtlpConfig {
-                endpoint: "https://user:s3cr3t@otlp.example.com:4317/v1".to_string(),
+                endpoint: "http://myuser:s3cr3t@otlp.example.com:4317/v1".to_string(),
                 timeout: Duration::from_millis(3500),
                 max_export_batch_size: 512,
             },
@@ -430,16 +443,55 @@ mod tests {
         };
         let rendered = format_export_config(&otlp);
         assert!(!rendered.contains("s3cr3t"), "{rendered}");
-        assert!(!rendered.contains("user:"), "{rendered}");
+        assert!(!rendered.contains("myuser"), "{rendered}");
         assert!(!rendered.contains("secret.tag"), "{rendered}");
         assert_eq!(
             rendered,
-            "Otlp { endpoint: \"https://otlp.example.com:4317/v1\", timeout_ms: 3500, max_export_batch_size: 512, service_name: \"bazel-ci\", resource_attributes: 1 }"
+            "Otlp { endpoint: \"http://otlp.example.com:4317/v1\", timeout_ms: 3500, max_export_batch_size: 512, service_name: \"bazel-ci\", resource_attributes: 1 }"
         );
         assert_eq!(format_export_config(&ExportConfig::None), "None");
         assert_eq!(
             format_export_config(&ExportConfig::Stdout { resource }),
             "Stdout { service_name: \"bazel-ci\", resource_attributes: 1 }"
+        );
+
+        let schemeless = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "myuser:s3cr3t@otlp.example.com:4317".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let rendered = format_export_config(&schemeless);
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("myuser"), "{rendered}");
+        assert!(rendered.contains("endpoint: \"<invalid>\""), "{rendered}");
+    }
+
+    #[test]
+    fn resource_attribute_derived_service_name_is_exported_but_omitted_from_startup_log() {
+        let env = env_map(&[(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "service.name=s3cr3t-from-attrs,env=ci",
+        )]);
+        let cfg = parse_common(&["conduit", "serve", "--export=stdout"])
+            .resolve_export_config(&env)
+            .unwrap();
+        let ExportConfig::Stdout { ref resource } = cfg else {
+            panic!("expected Stdout, got {cfg:?}");
+        };
+        assert_eq!(resource.service_name, "s3cr3t-from-attrs");
+        assert!(
+            resource
+                .to_key_values()
+                .iter()
+                .any(|kv| kv.key == "service.name" && kv.value.to_string() == "s3cr3t-from-attrs")
+        );
+        let rendered = format_export_config(&cfg);
+        assert!(!rendered.contains("s3cr3t-from-attrs"), "{rendered}");
+        assert!(
+            rendered.contains("<from OTEL_RESOURCE_ATTRIBUTES>"),
+            "{rendered}"
         );
     }
 

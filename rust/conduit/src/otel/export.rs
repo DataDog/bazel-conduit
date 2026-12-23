@@ -1429,13 +1429,13 @@ mod tests {
 
     #[test]
     fn stdout_json_includes_configured_resource_attributes() {
-        let resource = ResourceConfig {
-            service_name: "my-service".into(),
-            attributes: vec![
+        let resource = ResourceConfig::new(
+            "my-service",
+            vec![
                 ("deployment.environment".into(), "ci".into()),
                 ("team".into(), "agent-devx".into()),
             ],
-        };
+        );
         let attrs = resource.to_key_values();
 
         let (sink, spans) = Sink::memory();
@@ -1575,13 +1575,13 @@ mod tests {
                 endpoint: format!("http://{addr}"),
                 ..OtlpConfig::default()
             },
-            resource: ResourceConfig {
-                service_name: "conduit-ci".into(),
-                attributes: vec![
+            resource: ResourceConfig::new(
+                "conduit-ci",
+                vec![
                     ("deployment.environment".into(), "staging".into()),
                     ("service.version".into(), "1.2.3".into()),
                 ],
-            },
+            ),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let tracer = exporter.tracer();
@@ -1677,18 +1677,24 @@ mod tests {
 
     #[tokio::test]
     async fn exporter_start_rejects_invalid_otlp_endpoint_without_leaking_credentials() {
-        let config = ExportConfig::Otlp {
-            otlp: OtlpConfig {
-                endpoint: "ftp://user:s3cr3t@otlp.example.com:4317".into(),
-                ..OtlpConfig::default()
-            },
-            resource: ResourceConfig::default(),
-        };
-        let err = Exporter::start(&config)
-            .err()
-            .expect("invalid endpoint must fail")
-            .to_string();
-        assert!(!err.contains("s3cr3t"), "{err}");
-        assert!(!err.contains("user:"), "{err}");
+        for bad in [
+            "ftp://myuser:s3cr3t@otlp.example.com:4317",
+            "https://myuser:s3cr3t@otlp.example.com:4317",
+            "myuser:s3cr3t@otlp.example.com:4317",
+        ] {
+            let config = ExportConfig::Otlp {
+                otlp: OtlpConfig {
+                    endpoint: bad.into(),
+                    ..OtlpConfig::default()
+                },
+                resource: ResourceConfig::default(),
+            };
+            let err = Exporter::start(&config)
+                .err()
+                .expect("invalid endpoint must fail")
+                .to_string();
+            assert!(!err.contains("s3cr3t"), "{bad}: {err}");
+            assert!(!err.contains("myuser"), "{bad}: {err}");
+        }
     }
 }

@@ -3,7 +3,6 @@
 
 //! OpenTelemetry resource and OTLP exporter configuration.
 
-use super::redact::strip_url_credentials;
 use super::span::{KeyValue, Value};
 use crate::logging::safe;
 use std::time::Duration;
@@ -24,6 +23,8 @@ const MAX_OTLP_EXPORT_TIMEOUT_MS: u64 = 86_400_000;
 pub struct ResourceConfig {
     pub service_name: String,
     pub attributes: Vec<(String, String)>,
+    // Track when service.name came from OTEL_RESOURCE_ATTRIBUTES so startup logs never echo attribute values.
+    service_name_from_attributes: bool,
 }
 
 impl Default for ResourceConfig {
@@ -31,13 +32,24 @@ impl Default for ResourceConfig {
         Self {
             service_name: DEFAULT_SERVICE_NAME.to_string(),
             attributes: Vec::new(),
+            service_name_from_attributes: false,
         }
     }
 }
 
 impl ResourceConfig {
-    pub fn from_env(cli_service_name: Option<&str>) -> anyhow::Result<Self> {
-        Self::resolve(cli_service_name, |key| std::env::var(key).ok())
+    pub fn new(service_name: impl Into<String>, attributes: Vec<(String, String)>) -> Self {
+        Self {
+            service_name: service_name.into(),
+            attributes,
+            service_name_from_attributes: false,
+        }
+    }
+
+    /// Returns service_name when safe to print to stderr startup logs; None
+    /// when it was promoted from OTEL_RESOURCE_ATTRIBUTES.
+    pub fn log_service_name(&self) -> Option<&str> {
+        (!self.service_name_from_attributes).then_some(self.service_name.as_str())
     }
 
     pub fn resolve(
@@ -67,6 +79,8 @@ impl ResourceConfig {
             .map(|raw| raw.trim().to_string())
             .filter(|v| !v.is_empty());
 
+        let service_name_from_attributes =
+            cli_name.is_none() && env_service_name.is_none() && attr_service_name.is_some();
         let service_name = cli_name
             .or(env_service_name)
             .or(attr_service_name)
@@ -75,6 +89,7 @@ impl ResourceConfig {
         Ok(Self {
             service_name,
             attributes,
+            service_name_from_attributes,
         })
     }
 
@@ -116,15 +131,6 @@ impl Default for OtlpConfig {
 }
 
 impl OtlpConfig {
-    pub fn from_env(
-        cli_endpoint: Option<&str>,
-        max_export_batch_size: usize,
-    ) -> anyhow::Result<Self> {
-        Self::resolve(cli_endpoint, max_export_batch_size, |key| {
-            std::env::var(key).ok()
-        })
-    }
-
     pub fn resolve(
         cli_endpoint: Option<&str>,
         max_export_batch_size: usize,
@@ -154,25 +160,44 @@ impl OtlpConfig {
         })
     }
 
-    pub fn connect_lazy(&self) -> anyhow::Result<tonic::transport::Channel> {
-        let uri: tonic::transport::Uri = self.endpoint.parse().map_err(|_| {
-            anyhow::anyhow!(
-                "invalid OTLP endpoint '{}': expected an http:// or https:// URI",
-                safe(strip_url_credentials(&self.endpoint).as_ref())
-            )
-        })?;
-        let valid_scheme = uri
-            .scheme_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
-        if !valid_scheme || uri.host().is_none_or(str::is_empty) {
-            anyhow::bail!(
-                "invalid OTLP endpoint '{}': expected an http:// or https:// URI with a host",
-                safe(strip_url_credentials(&self.endpoint).as_ref())
+    pub fn validate_endpoint(&self) -> anyhow::Result<()> {
+        if let Some(rest) = self.endpoint.strip_prefix("unix:") {
+            let path = rest.strip_prefix("//").unwrap_or(rest);
+            anyhow::ensure!(
+                !path.is_empty(),
+                "invalid OTLP endpoint: unix: URI must include a socket path"
             );
+            return Ok(());
         }
-        Ok(tonic::transport::Channel::builder(uri)
-            .connect_timeout(self.timeout)
-            .connect_lazy())
+        let uri: tonic::transport::Uri = self.endpoint.parse().map_err(|_| {
+            anyhow::anyhow!("invalid OTLP endpoint: malformed URI (expected http:// or unix:)")
+        })?;
+        match uri.scheme_str() {
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
+                if uri.host().is_none_or(str::is_empty) {
+                    anyhow::bail!("invalid OTLP endpoint: http:// URI must include a host");
+                }
+            }
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => {
+                anyhow::bail!(
+                    "unsupported OTLP endpoint scheme 'https': TLS is not supported; use http:// or unix:"
+                );
+            }
+            Some(_) => {
+                anyhow::bail!("unsupported OTLP endpoint scheme: expected http:// or unix:");
+            }
+            None => {
+                anyhow::bail!("invalid OTLP endpoint: missing scheme (expected http:// or unix:)");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn connect_lazy(&self) -> anyhow::Result<tonic::transport::Channel> {
+        self.validate_endpoint()?;
+        let endpoint = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
+            .map_err(|_| anyhow::anyhow!("invalid OTLP endpoint: malformed URI"))?;
+        Ok(endpoint.connect_timeout(self.timeout).connect_lazy())
     }
 }
 
@@ -399,15 +424,15 @@ mod tests {
 
     #[test]
     fn to_key_values_deduplicates_and_updates_sdk_attrs_in_place() {
-        let cfg = ResourceConfig {
-            service_name: "my-repo".into(),
-            attributes: vec![
+        let cfg = ResourceConfig::new(
+            "my-repo",
+            vec![
                 ("service.name".into(), "ignored".into()),
                 ("telemetry.sdk.name".into(), "custom-sdk".into()),
                 ("deployment.environment".into(), "ci".into()),
                 ("deployment.environment".into(), "prod".into()),
             ],
-        };
+        );
         let kvs = cfg.to_key_values();
         assert_eq!(
             kvs,
@@ -511,11 +536,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_lazy_validates_uri_and_strips_credentials() {
+    async fn connect_lazy_validates_uri_and_never_leaks_credentials() {
         for valid in [
             "http://localhost:4317",
-            "https://otlp.example.com:4317/v1",
             "HTTP://127.0.0.1:4317",
+            "http://otlp.example.com:4317/v1",
+            "unix:///tmp/otlp.sock",
+            "unix:/tmp/otlp.sock",
         ] {
             let cfg = OtlpConfig {
                 endpoint: valid.into(),
@@ -524,11 +551,22 @@ mod tests {
             assert!(cfg.connect_lazy().is_ok(), "expected valid URI: {valid}");
         }
 
+        let https_cfg = OtlpConfig {
+            endpoint: "https://user:s3cr3t@otlp.example.com:4317/v1".into(),
+            ..OtlpConfig::default()
+        };
+        let err = https_cfg.connect_lazy().unwrap_err().to_string();
+        assert!(err.contains("TLS is not supported"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(!err.contains("user"), "{err}");
+
         for invalid in [
             "localhost:4317",
             "grpc://localhost:4317",
             "http:///v1",
             "http://user:pass@/",
+            "unix:",
+            "unix://",
             "not a uri",
         ] {
             let cfg = OtlpConfig {
@@ -541,13 +579,25 @@ mod tests {
             );
         }
 
-        let secret_cfg = OtlpConfig {
-            endpoint: "ftp://user:s3cr3t@otlp.example.com:4317".into(),
-            ..OtlpConfig::default()
-        };
-        let err = secret_cfg.connect_lazy().unwrap_err().to_string();
-        assert!(!err.contains("s3cr3t"), "{err}");
-        assert!(!err.contains("user:"), "{err}");
+        for secret_endpoint in [
+            "ftp://myuser:s3cr3t@otlp.example.com:4317",
+            "myuser:s3cr3t@otlp.example.com:4317",
+            "myuser:s3cr3t@host/bad path",
+        ] {
+            let cfg = OtlpConfig {
+                endpoint: secret_endpoint.into(),
+                ..OtlpConfig::default()
+            };
+            let err = cfg.connect_lazy().unwrap_err().to_string();
+            assert!(
+                !err.contains("s3cr3t"),
+                "leaked password for {secret_endpoint}: {err}"
+            );
+            assert!(
+                !err.contains("myuser"),
+                "leaked user for {secret_endpoint}: {err}"
+            );
+        }
 
         let forged_cfg = OtlpConfig {
             endpoint: format!("ftp://{FORGED}"),
@@ -555,6 +605,6 @@ mod tests {
         };
         let err = forged_cfg.connect_lazy().unwrap_err().to_string();
         assert!(!err.contains('\n'), "{err}");
-        assert!(err.contains("x\\nFORGED"), "{err}");
+        assert!(!err.contains("FORGED"), "{err}");
     }
 }
