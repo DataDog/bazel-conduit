@@ -3,7 +3,6 @@
 
 //! OpenTelemetry resource and OTLP exporter configuration.
 
-use super::redact::strip_url_credentials;
 use super::span::{KeyValue, Value};
 use crate::logging::safe;
 use std::time::Duration;
@@ -163,20 +162,15 @@ impl OtlpConfig {
     }
 
     pub fn validate_endpoint(&self) -> anyhow::Result<()> {
-        if let Some(rest) = self.endpoint.strip_prefix("unix:") {
-            anyhow::ensure!(
-                !rest.contains(['?', '#']),
-                "invalid OTLP endpoint: unix: URI must not include query or fragment"
-            );
-            let path = rest.strip_prefix("//").unwrap_or(rest);
-            anyhow::ensure!(
-                !path.is_empty(),
-                "invalid OTLP endpoint: unix: URI must include a socket path"
-            );
-            return Ok(());
+        if self
+            .endpoint
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unix:"))
+        {
+            anyhow::bail!("unsupported OTLP endpoint scheme: expected http://");
         }
         let uri: tonic::transport::Uri = self.endpoint.parse().map_err(|_| {
-            anyhow::anyhow!("invalid OTLP endpoint: malformed URI (expected http:// or unix:)")
+            anyhow::anyhow!("invalid OTLP endpoint: malformed URI (expected http://)")
         })?;
         match uri.scheme_str() {
             Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
@@ -217,28 +211,25 @@ impl OtlpConfig {
             }
             Some(scheme) if scheme.eq_ignore_ascii_case("https") => {
                 anyhow::bail!(
-                    "unsupported OTLP endpoint scheme 'https': TLS is not supported; use http:// or unix:"
+                    "unsupported OTLP endpoint scheme 'https': TLS is not supported; use http://"
                 );
             }
             Some(_) => {
-                anyhow::bail!("unsupported OTLP endpoint scheme: expected http:// or unix:");
+                anyhow::bail!("unsupported OTLP endpoint scheme: expected http://");
             }
             None => {
-                anyhow::bail!("invalid OTLP endpoint: missing scheme (expected http:// or unix:)");
+                anyhow::bail!("invalid OTLP endpoint: missing scheme (expected http://)");
             }
         }
         Ok(())
     }
 
     /// Returns a log-safe endpoint representation: scheme://host[:port]
-    /// for http:// (stripping userinfo, path, query, and fragment), the
-    /// validated unix: socket URI, or "<invalid>" for unvalidated endpoints.
+    /// for http:// (stripping userinfo, path, query, and fragment), or
+    /// "<invalid>" for unvalidated endpoints.
     pub fn redacted_endpoint(&self) -> String {
         if self.validate_endpoint().is_err() {
             return "<invalid>".to_string();
-        }
-        if self.endpoint.starts_with("unix:") {
-            return strip_url_credentials(&self.endpoint).into_owned();
         }
         let Ok(uri) = self.endpoint.parse::<tonic::transport::Uri>() else {
             return "<invalid>".to_string();
@@ -642,8 +633,6 @@ mod tests {
             "http://[::1]:4317",
             "http://otlp.example.com/v1",
             "http://otlp.example.com:4317/v1",
-            "unix:///tmp/otlp.sock",
-            "unix:/tmp/otlp.sock",
         ] {
             let cfg = OtlpConfig {
                 endpoint: valid.into(),
@@ -678,6 +667,8 @@ mod tests {
             "http://[not-ipv6]:4317",
             "unix:",
             "unix://",
+            "unix:/tmp/otlp.sock",
+            "unix:///tmp/otlp.sock",
             "unix://?api_key=secret",
             "unix:?api_key=secret",
             "unix:///tmp/conduit.sock?api_key=secret",
@@ -703,6 +694,7 @@ mod tests {
             "http://myuser:s3cr3t@[not-ipv6]:4317",
             "unix://?myuser=s3cr3t",
             "unix:///tmp/conduit.sock?myuser=s3cr3t",
+            "unix://myuser:s3cr3t@collector/conduit.sock",
         ] {
             let cfg = OtlpConfig {
                 endpoint: secret_endpoint.into(),
