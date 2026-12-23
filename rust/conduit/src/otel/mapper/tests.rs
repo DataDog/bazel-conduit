@@ -78,7 +78,11 @@ fn repository_name_from_url_forms() {
         "git@github.com:DataDog/datadog-agent.git",
         "datadog-agent",
     ] {
-        assert_eq!(repository_name_from_url(url).as_deref(), Some("datadog-agent"), "{url}");
+        assert_eq!(
+            repository_name_from_url(url).as_deref(),
+            Some("datadog-agent"),
+            "{url}"
+        );
     }
     assert_eq!(repository_name_from_url(""), None);
 }
@@ -133,7 +137,10 @@ fn read_git_info_from_linked_worktree() {
     let root = tempfile::tempdir().unwrap();
     let common = root.path().join("main/.git");
     let wt_git = common.join("worktrees/wt");
-    write(&common.join("config"), "[remote \"origin\"]\n  url=git@github.com:o/r.git\n");
+    write(
+        &common.join("config"),
+        "[remote \"origin\"]\n  url=git@github.com:o/r.git\n",
+    );
     write(
         &common.join("packed-refs"),
         &format!("# pack-refs with: peeled\n{SHA_B} refs/heads/feature\n{SHA_A} refs/tags/v1\n"),
@@ -160,12 +167,22 @@ fn read_git_info_detached_missing_and_hostile() {
     write(&ws.path().join(".git/HEAD"), &format!("{SHA_A}\n"));
     assert_eq!(
         read_git_info(ws.path(), ws.path()),
-        GitInfo { commit: Some(SHA_A.into()), ..Default::default() },
+        GitInfo {
+            commit: Some(SHA_A.into()),
+            ..Default::default()
+        },
     );
 
-    for head in ["ref: ../../etc/passwd\n", "ref: refs/heads/../../../etc/passwd\n"] {
+    for head in [
+        "ref: ../../etc/passwd\n",
+        "ref: refs/heads/../../../etc/passwd\n",
+    ] {
         write(&ws.path().join(".git/HEAD"), head);
-        assert_eq!(read_git_info(ws.path(), ws.path()), GitInfo::default(), "{head}");
+        assert_eq!(
+            read_git_info(ws.path(), ws.path()),
+            GitInfo::default(),
+            "{head}"
+        );
     }
 
     #[cfg(unix)]
@@ -199,7 +216,8 @@ fn git_checkout_identifies_spans_until_build_metadata_overrides() {
     let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
     let root_cx = mapper.root_context.clone().unwrap();
-    let mut child = mapper.build_child_span(&root_cx, "child".into(), SpanKind::Internal, vec![], None);
+    let mut child =
+        mapper.build_child_span(&root_cx, "child".into(), SpanKind::Internal, vec![], None);
     mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
         metadata: HashMap::from([("COMMIT_SHA".into(), SHA_B.into())]),
     });
@@ -208,13 +226,20 @@ fn git_checkout_identifies_spans_until_build_metadata_overrides() {
 
     let spans = collector.snapshot();
     let child = find_span(&spans, |s| s.name == "child").expect("child span");
-    assert_eq!(attr_value(&child, VCS_REPOSITORY_NAME).as_deref(), Some("datadog-agent"));
+    assert_eq!(
+        attr_value(&child, VCS_REPOSITORY_NAME).as_deref(),
+        Some("datadog-agent")
+    );
     assert_eq!(
         attr_value(&child, GIT_REPOSITORY_URL).as_deref(),
         Some("https://github.com/DataDog/datadog-agent.git"),
     );
     assert_eq!(attr_value(&child, GIT_BRANCH).as_deref(), Some("wine"));
-    assert_eq!(attr_value(&child, GIT_COMMIT_SHA).as_deref(), Some(SHA_B), "metadata wins");
+    assert_eq!(
+        attr_value(&child, GIT_COMMIT_SHA).as_deref(),
+        Some(SHA_B),
+        "metadata wins"
+    );
 }
 
 #[test]
@@ -222,10 +247,14 @@ fn build_metadata_maps_repository_identity() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_build_started_extended(Some("/repos/datadog-agent-nogo"), None, None, None, None);
     let root_cx = mapper.root_context.clone().unwrap();
-    let mut child = mapper.build_child_span(&root_cx, "child".into(), SpanKind::Internal, vec![], None);
+    let mut child =
+        mapper.build_child_span(&root_cx, "child".into(), SpanKind::Internal, vec![], None);
     mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
         metadata: HashMap::from([
-            ("REPO_URL".into(), "https://user:tok@github.com/DataDog/datadog-agent.git".into()),
+            (
+                "REPO_URL".into(),
+                "https://user:tok@github.com/DataDog/datadog-agent.git".into(),
+            ),
             ("COMMIT_SHA".into(), "abc123".into()),
             ("BRANCH".into(), String::new()),
             ("OWNER".into(), "me".into()),
@@ -237,22 +266,40 @@ fn build_metadata_maps_repository_identity() {
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     let url = "https://github.com/DataDog/datadog-agent.git";
-    assert_eq!(attr_value(&root, VCS_REPOSITORY_NAME).as_deref(), Some("datadog-agent"));
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("datadog-agent")
+    );
     assert_eq!(attr_value(&root, VCS_REPOSITORY_URL).as_deref(), Some(url));
     assert_eq!(attr_value(&root, GIT_REPOSITORY_URL).as_deref(), Some(url));
-    assert_eq!(attr_value(&root, VCS_REF_HEAD_REVISION).as_deref(), Some("abc123"));
+    assert_eq!(
+        attr_value(&root, VCS_REF_HEAD_REVISION).as_deref(),
+        Some("abc123")
+    );
     assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some("abc123"));
     assert_eq!(attr_value(&root, GIT_BRANCH), None);
-    assert_eq!(attr_value(&root, "bazel.metadata.OWNER").as_deref(), Some("me"));
+    assert_eq!(
+        attr_value(&root, "bazel.metadata.OWNER").as_deref(),
+        Some("me")
+    );
     assert!(
-        !root.attributes.iter().any(|kv| kv.key.starts_with("bazel.metadata.REPO")),
+        !root
+            .attributes
+            .iter()
+            .any(|kv| kv.key.starts_with("bazel.metadata.REPO")),
         "mapped keys are not duplicated: {:?}",
         root.attributes,
     );
     let child = find_span(&spans, |s| s.name == "child").expect("child span");
-    assert_eq!(attr_value(&child, VCS_REPOSITORY_NAME).as_deref(), Some("datadog-agent"));
+    assert_eq!(
+        attr_value(&child, VCS_REPOSITORY_NAME).as_deref(),
+        Some("datadog-agent")
+    );
     assert_eq!(attr_value(&child, GIT_REPOSITORY_URL).as_deref(), Some(url));
-    assert_eq!(attr_value(&child, GIT_COMMIT_SHA).as_deref(), Some("abc123"));
+    assert_eq!(
+        attr_value(&child, GIT_COMMIT_SHA).as_deref(),
+        Some("abc123")
+    );
     assert_eq!(attr_value(&child, "bazel.metadata.OWNER"), None);
 }
 
@@ -278,7 +325,10 @@ async fn on_exec_log_detected_resolves_relative_against_workspace() {
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
-    assert_eq!(state.path, ws.path().canonicalize().unwrap().join("exec.log"));
+    assert_eq!(
+        state.path,
+        ws.path().canonicalize().unwrap().join("exec.log")
+    );
     assert!(mapper.compact_streaming_active);
 
     mapper.drain_and_stop_tailer();
@@ -294,7 +344,10 @@ async fn exec_log_expands_the_workspace_token() {
     mapper.on_exec_log_detected(PathBuf::from("%workspace%/exec.log"));
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
-    assert_eq!(state.path, ws.path().canonicalize().unwrap().join("exec.log"));
+    assert_eq!(
+        state.path,
+        ws.path().canonicalize().unwrap().join("exec.log")
+    );
     mapper.drain_and_stop_tailer();
 }
 
@@ -323,7 +376,10 @@ async fn on_exec_log_detected_passes_absolute_path_through() {
     mapper.on_exec_log_detected(absolute.clone());
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
-    assert_eq!(state.path, ws.path().canonicalize().unwrap().join("custom_exec.log"));
+    assert_eq!(
+        state.path,
+        ws.path().canonicalize().unwrap().join("custom_exec.log")
+    );
 
     mapper.drain_and_stop_tailer();
 }
@@ -346,7 +402,10 @@ fn untrusted_workspace_is_named_by_basename_without_reading_it() {
     let trusted = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let ws_dir = outside.path().join("my-repo");
-    write(&ws_dir.join("MODULE.bazel"), "module(name = \"from_module\")\n");
+    write(
+        &ws_dir.join("MODULE.bazel"),
+        "module(name = \"from_module\")\n",
+    );
     let (mapper, collector) = mapper_with_collector();
     let mut mapper = mapper.with_workspace_root(trusted.path().to_path_buf());
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
@@ -355,7 +414,10 @@ fn untrusted_workspace_is_named_by_basename_without_reading_it() {
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, VCS_REPOSITORY_NAME).as_deref(), Some("my-repo"));
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("my-repo")
+    );
 }
 
 /// Without `--workspace-root`, each trace trusts its own BEP workspace.
@@ -363,18 +425,30 @@ fn untrusted_workspace_is_named_by_basename_without_reading_it() {
 async fn trace_workspace_is_the_trusted_root_without_a_fence() {
     let parent = tempfile::tempdir().unwrap();
     let ws_dir = parent.path().join("my-repo");
-    write(&ws_dir.join("MODULE.bazel"), "module(name = \"from_module\")\n");
+    write(
+        &ws_dir.join("MODULE.bazel"),
+        "module(name = \"from_module\")\n",
+    );
     let (mapper, collector) = mapper_with_collector();
     let mut mapper = mapper;
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
-    assert_eq!(mapper.workspace_directory, Some(ws_dir.canonicalize().unwrap()));
+    assert_eq!(
+        mapper.workspace_directory,
+        Some(ws_dir.canonicalize().unwrap())
+    );
     mapper.on_exec_log_detected(ws_dir.join("exec.log"));
-    assert!(mapper.exec_log_state.is_some(), "exec log inside the trace's workspace");
+    assert!(
+        mapper.exec_log_state.is_some(),
+        "exec log inside the trace's workspace"
+    );
     mapper.finish();
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, VCS_REPOSITORY_NAME).as_deref(), Some("from_module"));
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("from_module")
+    );
 }
 
 #[test]
@@ -420,10 +494,10 @@ async fn absolute_exec_log_uses_trusted_root_without_workspace_metadata() {
 /// spawn entry to `path`.
 fn write_compact_exec_log(path: &std::path::Path, target_label: &str) {
     use prost::Message;
+    use spawn_proto::tools::protos::ExecLogEntry;
     use spawn_proto::tools::protos::exec_log_entry::{
         Invocation, Spawn as SpawnEntry, Type as EntryType,
     };
-    use spawn_proto::tools::protos::ExecLogEntry;
     use std::io::Write;
 
     let entries = [
@@ -518,7 +592,10 @@ fn resolve_under_rejects_outside_root_and_non_directory_ancestors() {
         None,
     );
     assert_eq!(
-        resolve_under(ws.path(), std::path::Path::new("../outside_missing/exec.log")),
+        resolve_under(
+            ws.path(),
+            std::path::Path::new("../outside_missing/exec.log")
+        ),
         None,
     );
 
@@ -746,9 +823,15 @@ fn reset_drops_repository_identity() {
     mapper.finish();
 
     let spans = collector.snapshot();
-    let roots: Vec<_> = spans.iter().filter(|s| s.parent_span_id == SpanId::INVALID).collect();
+    let roots: Vec<_> = spans
+        .iter()
+        .filter(|s| s.parent_span_id == SpanId::INVALID)
+        .collect();
     assert_eq!(roots.len(), 2);
-    assert_eq!(attr_value(roots[0], GIT_COMMIT_SHA).as_deref(), Some("abc123"));
+    assert_eq!(
+        attr_value(roots[0], GIT_COMMIT_SHA).as_deref(),
+        Some("abc123")
+    );
     assert_eq!(attr_value(roots[1], GIT_COMMIT_SHA), None);
 }
 
@@ -794,11 +877,7 @@ fn action_only_target_creates_persistent_synthetic_parent_context() {
     mapper.on_build_started("uuid-1", "build", Some(1_000_000_000), None);
 
     let label = "@@repo//pkg:external";
-    mapper.on_action_completed(action_event_for(
-        label,
-        "GoCompile",
-        "bazel-out/external.a",
-    ));
+    mapper.on_action_completed(action_event_for(label, "GoCompile", "bazel-out/external.a"));
 
     assert!(
         mapper.target_contexts.contains_key(label),
@@ -828,7 +907,10 @@ fn fetches_are_root_counters_and_external_targets_parent_to_root() {
     assert_eq!(attr_value(&root, BAZEL_FETCH_FAILED).as_deref(), Some("1"));
     let target = find_span(&spans, |s| s.name.starts_with("target ")).expect("target span");
     assert_eq!(target.parent_span_id, root.span_context.span_id());
-    assert_eq!(attr_value(&target, BAZEL_TARGET_SYNTHETIC).as_deref(), Some("true"));
+    assert_eq!(
+        attr_value(&target, BAZEL_TARGET_SYNTHETIC).as_deref(),
+        Some("true")
+    );
     assert_eq!(spans.len(), 3, "root, target and action only: {spans:#?}");
 }
 
@@ -848,7 +930,10 @@ fn untimed_late_action_stays_inside_its_target() {
     let target = find_span(&spans, |s| s.name == "target //pkg:u").expect("target span");
     let action = find_span(&spans, |s| s.name.starts_with("action ")).expect("action span");
     assert_eq!(action.parent_span_id, target.span_context.span_id());
-    assert!(target.end_time >= action.end_time, "{target:#?}\n{action:#?}");
+    assert!(
+        target.end_time >= action.end_time,
+        "{target:#?}\n{action:#?}"
+    );
 }
 
 #[test]
@@ -1101,15 +1186,27 @@ fn earlier_orphan_action_and_test_expand_open_target_start() {
 #[test]
 fn repeated_target_completions_merge_into_one_span() {
     let (mut mapper, collector) = mapper_with_collector();
-    mapper.on_target_configured("//pkg:m", Some("cc_library"), &[], Some(1_100_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:m",
+        Some("cc_library"),
+        &[],
+        Some(1_100_000_000),
+        None,
+    );
     mapper.on_target_completed("//pkg:m", false, &[], Some(1_300_000_000));
     mapper.on_target_completed("//pkg:m", true, &[], Some(1_200_000_000));
     mapper.finish();
 
     let spans = collector.snapshot();
-    let targets: Vec<_> = spans.iter().filter(|s| s.name == "target //pkg:m").collect();
+    let targets: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "target //pkg:m")
+        .collect();
     assert_eq!(targets.len(), 1);
-    assert_eq!(attr_value(targets[0], BAZEL_TARGET_SUCCESS).as_deref(), Some("false"));
+    assert_eq!(
+        attr_value(targets[0], BAZEL_TARGET_SUCCESS).as_deref(),
+        Some("false")
+    );
     assert_eq!(targets[0].end_time, nanos_to_system_time(1_300_000_000));
 }
 
@@ -1117,12 +1214,28 @@ fn repeated_target_completions_merge_into_one_span() {
 fn test_summary_for_skipped_target_adds_no_span() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_target_configured("//pkg:s", Some("sh_test"), &[], Some(1_100_000_000), None);
-    mapper.on_target_skipped("//pkg:s", Some("ANALYSIS_FAILURE"), None, Some(1_200_000_000));
-    mapper.on_test_summary("//pkg:s", Some("FAILED_TO_BUILD"), Some(0), None, None, None, None);
+    mapper.on_target_skipped(
+        "//pkg:s",
+        Some("ANALYSIS_FAILURE"),
+        None,
+        Some(1_200_000_000),
+    );
+    mapper.on_test_summary(
+        "//pkg:s",
+        Some("FAILED_TO_BUILD"),
+        Some(0),
+        None,
+        None,
+        None,
+        None,
+    );
     mapper.finish();
 
     let spans = collector.snapshot();
-    let targets: Vec<_> = spans.iter().filter(|s| s.name.ends_with("//pkg:s")).collect();
+    let targets: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name.ends_with("//pkg:s"))
+        .collect();
     assert_eq!(targets.len(), 1, "only the skipped span: {targets:#?}");
     assert_eq!(attr_value(targets[0], BAZEL_TARGET_SYNTHETIC), None);
 }
@@ -1131,7 +1244,12 @@ fn test_summary_for_skipped_target_adds_no_span() {
 fn skipped_targets_share_one_instant() {
     let (mut mapper, collector) = mapper_with_collector();
     // Analysis-time skip, then skips reported after execution and out of order.
-    mapper.on_target_skipped("//pkg:a", Some("ANALYSIS_FAILURE"), None, Some(20_000_000_000));
+    mapper.on_target_skipped(
+        "//pkg:a",
+        Some("ANALYSIS_FAILURE"),
+        None,
+        Some(20_000_000_000),
+    );
     mapper.on_target_skipped("//pkg:b", Some("SKIPPED"), None, Some(190_000_000_000));
     mapper.on_target_skipped("//pkg:c", Some("SKIPPED"), None, Some(10_000_000_000));
     mapper.on_build_finished(Some(0), Some(200_000_000_000), None);
@@ -1141,11 +1259,19 @@ fn skipped_targets_share_one_instant() {
     let first = nanos_to_system_time(20_000_000_000);
     let group = find_span(&spans, |s| s.name == "skipped targets").expect("skipped group");
     assert_eq!((group.start_time, group.end_time), (first, first));
-    let children: Vec<_> = spans.iter().filter(|s| s.name.starts_with("target //pkg:")).collect();
+    let children: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name.starts_with("target //pkg:"))
+        .collect();
     assert_eq!(children.len(), 3);
     for child in children {
         assert_eq!(child.parent_span_id, group.span_context.span_id());
-        assert_eq!((child.start_time, child.end_time), (first, first), "{}", child.name);
+        assert_eq!(
+            (child.start_time, child.end_time),
+            (first, first),
+            "{}",
+            child.name
+        );
     }
 }
 
@@ -1164,14 +1290,27 @@ fn failure_aborts_are_span_errors() {
     mapper.finish();
 
     let spans = collector.snapshot();
-    let target = |label: &str| find_span(&spans, |s| s.name == format!("target {label}")).expect(label);
-    assert_eq!(target("//pkg:analysis").status, Status::error("ANALYSIS_FAILURE"));
-    assert_eq!(target("//pkg:incomplete").status, Status::error("INCOMPLETE"));
+    let target =
+        |label: &str| find_span(&spans, |s| s.name == format!("target {label}")).expect(label);
+    assert_eq!(
+        target("//pkg:analysis").status,
+        Status::error("ANALYSIS_FAILURE")
+    );
+    assert_eq!(
+        target("//pkg:incomplete").status,
+        Status::error("INCOMPLETE")
+    );
     assert_eq!(target("//pkg:skipped").status, Status::Unset);
     assert_eq!(target("//pkg:no_build").status, Status::Unset);
     assert_eq!(target("//pkg:interrupted").status, Status::Unset);
-    assert_eq!(attr_value(&target("//pkg:analysis"), BAZEL_TARGET_SUCCESS).as_deref(), Some("false"));
-    assert_eq!(attr_value(&target("//pkg:skipped"), BAZEL_TARGET_SUCCESS), None);
+    assert_eq!(
+        attr_value(&target("//pkg:analysis"), BAZEL_TARGET_SUCCESS).as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        attr_value(&target("//pkg:skipped"), BAZEL_TARGET_SUCCESS),
+        None
+    );
 }
 
 #[test]
@@ -1181,27 +1320,57 @@ fn lightweight_drops_never_built_targets() {
     mapper.on_target_skipped("//pkg:skipped", Some("SKIPPED"), None, Some(1_200_000_000));
     // Bazel reports some skips twice; count each target once.
     mapper.on_target_skipped("//pkg:skipped", Some("SKIPPED"), None, Some(1_200_000_000));
-    mapper.on_target_skipped("//pkg:no_build", Some("NO_BUILD"), None, Some(1_200_000_000));
-    mapper.on_target_skipped("//pkg:broken", Some("ANALYSIS_FAILURE"), None, Some(1_200_000_000));
-    mapper.on_target_skipped("//pkg:interrupted", Some("USER_INTERRUPTED"), None, Some(1_200_000_000));
+    mapper.on_target_skipped(
+        "//pkg:no_build",
+        Some("NO_BUILD"),
+        None,
+        Some(1_200_000_000),
+    );
+    mapper.on_target_skipped(
+        "//pkg:broken",
+        Some("ANALYSIS_FAILURE"),
+        None,
+        Some(1_200_000_000),
+    );
+    mapper.on_target_skipped(
+        "//pkg:interrupted",
+        Some("USER_INTERRUPTED"),
+        None,
+        Some(1_200_000_000),
+    );
     // Already exported by a retained child: not suppressed.
     mapper.target_parent_context("//pkg:opened", None);
     mapper.on_target_skipped("//pkg:opened", Some("SKIPPED"), None, Some(1_200_000_000));
     mapper.finish();
 
     let spans = collector.snapshot();
-    let targets: Vec<&str> = spans.iter().filter(|s| s.name.starts_with("target ")).map(|s| s.name.as_ref()).collect();
-    for kept in ["target //pkg:broken", "target //pkg:interrupted", "target //pkg:opened"] {
+    let targets: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.name.starts_with("target "))
+        .map(|s| s.name.as_ref())
+        .collect();
+    for kept in [
+        "target //pkg:broken",
+        "target //pkg:interrupted",
+        "target //pkg:opened",
+    ] {
         assert!(targets.contains(&kept), "{kept} missing: {targets:?}");
     }
     for dropped in ["target //pkg:skipped", "target //pkg:no_build"] {
-        assert!(!targets.contains(&dropped), "{dropped} emitted: {targets:?}");
+        assert!(
+            !targets.contains(&dropped),
+            "{dropped} emitted: {targets:?}"
+        );
     }
-    let interrupted = find_span(&spans, |s| s.name == "target //pkg:interrupted").expect("interrupted");
+    let interrupted =
+        find_span(&spans, |s| s.name == "target //pkg:interrupted").expect("interrupted");
     assert_eq!(interrupted.status, Status::Unset);
     assert_eq!(attr_value(&interrupted, BAZEL_TARGET_SUCCESS), None);
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_TARGETS).as_deref(), Some("2"));
+    assert_eq!(
+        attr_value(&root, BAZEL_TRACE_SUPPRESSED_TARGETS).as_deref(),
+        Some("2")
+    );
 }
 
 #[test]
@@ -1209,21 +1378,34 @@ fn target_end_bounds_only_its_own_open_actions() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.compact_streaming_active = true;
     for label in ["//pkg:a", "//pkg:b"] {
-        mapper.on_action_completed(action_event_for(label, "CppCompile", &format!("bazel-out/{label}.o")));
+        mapper.on_action_completed(action_event_for(
+            label,
+            "CppCompile",
+            &format!("bazel-out/{label}.o"),
+        ));
     }
-    assert_eq!(mapper.open_actions_by_target.get("//pkg:a").map(Vec::len), Some(1));
+    assert_eq!(
+        mapper.open_actions_by_target.get("//pkg:a").map(Vec::len),
+        Some(1)
+    );
     mapper.end_open_actions_for_target("//pkg:a", Some(1_200_000_000));
     mapper.finish();
 
     let spans = collector.snapshot();
     let end_of = |label: &str| {
-        find_span(&spans, |s| s.name.starts_with("action CppCompile") && attr_value(s, BAZEL_TARGET_LABEL).as_deref() == Some(label))
-            .unwrap_or_else(|| panic!("{label} action"))
-            .end_time
+        find_span(&spans, |s| {
+            s.name.starts_with("action CppCompile")
+                && attr_value(s, BAZEL_TARGET_LABEL).as_deref() == Some(label)
+        })
+        .unwrap_or_else(|| panic!("{label} action"))
+        .end_time
     };
     assert_eq!(end_of("//pkg:a"), nanos_to_system_time(1_200_000_000));
     assert_eq!(end_of("//pkg:b"), nanos_to_system_time(1_500_000_000));
-    assert!(mapper.open_actions_by_target.is_empty(), "every action ended at finish");
+    assert!(
+        mapper.open_actions_by_target.is_empty(),
+        "every action ended at finish"
+    );
 }
 
 #[test]
@@ -1248,10 +1430,17 @@ fn earlier_test_shard_reported_later_starts_within_its_target() {
 
     let spans = collector.snapshot();
     let target = find_span(&spans, |s| s.name == "target //pkg:t").expect("target span");
-    let tests: Vec<_> = spans.iter().filter(|s| s.parent_span_id == target.span_context.span_id()).collect();
+    let tests: Vec<_> = spans
+        .iter()
+        .filter(|s| s.parent_span_id == target.span_context.span_id())
+        .collect();
     assert_eq!(tests.len(), 2);
     for test in tests {
-        assert!(test.start_time >= target.start_time, "{} starts before its target", test.name);
+        assert!(
+            test.start_time >= target.start_time,
+            "{} starts before its target",
+            test.name
+        );
         assert!(test.end_time >= test.start_time, "{}", test.name);
     }
 }
@@ -1283,17 +1472,32 @@ fn every_span_has_an_operation_name() {
         cached_remotely: None,
     });
     mapper.on_target_completed("//pkg:t", true, &[], Some(1_200_000_000));
-    mapper.on_target_skipped("//pkg:broken", Some("ANALYSIS_FAILURE"), None, Some(1_200_000_000));
+    mapper.on_target_skipped(
+        "//pkg:broken",
+        Some("ANALYSIS_FAILURE"),
+        None,
+        Some(1_200_000_000),
+    );
     mapper.finish();
 
     let ops: std::collections::BTreeSet<String> = collector
         .snapshot()
         .iter()
-        .map(|s| attr_value(s, OPERATION_NAME).unwrap_or_else(|| panic!("no operation.name on {}", s.name)))
+        .map(|s| {
+            attr_value(s, OPERATION_NAME)
+                .unwrap_or_else(|| panic!("no operation.name on {}", s.name))
+        })
         .collect();
     assert_eq!(
         ops.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["bazel.action", "bazel.invocation", "bazel.skipped_targets", "bazel.spawn", "bazel.target", "bazel.test"],
+        [
+            "bazel.action",
+            "bazel.invocation",
+            "bazel.skipped_targets",
+            "bazel.spawn",
+            "bazel.target",
+            "bazel.test"
+        ],
     );
 }
 
@@ -1344,15 +1548,26 @@ fn skipped_target_with_open_span_ends_on_recorded_clock() {
         hostname: None,
         cached_remotely: None,
     });
-    mapper.on_target_skipped("//pkg:t", Some("USER_INTERRUPTED"), None, Some(1_500_000_000));
+    mapper.on_target_skipped(
+        "//pkg:t",
+        Some("USER_INTERRUPTED"),
+        None,
+        Some(1_500_000_000),
+    );
     mapper.on_build_finished(Some(8), Some(2_000_000_000), None);
     mapper.finish();
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     for span in spans.iter().filter(|s| s.name == "target //pkg:t") {
-        assert!(span.end_time <= root.end_time, "{span:#?} ends after the root");
-        assert!(span.end_time >= nanos_to_system_time(1_300_000_000), "{span:#?} ends before its test");
+        assert!(
+            span.end_time <= root.end_time,
+            "{span:#?} ends after the root"
+        );
+        assert!(
+            span.end_time >= nanos_to_system_time(1_300_000_000),
+            "{span:#?} ends before its test"
+        );
     }
 }
 
@@ -1392,23 +1607,57 @@ fn events_after_target_completed_land_on_the_real_target() {
         hostname: None,
         cached_remotely: Some(true),
     });
-    mapper.on_test_summary("//pkg:t", Some("PASSED"), Some(1), Some(1), Some(1), Some(1), Some(1));
+    mapper.on_test_summary(
+        "//pkg:t",
+        Some("PASSED"),
+        Some(1),
+        Some(1),
+        Some(1),
+        Some(1),
+        Some(1),
+    );
     mapper.finish();
 
     let spans = collector.snapshot();
-    let targets: Vec<&SpanData> = spans.iter().filter(|s| s.name == "target //pkg:t").collect();
+    let targets: Vec<&SpanData> = spans
+        .iter()
+        .filter(|s| s.name == "target //pkg:t")
+        .collect();
     assert_eq!(targets.len(), 1, "no synthetic duplicate");
     let target = targets[0];
-    assert_eq!(attr_value(target, BAZEL_TARGET_KIND).as_deref(), Some("cc_test"));
+    assert_eq!(
+        attr_value(target, BAZEL_TARGET_KIND).as_deref(),
+        Some("cc_test")
+    );
     assert_eq!(attr_value(target, BAZEL_TARGET_SYNTHETIC), None);
-    assert_eq!(attr_value(target, BAZEL_TEST_OVERALL_STATUS).as_deref(), Some("PASSED"));
-    assert_eq!(attr_value(target, BAZEL_TEST_TOTAL_NUM_CACHED).as_deref(), Some("1"));
-    for child in spans.iter().filter(|s| s.name.starts_with("action ") || s.name.starts_with("test ")) {
-        assert_eq!(child.parent_span_id, target.span_context.span_id(), "{}", child.name);
+    assert_eq!(
+        attr_value(target, BAZEL_TEST_OVERALL_STATUS).as_deref(),
+        Some("PASSED")
+    );
+    assert_eq!(
+        attr_value(target, BAZEL_TEST_TOTAL_NUM_CACHED).as_deref(),
+        Some("1")
+    );
+    for child in spans
+        .iter()
+        .filter(|s| s.name.starts_with("action ") || s.name.starts_with("test "))
+    {
+        assert_eq!(
+            child.parent_span_id,
+            target.span_context.span_id(),
+            "{}",
+            child.name
+        );
     }
     let test = find_span(&spans, |s| s.name.starts_with("test ")).expect("test span");
-    assert_eq!(attr_value(&test, BAZEL_TEST_CACHE).as_deref(), Some("remote"));
-    assert!(target.end_time >= test.end_time, "target must contain the later test");
+    assert_eq!(
+        attr_value(&test, BAZEL_TEST_CACHE).as_deref(),
+        Some("remote")
+    );
+    assert!(
+        target.end_time >= test.end_time,
+        "target must contain the later test"
+    );
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert!(root.events.is_empty(), "no root events: {:?}", root.events);
 }
@@ -1568,12 +1817,10 @@ fn spawn_exec_with_metrics(
                 seconds: 0,
                 nanos: 400_000_000,
             }),
-            execution_wall_time: Some(
-                spawn_proto::duration_proto::google::protobuf::Duration {
-                    seconds: 0,
-                    nanos: 300_000_000,
-                },
-            ),
+            execution_wall_time: Some(spawn_proto::duration_proto::google::protobuf::Duration {
+                seconds: 0,
+                nanos: 300_000_000,
+            }),
             queue_time: Some(spawn_proto::duration_proto::google::protobuf::Duration {
                 seconds: 0,
                 nanos: 50_000_000,
@@ -1604,7 +1851,7 @@ fn find_span(spans: &[SpanData], pred: impl Fn(&SpanData) -> bool) -> Option<Spa
 }
 
 /// Read a single attribute (returns the rendered display string).
-fn attr_value<'a>(span: &'a SpanData, key: &str) -> Option<String> {
+fn attr_value(span: &SpanData, key: &str) -> Option<String> {
     span.attributes
         .iter()
         .find(|kv| kv.key == key)
@@ -1662,8 +1909,14 @@ fn cache_hit_single_spawn_backfills_action_span() {
         .collect();
     assert_eq!(child_spawns.len(), 1, "exactly one child spawn span");
     let spawn = child_spawns[0];
-    assert_eq!(attr_value(spawn, BAZEL_SPAWN_RUNNER).as_deref(), Some("remote cache hit"));
-    assert_eq!(attr_value(spawn, BAZEL_SPAWN_QUEUE_TIME_MS).as_deref(), Some("50"));
+    assert_eq!(
+        attr_value(spawn, BAZEL_SPAWN_RUNNER).as_deref(),
+        Some("remote cache hit")
+    );
+    assert_eq!(
+        attr_value(spawn, BAZEL_SPAWN_QUEUE_TIME_MS).as_deref(),
+        Some("50")
+    );
     // Remote-cacheable is the norm, so only the exception is recorded; the
     // label, mnemonic and outputs already live on the parent action.
     for key in [
@@ -1711,8 +1964,8 @@ fn two_attempt_retry_backfills_first_only() {
     mapper.finish();
 
     let spans = collector.snapshot();
-    let action = find_span(&spans, |s| s.name.starts_with("action GoCompile"))
-        .expect("action span emitted");
+    let action =
+        find_span(&spans, |s| s.name.starts_with("action GoCompile")).expect("action span emitted");
     // First spawn wins for the action-level backfill.
     assert_eq!(
         attr_value(&action, BAZEL_ACTION_SPAWN_RUNNER).as_deref(),
@@ -1832,8 +2085,8 @@ fn bep_only_action_reports_zero_spawns() {
     mapper.finish();
 
     let spans = collector.snapshot();
-    let action = find_span(&spans, |s| s.name.starts_with("action GenRule"))
-        .expect("action span emitted");
+    let action =
+        find_span(&spans, |s| s.name.starts_with("action GenRule")).expect("action span emitted");
     assert_eq!(
         attr_value(&action, BAZEL_ACTION_SPAWN_COUNT).as_deref(),
         Some("0"),
@@ -1934,11 +2187,7 @@ fn instantaneous_action_does_not_stretch_synthetic_target_to_build_end() {
     mapper.root_span_start_nanos = Some(invocation_start);
     mapper.root_span_end_from_wall_nanos = Some(invocation_start + 360_000_000_000);
 
-    let mut action = action_event_for(
-        "@@repo//pkg:cached",
-        "GoCompilePkg",
-        "bazel-out/cached.a",
-    );
+    let mut action = action_event_for("@@repo//pkg:cached", "GoCompilePkg", "bazel-out/cached.a");
     action.end_time_nanos = action.start_time_nanos;
     mapper.on_action_completed(action);
     mapper.finish();
@@ -1957,7 +2206,10 @@ fn instantaneous_action_does_not_stretch_synthetic_target_to_build_end() {
 }
 
 fn root_events(spans: &[SpanData]) -> Vec<String> {
-    let root = spans.iter().find(|s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    let root = spans
+        .iter()
+        .find(|s| s.parent_span_id == SpanId::INVALID)
+        .expect("root span");
     root.events.iter().map(|e| e.name.to_string()).collect()
 }
 
@@ -1990,7 +2242,11 @@ fn exec_log_tailer_is_skipped_without_workspace() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
     assert!(!mapper.compact_streaming_active);
-    assert_eq!(mapper.drain_and_stop_tailer(), None, "no tailer was started");
+    assert_eq!(
+        mapper.drain_and_stop_tailer(),
+        None,
+        "no tailer was started"
+    );
     mapper.finish();
     assert!(root_events(&collector.snapshot()).is_empty());
 }
@@ -2116,8 +2372,9 @@ async fn exec_log_async_drain_keeps_slow_steady_producer_past_idle_window() {
     for i in 0..4 {
         let needle = format!("t{i}");
         assert!(
-            find_span(&spans, |s| s.name.contains("CppCompile") && s.name.contains(&needle))
-                .is_some(),
+            find_span(&spans, |s| s.name.contains("CppCompile")
+                && s.name.contains(&needle))
+            .is_some(),
             "missing span for //pkg:t{i}",
         );
     }
@@ -2177,8 +2434,9 @@ async fn exec_log_async_drain_stalled_producer_stops_at_idle_timeout_and_warns()
     let spans = collector.snapshot();
     for needle in ["s0", "s1"] {
         assert!(
-            find_span(&spans, |s| s.name.contains("CppCompile") && s.name.contains(needle))
-                .is_some(),
+            find_span(&spans, |s| s.name.contains("CppCompile")
+                && s.name.contains(needle))
+            .is_some(),
             "missing partial span for //pkg:{needle}",
         );
     }
@@ -2219,7 +2477,10 @@ async fn exec_log_async_drain_mid_drain_stop_tightens_cap_and_marks_shutdown() {
     });
 
     let start = tokio::time::Instant::now();
-    assert_eq!(mapper.drain_exec_log_until(&mut stop_rx).await, Some(Ok(())));
+    assert_eq!(
+        mapper.drain_exec_log_until(&mut stop_rx).await,
+        Some(Ok(()))
+    );
     let elapsed = start.elapsed();
 
     assert!(
@@ -2227,8 +2488,7 @@ async fn exec_log_async_drain_mid_drain_stop_tightens_cap_and_marks_shutdown() {
         "expected 500 ms signal + 1 s shutdown cap + 300 ms worker exit (~1.8 s), took {elapsed:?}",
     );
     assert_eq!(
-        mapper.compact_spawns_received,
-        3,
+        mapper.compact_spawns_received, 3,
         "expected spawns at 400 ms, 800 ms, 1200 ms before the 1500 ms shutdown cap",
     );
     let logs = capture.output();
@@ -2315,7 +2575,10 @@ fn deferred_action_keeps_its_length_under_a_test_target() {
     assert_eq!(action.start_time, nanos_to_system_time(1_100_000_000));
     assert_eq!(action.end_time, nanos_to_system_time(1_400_000_000));
     assert_eq!(target.start_time, action.start_time);
-    assert_eq!(attr_value(&target, BAZEL_TEST_OVERALL_STATUS).as_deref(), Some("PASSED"));
+    assert_eq!(
+        attr_value(&target, BAZEL_TEST_OVERALL_STATUS).as_deref(),
+        Some("PASSED")
+    );
 }
 
 /// Before BuildFinished the invocation end is unknown; a cached result's
@@ -2333,7 +2596,10 @@ fn cached_test_result_ends_inside_the_recorded_build() {
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
-    assert!(test.end_time <= root.end_time, "{test:#?} ends after the root");
+    assert!(
+        test.end_time <= root.end_time,
+        "{test:#?} ends after the root"
+    );
 }
 
 #[test]
@@ -2344,13 +2610,21 @@ fn deferred_test_keeps_its_target_when_the_target_is_skipped() {
         ..action_event_for("//pkg:t", "CppCompile", "bazel-out/t.o")
     });
     mapper.on_test_result(&test_event("//pkg:t", 1_500_000_000, 100_000_000));
-    mapper.on_target_skipped("//pkg:t", Some("USER_INTERRUPTED"), None, Some(1_700_000_000));
+    mapper.on_target_skipped(
+        "//pkg:t",
+        Some("USER_INTERRUPTED"),
+        None,
+        Some(1_700_000_000),
+    );
     mapper.finish();
 
     let spans = collector.snapshot();
     let action = find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action");
     let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
-    assert_eq!(test.parent_span_id, action.parent_span_id, "same target as its action");
+    assert_eq!(
+        test.parent_span_id, action.parent_span_id,
+        "same target as its action"
+    );
 }
 
 #[test]
@@ -2365,11 +2639,21 @@ fn skipped_target_with_only_a_deferred_test_keeps_its_metadata() {
 
     let spans = collector.snapshot();
     let test = find_span(&spans, |s| s.name.starts_with("test //pkg:t")).expect("test span");
-    let target = find_span(&spans, |s| s.span_context.span_id() == test.parent_span_id).expect("target");
-    assert_eq!(attr_value(&target, BAZEL_TARGET_KIND).as_deref(), Some("cc_test"));
-    assert_eq!(attr_value(&target, BAZEL_TEST_OVERALL_STATUS).as_deref(), Some("PASSED"));
+    let target =
+        find_span(&spans, |s| s.span_context.span_id() == test.parent_span_id).expect("target");
+    assert_eq!(
+        attr_value(&target, BAZEL_TARGET_KIND).as_deref(),
+        Some("cc_test")
+    );
+    assert_eq!(
+        attr_value(&target, BAZEL_TEST_OVERALL_STATUS).as_deref(),
+        Some("PASSED")
+    );
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_TARGETS).as_deref(), Some("0"));
+    assert_eq!(
+        attr_value(&root, BAZEL_TRACE_SUPPRESSED_TARGETS).as_deref(),
+        Some("0")
+    );
 }
 
 /// Full profile: actions are emitted on arrival and open the target.
@@ -2420,7 +2704,11 @@ fn lightweight_budget_keeps_slowest_successes_and_all_failures() {
     let spans = collector.snapshot();
     assert_eq!(
         action_names(&spans),
-        ["action Genrule //:a", "action Genrule //:c", "action Genrule //:d"],
+        [
+            "action Genrule //:a",
+            "action Genrule //:c",
+            "action Genrule //:d"
+        ],
     );
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(
@@ -2502,7 +2790,10 @@ fn lightweight_budget_ranks_cache_hits_as_instant() {
     mapper.on_action_completed(timed_action("//:work", true, 50));
     mapper.finish();
 
-    assert_eq!(action_names(&collector.snapshot()), ["action Genrule //:work"]);
+    assert_eq!(
+        action_names(&collector.snapshot()),
+        ["action Genrule //:work"]
+    );
 }
 
 /// A successful target completes after the budget settles: it survives
@@ -2522,7 +2813,10 @@ fn lightweight_budget_decides_successful_targets() {
 
     let spans = collector.snapshot();
     let target = find_span(&spans, |s| s.name == "target //:slow").expect("kept target");
-    assert_eq!(attr_value(&target, BAZEL_TARGET_KIND).as_deref(), Some("genrule"));
+    assert_eq!(
+        attr_value(&target, BAZEL_TARGET_KIND).as_deref(),
+        Some("genrule")
+    );
     let action = find_span(&spans, |s| s.name == "action Genrule //:slow").expect("kept action");
     assert_eq!(action.parent_span_id, target.span_context.span_id());
     assert!(find_span(&spans, |s| s.name == "target //:fast").is_none());
@@ -2548,7 +2842,10 @@ fn lightweight_budget_parents_kept_action_under_failed_target() {
     let spans = collector.snapshot();
     let targets: Vec<&SpanData> = spans.iter().filter(|s| s.name == "target //:t").collect();
     assert_eq!(targets.len(), 1);
-    assert_eq!(attr_value(targets[0], BAZEL_TARGET_KIND).as_deref(), Some("genrule"));
+    assert_eq!(
+        attr_value(targets[0], BAZEL_TARGET_KIND).as_deref(),
+        Some("genrule")
+    );
     let action = find_span(&spans, |s| s.name == "action Genrule //:t").expect("kept action");
     assert_eq!(action.parent_span_id, targets[0].span_context.span_id());
 }
@@ -2561,21 +2858,40 @@ fn lightweight_orphan_action_keeps_deferred_target() {
     mapper.compact_streaming_active = true;
     lightweight(&mut mapper);
 
-    mapper.on_target_configured("//pkg:boom", Some("cc_library"), &[], Some(1_000_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:boom",
+        Some("cc_library"),
+        &[],
+        Some(1_000_000_000),
+        None,
+    );
     mapper.on_target_completed("//pkg:boom", true, &[], Some(2_000_000_000));
-    let mut spawn =
-        spawn_exec_with_metrics("//pkg:boom", "CppCompile", "bazel-out/boom.o", "local", false);
+    let mut spawn = spawn_exec_with_metrics(
+        "//pkg:boom",
+        "CppCompile",
+        "bazel-out/boom.o",
+        "local",
+        false,
+    );
     spawn.exit_code = 1;
     mapper.on_compact_spawn(spawn);
     mapper.finish();
 
     let spans = collector.snapshot();
     let target = find_span(&spans, |s| s.name == "target //pkg:boom").expect("real target");
-    assert_eq!(attr_value(&target, BAZEL_TARGET_KIND).as_deref(), Some("cc_library"));
-    let action = find_span(&spans, |s| s.name.contains("CppCompile") && s.name.contains("(synth)"))
-        .expect("synthetic orphan action");
+    assert_eq!(
+        attr_value(&target, BAZEL_TARGET_KIND).as_deref(),
+        Some("cc_library")
+    );
+    let action = find_span(&spans, |s| {
+        s.name.contains("CppCompile") && s.name.contains("(synth)")
+    })
+    .expect("synthetic orphan action");
     assert_eq!(action.parent_span_id, target.span_context.span_id());
-    assert_eq!(attr_value(&action, BAZEL_ACTION_SUCCESS).as_deref(), Some("false"));
+    assert_eq!(
+        attr_value(&action, BAZEL_ACTION_SUCCESS).as_deref(),
+        Some("false")
+    );
     assert!(matches!(action.status, Status::Error { .. }));
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(
@@ -2629,7 +2945,11 @@ fn lightweight_budget_caps_successful_orphan_actions() {
         .into_iter()
         .filter(|n| n.ends_with("(synth)"))
         .collect();
-    assert_eq!(synth.len(), 2, "one successful orphan plus the failed one: {synth:?}");
+    assert_eq!(
+        synth.len(),
+        2,
+        "one successful orphan plus the failed one: {synth:?}"
+    );
     assert!(synth.iter().any(|n| n.contains(":z")));
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(
@@ -2680,7 +3000,9 @@ fn lightweight_eviction_drops_buffered_and_late_spawns() {
         ..missed_spawn("//:fast", "bazel-out/fast_alt.h")
     };
     pre_spawn.listed_outputs.push("bazel-out/:fast".into());
-    pre_spawn.listed_outputs.push("bazel-out/fast_extra.o".into());
+    pre_spawn
+        .listed_outputs
+        .push("bazel-out/fast_extra.o".into());
     mapper.on_compact_spawn(pre_spawn);
     assert_eq!(mapper.pending_spawns.len(), 1);
     assert_eq!(mapper.pending_spawn_aliases.len(), 2);
@@ -2754,13 +3076,28 @@ fn lightweight_eviction_drops_buffered_and_late_spawns() {
         ["action Genrule //:slow", "action Genrule //pkg:shared"]
     );
     let slow = find_span(&spans, |s| s.name == "action Genrule //:slow").expect("kept //:slow");
-    assert_eq!(attr_value(&slow, BAZEL_ACTION_SPAWN_COUNT).as_deref(), Some("1"));
-    assert_eq!(attr_value(&slow, BAZEL_ACTION_SPAWN_RUNNER).as_deref(), Some("remote"));
-    let shared = find_span(&spans, |s| s.name == "action Genrule //pkg:shared")
-        .expect("kept //pkg:shared");
-    assert_eq!(attr_value(&shared, BAZEL_ACTION_SPAWN_COUNT).as_deref(), Some("2"));
-    assert_eq!(attr_value(&shared, BAZEL_ACTION_SPAWN_RUNNER).as_deref(), Some("remote"));
-    let spawn_spans: Vec<&SpanData> = spans.iter().filter(|s| s.name.starts_with("spawn ")).collect();
+    assert_eq!(
+        attr_value(&slow, BAZEL_ACTION_SPAWN_COUNT).as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        attr_value(&slow, BAZEL_ACTION_SPAWN_RUNNER).as_deref(),
+        Some("remote")
+    );
+    let shared =
+        find_span(&spans, |s| s.name == "action Genrule //pkg:shared").expect("kept //pkg:shared");
+    assert_eq!(
+        attr_value(&shared, BAZEL_ACTION_SPAWN_COUNT).as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        attr_value(&shared, BAZEL_ACTION_SPAWN_RUNNER).as_deref(),
+        Some("remote")
+    );
+    let spawn_spans: Vec<&SpanData> = spans
+        .iter()
+        .filter(|s| s.name.starts_with("spawn "))
+        .collect();
     assert_eq!(spawn_spans.len(), 3);
     assert_eq!(
         spawn_spans
@@ -2777,8 +3114,14 @@ fn lightweight_eviction_drops_buffered_and_late_spawns() {
         2
     );
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_SPAWNS).as_deref(), Some("2"));
-    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_ACTIONS).as_deref(), Some("2"));
+    assert_eq!(
+        attr_value(&root, BAZEL_TRACE_SUPPRESSED_SPAWNS).as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        attr_value(&root, BAZEL_TRACE_SUPPRESSED_ACTIONS).as_deref(),
+        Some("2")
+    );
 }
 
 /// A successful, fast, cache-hit orphan spawn is dropped: no synthetic
@@ -2804,7 +3147,9 @@ fn lightweight_drops_orphan_cache_hit_spawn() {
         "no synthetic action for a dropped orphan spawn",
     );
     assert!(
-        !spans.iter().any(|s| s.name.starts_with("spawn JavaCompile")),
+        !spans
+            .iter()
+            .any(|s| s.name.starts_with("spawn JavaCompile")),
         "no child spawn span",
     );
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
@@ -2822,8 +3167,13 @@ fn lightweight_keeps_failed_orphan_spawn() {
     mapper.compact_streaming_active = true;
     lightweight(&mut mapper);
 
-    let mut spawn =
-        spawn_exec_with_metrics("//pkg:boom", "CppCompile", "bazel-out/boom.o", "local", false);
+    let mut spawn = spawn_exec_with_metrics(
+        "//pkg:boom",
+        "CppCompile",
+        "bazel-out/boom.o",
+        "local",
+        false,
+    );
     spawn.exit_code = 1;
     spawn.status = "NON_ZERO_EXIT".to_string();
     mapper.on_compact_spawn(spawn);
@@ -2831,8 +3181,9 @@ fn lightweight_keeps_failed_orphan_spawn() {
 
     let spans = collector.snapshot();
     assert!(
-        find_span(&spans, |s| s.name.contains("CppCompile") && s.name.contains("(synth)"))
-            .is_some(),
+        find_span(&spans, |s| s.name.contains("CppCompile")
+            && s.name.contains("(synth)"))
+        .is_some(),
         "failing orphan spawn keeps its synthetic parent action",
     );
     assert_eq!(
@@ -2889,7 +3240,13 @@ fn lightweight_suppresses_empty_successful_target() {
     let (mut mapper, collector) = mapper_with_collector();
     lightweight(&mut mapper);
 
-    mapper.on_target_configured("//pkg:lib", Some("rust_library"), &[], Some(1_000_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:lib",
+        Some("rust_library"),
+        &[],
+        Some(1_000_000_000),
+        None,
+    );
     mapper.on_target_completed("//pkg:lib", true, &[], Some(1_500_000_000));
     mapper.finish();
 
@@ -2911,7 +3268,13 @@ fn lightweight_keeps_failed_target() {
     let (mut mapper, collector) = mapper_with_collector();
     lightweight(&mut mapper);
 
-    mapper.on_target_configured("//pkg:lib", Some("rust_library"), &[], Some(1_000_000_000), None);
+    mapper.on_target_configured(
+        "//pkg:lib",
+        Some("rust_library"),
+        &[],
+        Some(1_000_000_000),
+        None,
+    );
     mapper.on_target_completed("//pkg:lib", false, &[], Some(1_500_000_000));
     mapper.finish();
 
@@ -2924,12 +3287,11 @@ fn lightweight_keeps_failed_target() {
 
 #[test]
 fn build_metrics_set_root_attrs_and_root_contains_finish() {
-    use crate::build_event_stream::build_metrics::{
-        action_summary::RunnerCount,
-        artifact_metrics::FilesMetric,
-        ActionSummary, ArtifactMetrics, CumulativeMetrics, MemoryMetrics, TimingMetrics,
-    };
     use crate::build_event_stream::BuildMetrics;
+    use crate::build_event_stream::build_metrics::{
+        ActionSummary, ArtifactMetrics, CumulativeMetrics, MemoryMetrics, TimingMetrics,
+        action_summary::RunnerCount, artifact_metrics::FilesMetric,
+    };
 
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_build_finished(Some(0), Some(5_000_000_000), None);
@@ -2972,29 +3334,50 @@ fn build_metrics_set_root_attrs_and_root_contains_finish() {
     mapper.finish();
 
     let spans = collector.snapshot();
-    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID)
-        .expect("root span");
-    assert_eq!(attr_value(&root, BAZEL_METRICS_ACTIONS_CREATED).as_deref(), Some("7"));
-    assert_eq!(attr_value(&root, BAZEL_METRICS_WALL_TIME_MS).as_deref(), Some("2000"));
-    assert_eq!(attr_value(&root, "bazel.metrics.runner.remote_cache_hit").as_deref(), Some("3"));
-    assert_eq!(attr_value(&root, BAZEL_METRICS_ACTION_CACHE_HITS).as_deref(), Some("4"));
-    assert_eq!(attr_value(&root, BAZEL_METRICS_ACTION_CACHE_MISSES).as_deref(), Some("2"));
-    assert_eq!(attr_value(&root, BAZEL_METRICS_PEAK_HEAP_POST_GC).as_deref(), Some("9"));
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, BAZEL_METRICS_ACTIONS_CREATED).as_deref(),
+        Some("7")
+    );
+    assert_eq!(
+        attr_value(&root, BAZEL_METRICS_WALL_TIME_MS).as_deref(),
+        Some("2000")
+    );
+    assert_eq!(
+        attr_value(&root, "bazel.metrics.runner.remote_cache_hit").as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        attr_value(&root, BAZEL_METRICS_ACTION_CACHE_HITS).as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        attr_value(&root, BAZEL_METRICS_ACTION_CACHE_MISSES).as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        attr_value(&root, BAZEL_METRICS_PEAK_HEAP_POST_GC).as_deref(),
+        Some("9")
+    );
     for dropped in [
         "bazel.metrics.heap_post_build",
         "bazel.metrics.source_artifacts_count",
         "bazel.metrics.cumulative_num_builds",
         "bazel.metrics.actions_execution_start_ms",
     ] {
-        assert_eq!(attr_value(&root, dropped), None, "{dropped} should not be emitted");
+        assert_eq!(
+            attr_value(&root, dropped),
+            None,
+            "{dropped} should not be emitted"
+        );
     }
     assert_eq!(root.end_time, super::nanos_to_system_time(5_000_000_000));
 }
 
 #[test]
 fn build_metrics_omit_peak_heap_without_major_gc() {
-    use crate::build_event_stream::build_metrics::MemoryMetrics;
     use crate::build_event_stream::BuildMetrics;
+    use crate::build_event_stream::build_metrics::MemoryMetrics;
 
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_build_metrics(&BuildMetrics {
@@ -3012,7 +3395,7 @@ fn build_metrics_omit_peak_heap_without_major_gc() {
 // Progress logs (`--logs`). Fixtures are Bazel 9 console chunks.
 // =====================================================================
 
-use super::progress::{cap, error_record_summaries, LOG_RECORD_CAP_BYTES, MAX_LOG_RECORDS};
+use super::progress::{LOG_RECORD_CAP_BYTES, MAX_LOG_RECORDS, cap, error_record_summaries};
 use crate::otel::span::{Logger, Severity, Status};
 
 #[test]
@@ -3025,7 +3408,8 @@ fn error_logs_keep_warnings_and_drop_progress_noise() {
         error_record_summaries(&[(stderr, "")]),
         vec![(
             Severity::Warn,
-            "WARNING: /tmp/ws/BUILD.bazel:2:8: target '//:old' is deprecated: use //:new instead".to_string(),
+            "WARNING: /tmp/ws/BUILD.bazel:2:8: target '//:old' is deprecated: use //:new instead"
+                .to_string(),
         )],
     );
 }
@@ -3041,8 +3425,18 @@ fn error_logs_keep_failed_action_stderr_with_its_error() {
     assert_eq!(records.len(), 2, "{records:#?}");
     assert_eq!(records[0].0, Severity::Error);
     assert!(records[0].1.starts_with("ERROR: /tmp/ws/BUILD.bazel:14:8"));
-    assert!(records[0].1.ends_with("compiler: error: something bad\n    at detail line\nplain trailing line"));
-    assert_eq!(records[1], (Severity::Error, "ERROR: Build did NOT complete successfully".to_string()));
+    assert!(
+        records[0]
+            .1
+            .ends_with("compiler: error: something bad\n    at detail line\nplain trailing line")
+    );
+    assert_eq!(
+        records[1],
+        (
+            Severity::Error,
+            "ERROR: Build did NOT complete successfully".to_string()
+        )
+    );
 }
 
 #[test]
@@ -3057,11 +3451,18 @@ fn error_logs_keep_failed_test_line_and_test_output() {
     assert_eq!(records.len(), 2, "{records:#?}");
     assert_eq!(
         records[0],
-        (Severity::Error, "FAIL: //:failing_test (Exit 1) (see /tmp/ws/testlogs/failing_test/test.log)".to_string()),
+        (
+            Severity::Error,
+            "FAIL: //:failing_test (Exit 1) (see /tmp/ws/testlogs/failing_test/test.log)"
+                .to_string()
+        ),
     );
     assert_eq!(records[1].0, Severity::Error);
     assert!(records[1].1.contains("assertion failed: 1 != 2"));
-    assert!(!records[1].1.contains("FAILED in"), "summary table is not test output");
+    assert!(
+        !records[1].1.contains("FAILED in"),
+        "summary table is not test output"
+    );
 }
 
 /// Progress events carry console deltas: a block and even a line can be split
@@ -3070,17 +3471,30 @@ fn error_logs_keep_failed_test_line_and_test_output() {
 fn error_logs_survive_progress_chunk_boundaries() {
     let records = error_record_summaries(&[
         ("ERROR: //:broken failed: (Exit 1)\n", ""),
-        ("compiler: error: something bad\nWARN", "==================== Test output for //:t:\nline 1\n"),
-        ("ING: deprecated\nINFO: done\nERROR: tail", "line 2\n====================\n"),
+        (
+            "compiler: error: something bad\nWARN",
+            "==================== Test output for //:t:\nline 1\n",
+        ),
+        (
+            "ING: deprecated\nINFO: done\nERROR: tail",
+            "line 2\n====================\n",
+        ),
         (" block\nstill tail", ""),
     ]);
     assert_eq!(
         records,
         vec![
-            (Severity::Error, "ERROR: //:broken failed: (Exit 1)\ncompiler: error: something bad".to_string()),
+            (
+                Severity::Error,
+                "ERROR: //:broken failed: (Exit 1)\ncompiler: error: something bad".to_string()
+            ),
             (Severity::Warn, "WARNING: deprecated".to_string()),
             (Severity::Error, "ERROR: tail block\nstill tail".to_string()),
-            (Severity::Error, "==================== Test output for //:t:\nline 1\nline 2\n====================".to_string()),
+            (
+                Severity::Error,
+                "==================== Test output for //:t:\nline 1\nline 2\n===================="
+                    .to_string()
+            ),
         ],
     );
 }
@@ -3122,32 +3536,56 @@ fn long_test_output_keeps_banner_and_tail() {
     let body = &records[0].1;
     assert_eq!(&cap(body), body, "the emitter does not cut the tail again");
     assert!(body.starts_with("==================== Test output for //:big:\n(truncated)..."));
-    assert!(body.contains("assertion failed: expected 3, got 4\n===="), "the end survives");
+    assert!(
+        body.contains("assertion failed: expected 3, got 4\n===="),
+        "the end survives"
+    );
     assert!(!body.contains("setup line 0 "), "the beginning goes");
 
     let error = format!("ERROR: boom\n{}", "compiler: first error\n".repeat(5_000));
     let records = error_record_summaries(&[(&error, "")]);
-    assert!(records[0].1.starts_with("ERROR: boom\ncompiler: first error"), "error blocks keep the head");
+    assert!(
+        records[0]
+            .1
+            .starts_with("ERROR: boom\ncompiler: first error"),
+        "error blocks keep the head"
+    );
 }
 
 #[test]
 fn long_test_output_with_long_label_still_matches_its_summary() {
     let label = format!("//:{}", "a".repeat(2_000));
     let (mut mapper, _) = mapper_with_logger(LogMode::Errors);
-    mapper.on_progress(None, Some(&format!("==================== Test output for {label}:\n")), None);
+    mapper.on_progress(
+        None,
+        Some(&format!("==================== Test output for {label}:\n")),
+        None,
+    );
     for _ in 0..100 {
         mapper.on_progress(None, Some(&"passing chatter\n".repeat(200)), None);
     }
     mapper.on_progress(None, Some(TEST_OUTPUT_END), None);
     summarize(&mut mapper, &label, "PASSED");
     mapper.finish();
-    assert_eq!(mapper.log_records, 0, "the banner survives trimming, so the summary finds it");
+    assert_eq!(
+        mapper.log_records, 0,
+        "the banner survives trimming, so the summary finds it"
+    );
 }
 
-const TEST_OUTPUT_END: &str = "================================================================================\n";
+const TEST_OUTPUT_END: &str =
+    "================================================================================\n";
 
 fn summarize(mapper: &mut OtelMapper, label: &str, status: &str) {
-    mapper.on_test_summary(label, Some(status), Some(2), Some(1), Some(1), Some(2), Some(0));
+    mapper.on_test_summary(
+        label,
+        Some(status),
+        Some(2),
+        Some(1),
+        Some(1),
+        Some(2),
+        Some(0),
+    );
 }
 
 /// `--test_output=all` prints passing tests too; only failed ones are errors.
@@ -3155,14 +3593,18 @@ fn summarize(mapper: &mut OtelMapper, label: &str, status: &str) {
 fn error_logs_drop_passing_test_output() {
     let (mut mapper, _) = mapper_with_logger(LogMode::Errors);
     for shard in ["shard 1 of 2", "shard 2 of 2"] {
-        let out = format!("==================== Test output for //:ok ({shard}):\nall good\n{TEST_OUTPUT_END}");
+        let out = format!(
+            "==================== Test output for //:ok ({shard}):\nall good\n{TEST_OUTPUT_END}"
+        );
         mapper.on_progress(Some("INFO: From Testing //:ok:\n"), Some(&out), None);
     }
     summarize(&mut mapper, "//:ok", "PASSED");
     assert_eq!(mapper.log_records, 0);
 
     for shard in ["shard 1 of 2", "shard 2 of 2"] {
-        let out = format!("==================== Test output for //:flaky ({shard}):\nboom\n{TEST_OUTPUT_END}");
+        let out = format!(
+            "==================== Test output for //:flaky ({shard}):\nboom\n{TEST_OUTPUT_END}"
+        );
         mapper.on_progress(None, Some(&out), None);
     }
     assert_eq!(mapper.log_records, 0, "held until the TestSummary");
@@ -3175,7 +3617,10 @@ fn error_logs_drop_passing_test_output() {
 
     summarize(&mut mapper, "//:flaky", "PASSED");
     mapper.on_progress(None, Some(&late), None);
-    assert_eq!(mapper.log_records, 4, "another configuration passing keeps the failure");
+    assert_eq!(
+        mapper.log_records, 4,
+        "another configuration passing keeps the failure"
+    );
 
     mapper.finish();
     assert_eq!(mapper.log_records, 4);
@@ -3190,22 +3635,34 @@ fn held_test_output_is_capped() {
     }
     assert_eq!(mapper.error_logs.pending_blocks, MAX_LOG_RECORDS as usize);
     summarize(&mut mapper, "//:t0", "FAILED");
-    assert_eq!(mapper.error_logs.pending_blocks, MAX_LOG_RECORDS as usize - 1);
+    assert_eq!(
+        mapper.error_logs.pending_blocks,
+        MAX_LOG_RECORDS as usize - 1
+    );
     summarize(&mut mapper, &format!("//:t{MAX_LOG_RECORDS}"), "PASSED");
-    assert_eq!(mapper.error_logs.dropped, 0, "a passing label's output is not suppressed");
+    assert_eq!(
+        mapper.error_logs.dropped, 0,
+        "a passing label's output is not suppressed"
+    );
     mapper.finish();
     assert_eq!(mapper.log_records, MAX_LOG_RECORDS);
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_LOGS).as_deref(), Some("2"));
+    assert_eq!(
+        attr_value(&root, BAZEL_TRACE_SUPPRESSED_LOGS).as_deref(),
+        Some("2")
+    );
 }
 
 #[test]
 fn open_error_block_is_emitted_at_finish() {
     let (mut mapper, _) = mapper_with_logger(LogMode::Errors);
     mapper.on_progress(Some("ERROR: boom\naction output\n"), None, None);
-    assert_eq!(mapper.log_records, 0, "block may continue in the next event");
+    assert_eq!(
+        mapper.log_records, 0,
+        "block may continue in the next event"
+    );
     mapper.finish();
     assert_eq!(mapper.log_records, 1);
 }
@@ -3229,7 +3686,10 @@ fn log_records_are_capped_per_invocation() {
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(attr_value(&root, BAZEL_TRACE_SUPPRESSED_LOGS).as_deref(), Some("3"));
+    assert_eq!(
+        attr_value(&root, BAZEL_TRACE_SUPPRESSED_LOGS).as_deref(),
+        Some("3")
+    );
 }
 
 #[test]
@@ -3239,7 +3699,10 @@ fn log_modes_all_and_none() {
     all.on_progress(None, Some("stdout only\n"), None);
     assert_eq!(all.log_records, 3, "one record per non-empty stream");
     all.on_progress(None, Some("partial"), None);
-    assert_eq!(all.log_records, 3, "an unterminated line waits for the next event");
+    assert_eq!(
+        all.log_records, 3,
+        "an unterminated line waits for the next event"
+    );
     all.finish();
     assert_eq!(all.log_records, 4);
 
@@ -3253,7 +3716,13 @@ fn mapper_with_log_bodies(mode: LogMode) -> (OtelMapper, impl Fn() -> Vec<String
     let mut mapper =
         OtelMapper::new(Tracer::new(Sink::default()), Some(Logger::new(sink))).with_log_mode(mode);
     mapper.on_build_started("test-uuid", "build", Some(1_000_000_000), None);
-    (mapper, move || logs.lock().unwrap().iter().map(|l| l.body.clone()).collect())
+    (mapper, move || {
+        logs.lock()
+            .unwrap()
+            .iter()
+            .map(|l| l.body.clone())
+            .collect()
+    })
 }
 
 #[test]
@@ -3261,14 +3730,24 @@ fn secrets_split_across_progress_events_are_redacted() {
     let (mut mapper, bodies) = mapper_with_log_bodies(LogMode::Errors);
     mapper.on_progress(Some("ERROR: fetch --client_env=GITLAB_TOK"), None, None);
     mapper.on_progress(Some("EN=s3cr3t failed\n"), None, None);
-    mapper.on_progress(None, Some("==================== Test output for //:t:\ngit clone https://u:t0k"), None);
+    mapper.on_progress(
+        None,
+        Some("==================== Test output for //:t:\ngit clone https://u:t0k"),
+        None,
+    );
     mapper.on_progress(None, Some("en@host/r.git\n"), None);
     summarize(&mut mapper, "//:t", "FAILED");
     mapper.finish();
     let bodies = bodies();
     assert_eq!(bodies.len(), 2, "{bodies:?}");
-    assert_eq!(bodies[0], "ERROR: fetch --client_env=GITLAB_TOKEN=*** failed");
-    assert_eq!(bodies[1], "==================== Test output for //:t:\ngit clone https://host/r.git");
+    assert_eq!(
+        bodies[0],
+        "ERROR: fetch --client_env=GITLAB_TOKEN=*** failed"
+    );
+    assert_eq!(
+        bodies[1],
+        "==================== Test output for //:t:\ngit clone https://host/r.git"
+    );
 }
 
 #[test]
@@ -3293,7 +3772,8 @@ fn log_record_body_is_capped() {
 fn explicit_cmd_line_drops_url_credentials() {
     let (mut mapper, collector) = mapper_with_collector();
     mapper.on_options_parsed(&[
-        "--build_metadata=REPO_URL=https://gitlab-ci-token:s3cr3t@gitlab.example.com/g/p.git".into(),
+        "--build_metadata=REPO_URL=https://gitlab-ci-token:s3cr3t@gitlab.example.com/g/p.git"
+            .into(),
     ]);
     mapper.finish();
     let spans = collector.snapshot();
@@ -3306,23 +3786,39 @@ fn explicit_cmd_line_drops_url_credentials() {
 
 #[test]
 fn exec_log_spawn_fields_are_logged_escaped() {
-    use crate::logging::{LogCapture, FORGED};
+    use crate::logging::{FORGED, LogCapture};
     let label = format!("//pkg:{FORGED}");
 
     let capture = LogCapture::start();
     let (mut mapper, _) = mapper_with_collector();
     mapper.compact_streaming_active = true;
     mapper.on_action_completed(action_event_for(&label, FORGED, "bazel-out/f.o"));
-    mapper.on_compact_spawn(spawn_exec_with_metrics(&label, FORGED, "bazel-out/f.o", "local", false));
+    mapper.on_compact_spawn(spawn_exec_with_metrics(
+        &label,
+        FORGED,
+        "bazel-out/f.o",
+        "local",
+        false,
+    ));
     capture.assert_escaped();
     drop(capture);
 
     let capture = LogCapture::start();
     let mut mapper = test_mapper();
     mapper.compact_streaming_active = true;
-    mapper.on_compact_spawn(spawn_exec_with_metrics(&label, FORGED, "bazel-out/g.o", "local", false));
+    mapper.on_compact_spawn(spawn_exec_with_metrics(
+        &label,
+        FORGED,
+        "bazel-out/g.o",
+        "local",
+        false,
+    ));
     mapper.finish();
-    assert!(capture.output().contains("no parent context"), "{}", capture.output());
+    assert!(
+        capture.output().contains("no parent context"),
+        "{}",
+        capture.output()
+    );
     capture.assert_escaped();
 }
 
@@ -3338,7 +3834,11 @@ fn action_span_cache_stays_empty_without_compact_streaming() {
     assert!(mapper.action_span_cache.is_empty());
     assert!(mapper.open_actions_by_target.is_empty());
     mapper.finish();
-    assert!(find_span(&collector.snapshot(), |s| s.name == "action CppCompile //pkg:foo").is_some());
+    assert!(
+        find_span(&collector.snapshot(), |s| s.name
+            == "action CppCompile //pkg:foo")
+        .is_some()
+    );
 }
 
 #[test]
@@ -3479,7 +3979,8 @@ fn canary_secret_does_not_leak_across_untrusted_channels() {
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    let action = find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action span");
+    let action =
+        find_span(&spans, |s| s.name.starts_with("action CppCompile")).expect("action span");
     assert!(attr_value(&root, BAZEL_EXPLICIT_CMD_LINE).is_some());
     assert!(attr_value(&root, "bazel.metadata.CI_TOKEN").is_some());
     assert!(attr_value(&root, "bazel.metadata.ARTIFACT_URL").is_some());
@@ -3491,24 +3992,48 @@ fn canary_secret_does_not_leak_across_untrusted_channels() {
     assert!(!emitted_logs.is_empty(), "expected progress error log");
 
     for span in &spans {
-        assert!(!span.name.contains(CANARY), "canary leaked in span name: {}", span.name);
+        assert!(
+            !span.name.contains(CANARY),
+            "canary leaked in span name: {}",
+            span.name
+        );
         for kv in &span.attributes {
             let v = kv.value.to_string();
-            assert!(!v.contains(CANARY), "canary leaked in span attr {}: {v}", kv.key);
+            assert!(
+                !v.contains(CANARY),
+                "canary leaked in span attr {}: {v}",
+                kv.key
+            );
         }
         for ev in &span.events {
-            assert!(!ev.name.contains(CANARY), "canary leaked in event name: {}", ev.name);
+            assert!(
+                !ev.name.contains(CANARY),
+                "canary leaked in event name: {}",
+                ev.name
+            );
             for kv in &ev.attributes {
                 let v = kv.value.to_string();
-                assert!(!v.contains(CANARY), "canary leaked in event attr {}: {v}", kv.key);
+                assert!(
+                    !v.contains(CANARY),
+                    "canary leaked in event attr {}: {v}",
+                    kv.key
+                );
             }
         }
     }
     for log in emitted_logs.iter() {
-        assert!(!log.body.contains(CANARY), "canary leaked in log body: {}", log.body);
+        assert!(
+            !log.body.contains(CANARY),
+            "canary leaked in log body: {}",
+            log.body
+        );
         for kv in &log.attributes {
             let v = kv.value.to_string();
-            assert!(!v.contains(CANARY), "canary leaked in log attr {}: {v}", kv.key);
+            assert!(
+                !v.contains(CANARY),
+                "canary leaked in log attr {}: {v}",
+                kv.key
+            );
         }
     }
 }

@@ -30,8 +30,8 @@
 //!     Aggregate `BuildMetrics` stay on the root span regardless.
 //! ```
 
-use crate::otel::span::{Context, KeyValue, Logger, Span, SpanContext, SpanKind, Status, Tracer};
 use crate::logging::safe;
+use crate::otel::span::{Context, KeyValue, Logger, Span, SpanContext, SpanKind, Status, Tracer};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -48,22 +48,21 @@ use super::attributes::*;
 use super::redact::Redactor;
 mod action_attrs;
 mod actions;
-mod test_results;
 mod finalization;
 mod lifecycle;
 mod metrics;
 mod progress;
-mod test_attrs;
 mod targets;
+mod test_attrs;
+mod test_results;
 mod utils;
 
 use self::action_attrs::{action_status, build_action_attrs, build_action_span_name};
 use self::test_attrs::{build_test_attrs, build_test_span_name, test_status};
 use self::utils::{
-    detect_workspace_name, nanos_to_system_time, read_git_info, repository_name_from_url,
-    resolve_existing_under, resolve_under, spawn_time_range, strip_ansi, strip_url_credentials,
-    wall_clock_now_nanos,
-    COMMAND_LINE_CAP_BYTES, ROOT_SPAN_NAME_CAP_BYTES,
+    COMMAND_LINE_CAP_BYTES, ROOT_SPAN_NAME_CAP_BYTES, detect_workspace_name, nanos_to_system_time,
+    read_git_info, repository_name_from_url, resolve_existing_under, resolve_under,
+    spawn_time_range, strip_ansi, strip_url_credentials, wall_clock_now_nanos,
 };
 
 pub use self::progress::LogMode;
@@ -257,7 +256,6 @@ struct ConfiguredTarget {
     test_size: Option<String>,
 }
 
-
 /// Maps BEP events to OpenTelemetry spans.
 pub struct OtelMapper {
     tracer: Tracer,
@@ -339,7 +337,6 @@ pub struct OtelMapper {
     /// Root span end derived from start + wallTimeInMs when BuildMetrics provides it.
     /// Takes precedence over finish_time_nanos so duration matches Bazel's wall time.
     root_span_end_from_wall_nanos: Option<i64>,
-
 
     /// True once a compact-log tailer has been wired in (whether via
     /// [`Self::on_exec_log_detected`] in prod or a test helper). Drives
@@ -442,10 +439,7 @@ pub struct OtelMapper {
 }
 
 impl OtelMapper {
-    pub fn new(
-        tracer: Tracer,
-        logger: Option<Logger>,
-    ) -> Self {
+    pub fn new(tracer: Tracer, logger: Option<Logger>) -> Self {
         Self {
             tracer: tracer.scoped(),
             root_context: None,
@@ -526,7 +520,9 @@ impl OtelMapper {
 
     /// Boundary for reads of client-supplied paths in this trace.
     fn trusted_root(&self) -> Option<&std::path::Path> {
-        self.workspace_root.as_deref().or(self.workspace_directory.as_deref())
+        self.workspace_root
+            .as_deref()
+            .or(self.workspace_directory.as_deref())
     }
 
     /// Override the per-message cap used when parsing the execution log.
@@ -670,29 +666,6 @@ impl OtelMapper {
         self.tracer.build_with_context(builder, parent)
     }
 
-    /// Build a child span, set its status, and end it. Returns the finished
-    /// span's `SpanContext` for cache/linking purposes.
-    fn build_and_end_child_span(
-        &self,
-        parent: &Context,
-        name: String,
-        kind: SpanKind,
-        attrs: Vec<KeyValue>,
-        status: Status,
-        start_time: Option<i64>,
-        end_time: Option<i64>,
-    ) -> SpanContext {
-        let mut span = self.build_child_span(parent, name, kind, attrs, start_time);
-        let span_cx = span.span_context().clone();
-        span.set_status(status);
-        if let Some(nanos) = end_time {
-            span.end_with_timestamp(nanos_to_system_time(nanos));
-        } else {
-            span.end();
-        }
-        span_cx
-    }
-
     /// Lazily create a group span (e.g. "skipped targets") under the root
     /// span. Returns the existing context if already created.
     fn ensure_group_span(
@@ -765,7 +738,10 @@ impl OtelMapper {
     /// Defaults from the workspace's `.git`; BuildMetadata, which Bazel posts
     /// after BuildStarted, overrides them.
     fn set_git_fallback(&self, workspace_dir: &std::path::Path) {
-        let git = read_git_info(workspace_dir, self.workspace_root.as_deref().unwrap_or(workspace_dir));
+        let git = read_git_info(
+            workspace_dir,
+            self.workspace_root.as_deref().unwrap_or(workspace_dir),
+        );
         if let Some(url) = git.url {
             self.set_repository_url(&url);
         }
@@ -780,7 +756,8 @@ impl OtelMapper {
     fn set_repository_url(&self, url: &str) {
         let url = strip_url_credentials(url);
         if let Some(name) = repository_name_from_url(&url) {
-            self.tracer.set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
+            self.tracer
+                .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
         }
         self.set_vcs_attrs([VCS_REPOSITORY_URL, GIT_REPOSITORY_URL], url);
     }
@@ -790,7 +767,8 @@ impl OtelMapper {
             return;
         }
         for key in keys {
-            self.tracer.set_shared_attribute(KeyValue::new(key, value.clone()));
+            self.tracer
+                .set_shared_attribute(KeyValue::new(key, value.clone()));
         }
     }
 
@@ -968,7 +946,9 @@ impl OtelMapper {
     /// End all remaining spans (call after last BEP event).
     pub fn finish(&mut self) {
         let _finalizing = self.tracer.enter_finalization();
-        let effective_end = self.root_span_end_from_wall_nanos.or(self.finish_time_nanos);
+        let effective_end = self
+            .root_span_end_from_wall_nanos
+            .or(self.finish_time_nanos);
 
         // Drain the compact-log tailer's post-`close()` final chunk before
         // sealing any spans. zstd-jni's 128 KiB input buffer means the last
@@ -989,8 +969,11 @@ impl OtelMapper {
         // Synthesise parent action spans for them.
         self.synthesise_orphan_actions(self.trace_policy.max_action_spans().saturating_sub(kept));
 
-        let mut deferred: Vec<_> = std::mem::take(&mut self.deferred_targets).into_values().collect();
-        deferred.sort_by(|a, b| (a.event_time_nanos, &a.label).cmp(&(b.event_time_nanos, &b.label)));
+        let mut deferred: Vec<_> = std::mem::take(&mut self.deferred_targets)
+            .into_values()
+            .collect();
+        deferred
+            .sort_by(|a, b| (a.event_time_nanos, &a.label).cmp(&(b.event_time_nanos, &b.label)));
         for t in deferred {
             self.complete_target(&t.label, t.success, &t.tags, t.event_time_nanos);
         }
@@ -1074,7 +1057,9 @@ impl OtelMapper {
                 Some(code) => Status::Error {
                     description: Cow::Owned(format!("exit code {code}")),
                 },
-                None if self.shut_down => Status::error("conduit shut down before the build finished"),
+                None if self.shut_down => {
+                    Status::error("conduit shut down before the build finished")
+                }
                 None => Status::Unset,
             };
             cx.span().set_status(status);
@@ -1097,4 +1082,3 @@ impl OtelMapper {
 
 #[cfg(test)]
 mod tests;
-

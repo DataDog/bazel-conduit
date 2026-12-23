@@ -27,7 +27,10 @@ fn started(uuid: &str, command: &str, workspace: &str) -> BuildEvent {
         workspace_directory: workspace.into(),
         ..Default::default()
     };
-    event(Id::Started(BuildStartedId {}), Some(Payload::Started(started)))
+    event(
+        Id::Started(BuildStartedId {}),
+        Some(Payload::Started(started)),
+    )
 }
 
 fn options(explicit_cmd_line: &[&str]) -> BuildEvent {
@@ -41,21 +44,33 @@ fn options_with_cmd_line(cmd_line: &[&str], explicit_cmd_line: &[&str]) -> Build
         explicit_cmd_line: strings(explicit_cmd_line),
         ..Default::default()
     };
-    event(Id::OptionsParsed(OptionsParsedId {}), Some(Payload::OptionsParsed(options)))
+    event(
+        Id::OptionsParsed(OptionsParsedId {}),
+        Some(Payload::OptionsParsed(options)),
+    )
 }
 
 #[test]
 fn router_started_and_finished_no_panic() {
     let mut router = EventRouter::new();
     router
-        .route_build_event(&started("11111111-1111-1111-1111-111111111111", "build", "/tmp/ws"), None)
+        .route_build_event(
+            &started("11111111-1111-1111-1111-111111111111", "build", "/tmp/ws"),
+            None,
+        )
         .unwrap();
     let finished = BuildFinished {
         exit_code: Some(Default::default()),
         ..Default::default()
     };
     router
-        .route_build_event(&event(Id::BuildFinished(BuildFinishedId {}), Some(Payload::Finished(finished))), None)
+        .route_build_event(
+            &event(
+                Id::BuildFinished(BuildFinishedId {}),
+                Some(Payload::Finished(finished)),
+            ),
+            None,
+        )
         .unwrap();
     router.finish();
 
@@ -75,11 +90,17 @@ fn router_handles_unknown_event_gracefully() {
 fn router_reset_clears_state() {
     let mut router = EventRouter::new();
     router
-        .route_build_event(&started("22222222-2222-2222-2222-222222222222", "test", ""), None)
+        .route_build_event(
+            &started("22222222-2222-2222-2222-222222222222", "test", ""),
+            None,
+        )
         .unwrap();
     assert_eq!(router.summary().command.as_deref(), Some("test"));
     router
-        .route_build_event(&started("33333333-3333-3333-3333-333333333333", "build", ""), None)
+        .route_build_event(
+            &started("33333333-3333-3333-3333-333333333333", "build", ""),
+            None,
+        )
         .unwrap();
     assert_eq!(router.summary().command.as_deref(), Some("build"));
 }
@@ -88,7 +109,10 @@ fn router_reset_clears_state() {
 fn exec_log_is_ignored_without_opt_in() {
     let mut router = EventRouter::new();
     router
-        .route_build_event(&options(&["--execution_log_compact_file=/tmp/exec.log"]), None)
+        .route_build_event(
+            &options(&["--execution_log_compact_file=/tmp/exec.log"]),
+            None,
+        )
         .unwrap();
     assert!(router.summary().exec_log.is_none());
 }
@@ -97,13 +121,20 @@ fn exec_log_is_ignored_without_opt_in() {
 fn exec_log_path_is_captured_with_opt_in() {
     let mut router = EventRouter::new().with_exec_log(true);
     router
-        .route_build_event(&started("44444444-4444-4444-4444-444444444444", "build", "/tmp/ws"), None)
+        .route_build_event(
+            &started("44444444-4444-4444-4444-444444444444", "build", "/tmp/ws"),
+            None,
+        )
         .unwrap();
     router
         .route_build_event(&options(&["--execution_log_compact_file=exec.log"]), None)
         .unwrap();
     assert_eq!(
-        router.summary().exec_log.as_ref().map(|p| p.to_string_lossy().to_string()),
+        router
+            .summary()
+            .exec_log
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
         Some("exec.log".to_string())
     );
 }
@@ -115,7 +146,10 @@ fn exec_log_path_is_captured_with_opt_in() {
 fn exec_log_path_follows_config_expansion() {
     let mut router = EventRouter::new().with_exec_log(true);
     router
-        .route_build_event(&started("55555555-5555-5555-5555-555555555555", "build", "/tmp/ws"), None)
+        .route_build_event(
+            &started("55555555-5555-5555-5555-555555555555", "build", "/tmp/ws"),
+            None,
+        )
         .unwrap();
     router
         .route_build_event(
@@ -131,7 +165,11 @@ fn exec_log_path_follows_config_expansion() {
         )
         .unwrap();
     assert_eq!(
-        router.summary().exec_log.as_ref().map(|p| p.to_string_lossy().to_string()),
+        router
+            .summary()
+            .exec_log
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
         Some("b.zst".to_string())
     );
 }
