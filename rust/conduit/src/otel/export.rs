@@ -1015,14 +1015,13 @@ mod tests {
             }
         }
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(RejectBad))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
         let config = ExportConfig::Otlp {
             otlp: OtlpConfig {
@@ -1060,14 +1059,13 @@ mod tests {
             }
         }
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(LogsServiceServer::new(Accept))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
         let config = ExportConfig::Otlp {
             otlp: OtlpConfig {
@@ -1157,14 +1155,13 @@ mod tests {
         }
 
         let rpcs = Arc::new(AtomicUsize::new(0));
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(CountRpcs(rpcs.clone())))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
         let config = ExportConfig::Otlp {
             otlp: OtlpConfig {
@@ -1266,14 +1263,13 @@ mod tests {
             }
         }
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(SlowAccept))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
         let config = ExportConfig::Otlp {
             otlp: OtlpConfig {
@@ -1314,14 +1310,13 @@ mod tests {
             }
         }
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(SlowAccept))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
         let config = ExportConfig::Otlp {
             otlp: OtlpConfig {
@@ -1387,14 +1382,13 @@ mod tests {
             }
         }
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(Accept))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
         let config = ExportConfig::Otlp {
             otlp: OtlpConfig {

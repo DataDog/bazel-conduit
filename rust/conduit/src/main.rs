@@ -465,6 +465,15 @@ mod tests {
             "{rendered}"
         );
 
+        let valid_unix = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "unix:///tmp/otlp.sock".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        assert!(format_export_config(&valid_unix).contains("endpoint: \"unix:///tmp/otlp.sock\""));
+
         let unix_with_query = ExportConfig::Otlp {
             otlp: OtlpConfig {
                 endpoint: "unix:///tmp/otlp.sock?api_key=review-marker#frag".to_string(),
@@ -475,10 +484,7 @@ mod tests {
         let rendered = format_export_config(&unix_with_query);
         assert!(!rendered.contains("api_key"), "{rendered}");
         assert!(!rendered.contains("review-marker"), "{rendered}");
-        assert!(
-            rendered.contains("endpoint: \"unix:///tmp/otlp.sock\""),
-            "{rendered}"
-        );
+        assert!(rendered.contains("endpoint: \"<invalid>\""), "{rendered}");
 
         let schemeless = ExportConfig::Otlp {
             otlp: OtlpConfig {

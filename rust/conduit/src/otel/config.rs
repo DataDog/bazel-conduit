@@ -163,8 +163,11 @@ impl OtlpConfig {
 
     pub fn validate_endpoint(&self) -> anyhow::Result<()> {
         if let Some(rest) = self.endpoint.strip_prefix("unix:") {
+            anyhow::ensure!(
+                !rest.contains(['?', '#']),
+                "invalid OTLP endpoint: unix: URI must not include query or fragment"
+            );
             let path = rest.strip_prefix("//").unwrap_or(rest);
-            let path = path.split(['?', '#']).next().unwrap_or("");
             anyhow::ensure!(
                 !path.is_empty(),
                 "invalid OTLP endpoint: unix: URI must include a socket path"
@@ -187,9 +190,16 @@ impl OtlpConfig {
                     .rsplit_once('@')
                     .map_or(raw_authority, |(_, hp)| hp);
                 let explicit_port = if let Some(after_ipv6) = hostport.strip_prefix('[') {
-                    after_ipv6
-                        .split_once(']')
-                        .and_then(|(_, rest)| rest.strip_prefix(':'))
+                    let Some((_, rest)) = after_ipv6.split_once(']') else {
+                        anyhow::bail!("invalid OTLP endpoint: malformed IPv6 host");
+                    };
+                    if rest.is_empty() {
+                        None
+                    } else if let Some(port) = rest.strip_prefix(':') {
+                        Some(port)
+                    } else {
+                        anyhow::bail!("invalid OTLP endpoint: malformed IPv6 authority");
+                    }
                 } else {
                     hostport.split_once(':').map(|(_, port)| port)
                 };
@@ -216,19 +226,14 @@ impl OtlpConfig {
     }
 
     /// Returns a log-safe endpoint representation: scheme://host[:port]
-    /// for http:// (stripping userinfo, path, query, and fragment), unix:
-    /// without query or fragment, or "<invalid>" for unvalidated endpoints.
+    /// for http:// (stripping userinfo, path, query, and fragment), the
+    /// validated unix: socket URI, or "<invalid>" for unvalidated endpoints.
     pub fn redacted_endpoint(&self) -> String {
         if self.validate_endpoint().is_err() {
             return "<invalid>".to_string();
         }
         if self.endpoint.starts_with("unix:") {
-            return self
-                .endpoint
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("<invalid>")
-                .to_string();
+            return self.endpoint.clone();
         }
         let Ok(uri) = self.endpoint.parse::<tonic::transport::Uri>() else {
             return "<invalid>".to_string();
@@ -662,10 +667,14 @@ mod tests {
             "http://127.0.0.1:non-numeric",
             "http://[::1]:65536",
             "http://[::1]:",
+            "http://[::1]suffix:65536",
+            "http://[::1]suffix",
             "unix:",
             "unix://",
             "unix://?api_key=secret",
             "unix:?api_key=secret",
+            "unix:///tmp/conduit.sock?api_key=secret",
+            "unix:///tmp/conduit.sock#frag",
             "not a uri",
         ] {
             let cfg = OtlpConfig {
@@ -683,7 +692,9 @@ mod tests {
             "myuser:s3cr3t@otlp.example.com:4317",
             "myuser:s3cr3t@host/bad path",
             "http://myuser:s3cr3t@127.0.0.1:65536",
+            "http://myuser:s3cr3t@[::1]suffix:65536",
             "unix://?myuser=s3cr3t",
+            "unix:///tmp/conduit.sock?myuser=s3cr3t",
         ] {
             let cfg = OtlpConfig {
                 endpoint: secret_endpoint.into(),
