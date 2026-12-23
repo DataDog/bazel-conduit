@@ -389,21 +389,14 @@ fn format_export_config(config: &ExportConfig) -> String {
             service_name(resource),
             resource.attributes.len(),
         ),
-        ExportConfig::Otlp { otlp, resource } => {
-            let endpoint = if otlp.validate_endpoint().is_ok() {
-                conduit_lib::otel::redact::strip_url_credentials(&otlp.endpoint)
-            } else {
-                std::borrow::Cow::Borrowed("<invalid>")
-            };
-            format!(
-                "Otlp {{ endpoint: {:?}, timeout_ms: {}, max_export_batch_size: {}, service_name: {:?}, resource_attributes: {} }}",
-                endpoint.as_ref(),
-                otlp.timeout.as_millis(),
-                otlp.max_export_batch_size,
-                service_name(resource),
-                resource.attributes.len(),
-            )
-        }
+        ExportConfig::Otlp { otlp, resource } => format!(
+            "Otlp {{ endpoint: {:?}, timeout_ms: {}, max_export_batch_size: {}, service_name: {:?}, resource_attributes: {} }}",
+            otlp.redacted_endpoint(),
+            otlp.timeout.as_millis(),
+            otlp.max_export_batch_size,
+            service_name(resource),
+            resource.attributes.len(),
+        ),
     }
 }
 
@@ -429,10 +422,11 @@ mod tests {
 
     #[test]
     fn startup_export_config_log_strips_otlp_endpoint_credentials() {
-        let resource = ResourceConfig::new(
-            "bazel-ci",
-            vec![("secret.tag".to_string(), "s3cr3t_attr".to_string())],
-        );
+        let resource = ResourceConfig::resolve(
+            Some("bazel-ci"),
+            env_map(&[("OTEL_RESOURCE_ATTRIBUTES", "secret.tag=s3cr3t_attr")]),
+        )
+        .unwrap();
         let otlp = ExportConfig::Otlp {
             otlp: OtlpConfig {
                 endpoint: "http://myuser:s3cr3t@otlp.example.com:4317/v1".to_string(),
@@ -447,12 +441,43 @@ mod tests {
         assert!(!rendered.contains("secret.tag"), "{rendered}");
         assert_eq!(
             rendered,
-            "Otlp { endpoint: \"http://otlp.example.com:4317/v1\", timeout_ms: 3500, max_export_batch_size: 512, service_name: \"bazel-ci\", resource_attributes: 1 }"
+            "Otlp { endpoint: \"http://otlp.example.com:4317\", timeout_ms: 3500, max_export_batch_size: 512, service_name: \"bazel-ci\", resource_attributes: 1 }"
         );
         assert_eq!(format_export_config(&ExportConfig::None), "None");
         assert_eq!(
             format_export_config(&ExportConfig::Stdout { resource }),
             "Stdout { service_name: \"bazel-ci\", resource_attributes: 1 }"
+        );
+
+        let with_query = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "http://127.0.0.1:4317/v1?api_key=review-marker#frag".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let rendered = format_export_config(&with_query);
+        assert!(!rendered.contains("api_key"), "{rendered}");
+        assert!(!rendered.contains("review-marker"), "{rendered}");
+        assert!(!rendered.contains("frag"), "{rendered}");
+        assert!(
+            rendered.contains("endpoint: \"http://127.0.0.1:4317\""),
+            "{rendered}"
+        );
+
+        let unix_with_query = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "unix:///tmp/otlp.sock?api_key=review-marker#frag".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let rendered = format_export_config(&unix_with_query);
+        assert!(!rendered.contains("api_key"), "{rendered}");
+        assert!(!rendered.contains("review-marker"), "{rendered}");
+        assert!(
+            rendered.contains("endpoint: \"unix:///tmp/otlp.sock\""),
+            "{rendered}"
         );
 
         let schemeless = ExportConfig::Otlp {

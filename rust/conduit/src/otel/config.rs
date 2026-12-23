@@ -38,7 +38,8 @@ impl Default for ResourceConfig {
 }
 
 impl ResourceConfig {
-    pub fn new(service_name: impl Into<String>, attributes: Vec<(String, String)>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(service_name: impl Into<String>, attributes: Vec<(String, String)>) -> Self {
         Self {
             service_name: service_name.into(),
             attributes,
@@ -193,6 +194,34 @@ impl OtlpConfig {
         Ok(())
     }
 
+    /// Returns a log-safe endpoint representation: scheme://host[:port]
+    /// for http:// (stripping userinfo, path, query, and fragment), unix:
+    /// without query or fragment, or "<invalid>" for unvalidated endpoints.
+    pub fn redacted_endpoint(&self) -> String {
+        if self.validate_endpoint().is_err() {
+            return "<invalid>".to_string();
+        }
+        if self.endpoint.starts_with("unix:") {
+            return self
+                .endpoint
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("<invalid>")
+                .to_string();
+        }
+        let Ok(uri) = self.endpoint.parse::<tonic::transport::Uri>() else {
+            return "<invalid>".to_string();
+        };
+        let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
+        let Some(host) = uri.host().filter(|h| !h.is_empty()) else {
+            return "<invalid>".to_string();
+        };
+        match uri.port_u16() {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        }
+    }
+
     pub fn connect_lazy(&self) -> anyhow::Result<tonic::transport::Channel> {
         self.validate_endpoint()?;
         let endpoint = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
@@ -232,8 +261,19 @@ fn parse_resource_attributes(raw: &str) -> Vec<(String, String)> {
             warn!("Ignoring malformed OTEL_RESOURCE_ATTRIBUTES entry without '='");
             continue;
         };
-        let key = raw_key.trim_ascii();
-        if key.is_empty() {
+        let raw_key = raw_key.trim_ascii();
+        let key = match percent_decode(raw_key) {
+            Ok(decoded) => decoded,
+            Err(reason) => {
+                warn!(
+                    key = %safe(raw_key),
+                    reason,
+                    "Ignoring OTEL_RESOURCE_ATTRIBUTES entry with invalid key"
+                );
+                continue;
+            }
+        };
+        if key.trim_ascii().is_empty() {
             warn!("Ignoring OTEL_RESOURCE_ATTRIBUTES entry with empty key");
             continue;
         }
@@ -241,17 +281,17 @@ fn parse_resource_attributes(raw: &str) -> Vec<(String, String)> {
             Ok(decoded) => decoded,
             Err(reason) => {
                 warn!(
-                    key = %safe(key),
+                    key = %safe(&key),
                     reason,
                     "Ignoring OTEL_RESOURCE_ATTRIBUTES entry with invalid value"
                 );
                 continue;
             }
         };
-        if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == &key) {
             *existing = value;
         } else {
-            attrs.push((key.to_string(), value));
+            attrs.push((key, value));
         }
     }
     attrs
@@ -379,7 +419,7 @@ mod tests {
             None,
             env_map(&[(
                 "OTEL_RESOURCE_ATTRIBUTES",
-                " env = prod , msg=hello%20world , plus=a+b , eq=x=y , empty= , env=staging , , ",
+                " env = prod , msg=hello%20world , plus=a+b , eq=x=y , empty= , env=staging , review%3Dkey=platform%2Cci , a%2Eb=1 , a.b=2 , , ",
             )]),
         )
         .unwrap();
@@ -391,8 +431,36 @@ mod tests {
                 ("plus".into(), "a+b".into()),
                 ("eq".into(), "x=y".into()),
                 ("empty".into(), "".into()),
+                ("review=key".into(), "platform,ci".into()),
+                ("a.b".into(), "2".into()),
             ]
         );
+
+        let encoded_service = ResourceConfig::resolve(
+            None,
+            env_map(&[(
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service%2Ename=encoded-svc,team=devx",
+            )]),
+        )
+        .unwrap();
+        assert_eq!(encoded_service.service_name, "encoded-svc");
+        assert_eq!(encoded_service.log_service_name(), None);
+        assert_eq!(
+            encoded_service.attributes,
+            vec![("team".into(), "devx".into())]
+        );
+
+        let overridden = ResourceConfig::resolve(
+            None,
+            env_map(&[
+                ("OTEL_SERVICE_NAME", "env-svc"),
+                ("OTEL_RESOURCE_ATTRIBUTES", "service%2Ename=encoded-svc"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(overridden.service_name, "env-svc");
+        assert!(overridden.attributes.is_empty());
     }
 
     #[test]
@@ -402,7 +470,7 @@ mod tests {
             None,
             env_map(&[(
                 "OTEL_RESOURCE_ATTRIBUTES",
-                "s3cr3t_no_eq,=s3cr3t_val,bad=%ZZs3cr3t_hex,utf8=%FFs3cr3t_utf8,ok=good",
+                "s3cr3t_no_eq,=s3cr3t_val,%20=s3cr3t_blank_key,bad%ZZ=s3cr3t_bad_key,utf8%FF=s3cr3t_utf8_key,bad=%ZZs3cr3t_hex,utf8=%FFs3cr3t_utf8,ok=good",
             )]),
         )
         .unwrap();
