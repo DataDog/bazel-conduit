@@ -1353,7 +1353,9 @@ mod tests {
 
         // Valid build start establishes the clock at 100s.
         let valid_started = BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::Started(BuildStartedId {})) }),
+            id: Some(BuildEventId {
+                id: Some(Id::Started(BuildStartedId {})),
+            }),
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "uuid-extreme".into(),
                 command: "test".into(),
@@ -1367,7 +1369,9 @@ mod tests {
         // Extreme Started / Action / TestResult / Finished payloads must all yield
         // payload_time_nanos == None and route without panicking or wrapping.
         let extreme_started = BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::Started(BuildStartedId {})) }),
+            id: Some(BuildEventId {
+                id: Some(Id::Started(BuildStartedId {})),
+            }),
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "uuid-bad".into(),
                 command: "test".into(),
@@ -1377,6 +1381,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::payload_time_nanos(&extreme_started), None);
+        let (started_sink, started_collector) = Sink::memory();
+        let mut started_router =
+            super::EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(started_sink), None));
+        started_router
+            .route_build_event(&extreme_started, Some(200_000_000_000))
+            .unwrap();
+        started_router.finish();
+        let started_spans = started_collector.snapshot();
+        let started_root = started_spans
+            .iter()
+            .find(|s| s.parent_span_id == SpanId::INVALID)
+            .expect("root span for malformed Started");
+        assert_eq!(
+            started_root.start_time,
+            UNIX_EPOCH + Duration::from_secs(200),
+            "malformed Started.start_time must fall back to the BES event time"
+        );
 
         let extreme_action = BuildEvent {
             id: Some(BuildEventId {
@@ -1428,7 +1449,9 @@ mod tests {
         }
 
         let extreme_finished = BuildEvent {
-            id: Some(BuildEventId { id: Some(Id::BuildFinished(BuildFinishedId {})) }),
+            id: Some(BuildEventId {
+                id: Some(Id::BuildFinished(BuildFinishedId {})),
+            }),
             payload: Some(Payload::Finished(BuildFinished {
                 finish_time: Some(ts(i64::MIN, i32::MIN)),
                 ..Default::default()

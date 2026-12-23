@@ -370,19 +370,20 @@ fn extract_timing(s: &SpawnExec) -> (Option<i64>, Option<i64>) {
     let Some(m) = s.metrics.as_ref() else {
         return (None, None);
     };
-    let start = m
+    let Some(start) = m
         .start_time
         .as_ref()
-        .and_then(|t| crate::time::timestamp_to_nanos(t.seconds, t.nanos));
-    let total_nanos = match m.total_time.as_ref() {
-        Some(d) => crate::time::duration_to_nanos(d.seconds, d.nanos),
-        None => Some(0),
+        .and_then(|t| crate::time::timestamp_to_nanos(t.seconds, t.nanos))
+    else {
+        return (None, None);
     };
-    let end = match (start, total_nanos) {
-        (Some(s), Some(t)) => s.checked_add(t),
-        _ => None,
-    };
-    (start, end)
+    let end = m
+        .total_time
+        .as_ref()
+        .and_then(|d| crate::time::duration_to_nanos(d.seconds, d.nanos))
+        .and_then(|t| start.checked_add(t))
+        .unwrap_or(start);
+    (Some(start), Some(end))
 }
 
 #[cfg(test)]
@@ -434,12 +435,24 @@ mod tests {
             assert_eq!(extract_timing(&spawn), (None, None));
         }
 
-        // Valid start with overflowing total_time or overflowing start + total keeps start and drops end.
-        for (start, total) in [
-            (ts(10, 0), dur(i64::MAX, 0)),
-            (ts(10, 0), dur(i64::MIN, 0)),
-            (ts(10, 0), dur(0, i32::MIN)),
-            (ts(9_223_372_036, 854_775_800), dur(1, 0)),
+        // Valid start with overflowing total_time or overflowing start + total pins end to start
+        // so emitted spans stay bounded inside their parent instead of falling back to wall clock.
+        let parent_start = 10_000_000_000;
+        let parent_end = 15_000_000_000;
+        let parent_info = ActionSpanInfo {
+            span_context: crate::otel::span::SpanContext::new(
+                crate::otel::span::TraceId::from_bytes([1; 16]),
+                crate::otel::span::SpanId::INVALID,
+            ),
+            start_nanos: Some(parent_start),
+            end_nanos: Some(parent_end),
+        };
+        let redactor = Redactor::new(false, Vec::<&str>::new());
+        for (start, total, expected_span_nanos) in [
+            (ts(12, 0), dur(i64::MAX, 0), 12_000_000_000),
+            (ts(12, 0), dur(i64::MIN, 0), 12_000_000_000),
+            (ts(12, 0), dur(0, i32::MIN), 12_000_000_000),
+            (ts(9_223_372_036, 854_775_800), dur(1, 0), parent_end),
         ] {
             let spawn = SpawnExec {
                 metrics: Some(SpawnMetrics {
@@ -451,7 +464,15 @@ mod tests {
             };
             let (s, e) = extract_timing(&spawn);
             assert!(s.is_some());
-            assert_eq!(e, None);
+            assert_eq!(e, s);
+
+            let (sink, collector) = crate::otel::span::Sink::memory();
+            let tracer = Tracer::new(sink);
+            emit_spawn_span(&tracer, &parent_info, &spawn, &redactor);
+            let spans = collector.snapshot();
+            assert_eq!(spans.len(), 1);
+            let expected = nanos_to_system_time(expected_span_nanos);
+            assert_eq!((spans[0].start_time, spans[0].end_time), (expected, expected));
         }
 
         // Absent total_time still produces a zero-width range at start.
@@ -463,7 +484,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(extract_timing(&no_total), (Some(5_000_000_000), Some(5_000_000_000)));
+        assert_eq!(
+            extract_timing(&no_total),
+            (Some(5_000_000_000), Some(5_000_000_000))
+        );
 
         // spawn_trace_signal and build_spawn_attributes drop overflowing durations instead of wrapping.
         let extreme_durations = SpawnExec {
@@ -479,7 +503,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(spawn_trace_signal(&extreme_durations).3, None);
-        let attrs = build_spawn_attributes(&extreme_durations, &Redactor::new(false, Vec::<&str>::new()));
+        let attrs = build_spawn_attributes(&extreme_durations, &redactor);
         let keys: Vec<&str> = attrs.iter().map(|kv| kv.key.as_ref()).collect();
         assert!(!keys.contains(&BAZEL_SPAWN_EXEC_WALL_TIME_MS));
         assert!(!keys.contains(&BAZEL_SPAWN_QUEUE_TIME_MS));

@@ -1077,21 +1077,19 @@ mod tests {
             type_url: "type.googleapis.com/build_event_stream.BuildEvent".into(),
             value: valid_event.encode_to_vec(),
         });
-        let make_req = |seconds: i64, nanos: i32| PublishBuildToolEventStreamRequest {
-            ordered_build_event: Some(crate::bes_proto::OrderedBuildEvent {
-                sequence_number: 1,
-                event: Some(crate::bes_events::BuildEvent {
-                    event_time: Some(
-                        publish_build_event_proto::build_events_proto::timestamp_proto::google::protobuf::Timestamp {
-                            seconds,
-                            nanos,
-                        },
-                    ),
-                    event: Some(bazel_event.clone()),
+        let make_req = |seconds: i64, nanos: i32| {
+            use publish_build_event_proto::build_events_proto::timestamp_proto::google::protobuf::Timestamp;
+            PublishBuildToolEventStreamRequest {
+                ordered_build_event: Some(crate::bes_proto::OrderedBuildEvent {
+                    sequence_number: 1,
+                    event: Some(crate::bes_events::BuildEvent {
+                        event_time: Some(Timestamp { seconds, nanos }),
+                        event: Some(bazel_event.clone()),
+                    }),
+                    ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            }
         };
 
         match decode_bep_event_from_request(&make_req(10, 500)) {

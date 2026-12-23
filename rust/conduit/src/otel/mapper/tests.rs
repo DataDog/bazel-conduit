@@ -3010,15 +3010,17 @@ fn build_metrics_omit_peak_heap_without_major_gc() {
 
 #[test]
 fn build_metrics_extreme_timing_values_do_not_panic_or_wrap() {
-    use crate::build_event_stream::build_metrics::TimingMetrics;
     use crate::build_event_stream::BuildMetrics;
+    use crate::build_event_stream::build_metrics::TimingMetrics;
     use spawn_proto::duration_proto::google::protobuf::Duration as ProtoDuration;
 
+    let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
+
     for (wall_time_in_ms, critical_path_time) in [
-        (i64::MAX, Some(ProtoDuration { seconds: i64::MAX, nanos: 0 })),
-        (i64::MIN, Some(ProtoDuration { seconds: i64::MIN, nanos: 0 })),
-        (i64::MAX, Some(ProtoDuration { seconds: 1, nanos: i32::MAX })),
-        (i64::MAX, Some(ProtoDuration { seconds: 1, nanos: -1 })),
+        (i64::MAX, Some(dur(i64::MAX, 0))),
+        (i64::MIN, Some(dur(i64::MIN, 0))),
+        (i64::MAX, Some(dur(1, i32::MAX))),
+        (i64::MAX, Some(dur(1, -1))),
     ] {
         let (mut mapper, collector) = mapper_with_collector();
         mapper.on_build_finished(Some(0), Some(5_000_000_000), Some("SUCCESS"));
@@ -3057,7 +3059,10 @@ fn build_metrics_extreme_timing_values_do_not_panic_or_wrap() {
     mapper.finish();
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
-    assert_eq!(root.end_time, super::nanos_to_system_time(i64::MAX - 100_000));
+    assert_eq!(
+        root.end_time,
+        super::nanos_to_system_time(i64::MAX - 100_000)
+    );
 }
 
 #[test]
@@ -3066,10 +3071,7 @@ fn test_result_and_action_extreme_timestamps_do_not_panic_or_wrap() {
     mapper.on_build_finished(Some(0), Some(5_000_000_000), Some("SUCCESS"));
 
     // Overflowing start + duration in on_test_result must not panic or wrap.
-    for (start, dur) in [
-        (Some(i64::MAX - 10), Some(100)),
-        (Some(i64::MIN), Some(-1)),
-    ] {
+    for (start, dur) in [(Some(i64::MAX - 10), Some(100)), (Some(i64::MIN), Some(-1))] {
         mapper.on_test_result(&TestResultEvent {
             label: "//pkg:t",
             status: Some("PASSED"),
@@ -3123,6 +3125,8 @@ fn spawn_time_range_rejects_extreme_and_overflowing_values() {
     use spawn_proto::timestamp_proto::google::protobuf::Timestamp as ProtoTimestamp;
     use spawn_proto::tools::protos::{SpawnExec, SpawnMetrics};
 
+    let ts = |seconds: i64, nanos: i32| ProtoTimestamp { seconds, nanos };
+    let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
     let make = |start: ProtoTimestamp, total: ProtoDuration| SpawnExec {
         metrics: Some(SpawnMetrics {
             start_time: Some(start),
@@ -3133,26 +3137,20 @@ fn spawn_time_range_rejects_extreme_and_overflowing_values() {
     };
 
     assert_eq!(
-        super::utils::spawn_time_range(&make(
-            ProtoTimestamp { seconds: 10, nanos: 500 },
-            ProtoDuration { seconds: 2, nanos: 250 },
-        )),
+        super::utils::spawn_time_range(&make(ts(10, 500), dur(2, 250))),
         Some((10_000_000_500, 12_000_000_750))
     );
 
     for (start, total) in [
-        (ProtoTimestamp { seconds: i64::MAX, nanos: 0 }, ProtoDuration { seconds: 1, nanos: 0 }),
-        (ProtoTimestamp { seconds: i64::MIN, nanos: 0 }, ProtoDuration { seconds: 1, nanos: 0 }),
-        (ProtoTimestamp { seconds: 10, nanos: i32::MAX }, ProtoDuration { seconds: 1, nanos: 0 }),
-        (ProtoTimestamp { seconds: 10, nanos: -1 }, ProtoDuration { seconds: 1, nanos: 0 }),
-        (ProtoTimestamp { seconds: 9_223_372_036, nanos: 854_775_800 }, ProtoDuration { seconds: 1, nanos: 0 }),
-        (ProtoTimestamp { seconds: 10, nanos: 0 }, ProtoDuration { seconds: i64::MAX, nanos: 0 }),
-        (ProtoTimestamp { seconds: 10, nanos: 0 }, ProtoDuration { seconds: 0, nanos: i32::MIN }),
+        (ts(i64::MAX, 0), dur(1, 0)),
+        (ts(i64::MIN, 0), dur(1, 0)),
+        (ts(10, i32::MAX), dur(1, 0)),
+        (ts(10, -1), dur(1, 0)),
+        (ts(9_223_372_036, 854_775_800), dur(1, 0)),
+        (ts(10, 0), dur(i64::MAX, 0)),
+        (ts(10, 0), dur(0, i32::MIN)),
     ] {
-        assert_eq!(
-            super::utils::spawn_time_range(&make(start, total)),
-            None
-        );
+        assert_eq!(super::utils::spawn_time_range(&make(start, total)), None);
     }
 }
 
