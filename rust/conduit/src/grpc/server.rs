@@ -14,9 +14,9 @@ use crate::bes_proto::{
     PublishLifecycleEventRequest,
 };
 use crate::proto_types::Empty;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -49,6 +49,7 @@ struct Session {
     tx: mpsc::WeakSender<RoutedEvent>,
     resumed: watch::Sender<u64>,
     malformed: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -56,6 +57,7 @@ struct AttachedSession {
     tx: mpsc::Sender<RoutedEvent>,
     resumed: watch::Receiver<u64>,
     malformed: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
 }
 
 /// One routing worker (and [`EventRouter`]) per Bazel invocation, keyed by
@@ -117,6 +119,7 @@ impl Sessions {
                     tx,
                     resumed: s.resumed.subscribe(),
                     malformed: Arc::clone(&s.malformed),
+                    finished: Arc::clone(&s.finished),
                 });
             }
         }
@@ -140,6 +143,7 @@ impl Sessions {
         }
         let (tx, rx) = mpsc::channel(ROUTE_CHANNEL_CAPACITY);
         let malformed = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
         let worker = route_stream(
             (self.make_router)(),
             rx,
@@ -157,6 +161,7 @@ impl Sessions {
                     tx: tx.downgrade(),
                     resumed,
                     malformed: Arc::clone(&malformed),
+                    finished: Arc::clone(&finished),
                 },
             );
         }
@@ -164,6 +169,7 @@ impl Sessions {
             tx,
             resumed: resumed_rx,
             malformed,
+            finished,
         })
     }
 }
@@ -261,7 +267,8 @@ pub(crate) async fn route_stream(
 struct SequenceTracker {
     contiguous: i64,
     highest: i64,
-    ahead: BTreeSet<i64>,
+    // Disjoint, non-adjacent inclusive [start, end] intervals above contiguous + 1.
+    ahead: BTreeMap<i64, i64>,
 }
 
 impl SequenceTracker {
@@ -270,16 +277,14 @@ impl SequenceTracker {
         if sequence <= 0 {
             return true;
         }
-        if sequence <= self.contiguous || self.ahead.contains(&sequence) {
+        if sequence <= self.contiguous || self.contains_ahead(sequence) {
             debug!(sequence, "Skipping retransmitted BES event");
             return false;
         }
-        if sequence > self.highest.saturating_add(1) {
-            warn!(
-                sequence,
-                expected = self.highest.saturating_add(1),
-                "BES sequence gap detected"
-            );
+        if let Some(expected) = self.highest.checked_add(1)
+            && sequence > expected
+        {
+            warn!(sequence, expected, "BES sequence gap detected");
         } else if sequence < self.highest {
             warn!(
                 sequence,
@@ -288,27 +293,48 @@ impl SequenceTracker {
             );
         }
         self.highest = self.highest.max(sequence);
-        if sequence == self.contiguous.saturating_add(1) {
+        if self.contiguous.checked_add(1) == Some(sequence) {
             self.contiguous = sequence;
             self.drain_ahead();
         } else {
-            self.ahead.insert(sequence);
-            // Evict the oldest gap if a permanently missing sequence fills the window.
-            if self.ahead.len() > MAX_OUT_OF_ORDER_SEQUENCES
-                && let Some(oldest) = self.ahead.pop_first()
+            self.insert_ahead(sequence);
+            // Cap disjoint intervals against adversarial alternating gaps.
+            if self.ahead.len() > MAX_OUT_OF_ORDER_INTERVALS
+                && let Some((_, end)) = self.ahead.pop_first()
             {
-                self.contiguous = oldest;
+                self.contiguous = end;
                 self.drain_ahead();
             }
         }
         true
     }
 
+    fn contains_ahead(&self, sequence: i64) -> bool {
+        self.ahead
+            .range(..=sequence)
+            .next_back()
+            .is_some_and(|(_, &end)| sequence <= end)
+    }
+
+    fn insert_ahead(&mut self, sequence: i64) {
+        let right_end = sequence
+            .checked_add(1)
+            .and_then(|next| self.ahead.remove(&next))
+            .unwrap_or(sequence);
+        if let Some((&left_start, &left_end)) = self.ahead.range(..sequence).next_back()
+            && left_end.checked_add(1) == Some(sequence)
+        {
+            self.ahead.insert(left_start, right_end);
+        } else {
+            self.ahead.insert(sequence, right_end);
+        }
+    }
+
     fn drain_ahead(&mut self) {
         while let Some(next) = self.contiguous.checked_add(1)
-            && self.ahead.remove(&next)
+            && let Some(end) = self.ahead.remove(&next)
         {
-            self.contiguous = next;
+            self.contiguous = end;
         }
     }
 }
@@ -407,7 +433,6 @@ async fn handle_event_stream<S>(
 {
     let mut event_count: u64 = 0;
     let mut session: Option<(Option<crate::bes_events::StreamId>, bool, AttachedSession)> = None;
-    let mut saw_completion = false;
     let completed = loop {
         match stream.next().await {
             Some(Ok(req)) => {
@@ -458,13 +483,13 @@ async fn handle_event_stream<S>(
                 };
 
                 if is_bes_stream_finished(ordered) {
-                    saw_completion = true;
+                    attached.finished.store(true, Ordering::Release);
                 }
 
                 let routed_event = match decode_bep_event_from_request(&req) {
                     DecodedEvent::Event(event, time) => {
                         if is_bep_completion(&event) {
-                            saw_completion = true;
+                            attached.finished.store(true, Ordering::Release);
                         }
                         (ordered.sequence_number, Some(event), time)
                     }
@@ -502,7 +527,9 @@ async fn handle_event_stream<S>(
             }
             None => {
                 info!("gRPC stream completed ({event_count} events received)");
-                break saw_completion;
+                break session
+                    .as_ref()
+                    .is_some_and(|(_, _, attached)| attached.finished.load(Ordering::Acquire));
             }
             Some(Err(e)) => {
                 error!(error = %safe(&e.to_string()), "Stream error");
@@ -535,8 +562,8 @@ const ROUTE_CHANNEL_CAPACITY: usize = 65536;
 /// independently of the BEP event cadence.
 const EXEC_LOG_PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Cap on buffered out-of-order positive sequence numbers per invocation.
-const MAX_OUT_OF_ORDER_SEQUENCES: usize = 1024;
+/// Cap on disjoint out-of-order positive sequence intervals per invocation.
+const MAX_OUT_OF_ORDER_INTERVALS: usize = 1024;
 
 /// How long an invocation outlives a broken stream. Bazel retransmits only
 /// un-ACKed events on retry, backing off 1s * 1.6^n over 4 attempts (~10s).
@@ -1888,22 +1915,176 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn long_contiguous_run_after_gap_routes_retransmitted_missing_event() {
+        let (tx, rx) = mpsc::channel(2048);
+        let worker = tokio::spawn(route_stream(
+            EventRouter::new(),
+            rx,
+            no_stop(),
+            Arc::default(),
+        ));
+
+        tx.send(started(1, "uuid-long-gap", "build")).await.unwrap();
+        for seq in 3..=1030 {
+            if seq == 500 {
+                tx.send(target_completed(seq, "//pkg:mid")).await.unwrap();
+            } else {
+                tx.send((seq, None, None)).await.unwrap();
+            }
+        }
+        tx.send(target_completed(500, "//pkg:mid_dup"))
+            .await
+            .unwrap();
+        tx.send(target_completed(2, "//pkg:missing")).await.unwrap();
+        tx.send((1031, Some(finished_event(true)), None))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let router = worker.await.unwrap();
+        assert_eq!(router.summary().targets, 2);
+        assert_eq!(router.summary().exit_code, Some(0));
+    }
+
     #[test]
-    fn sequence_tracker_bounds_ahead_set() {
+    fn sequence_tracker_coalesces_intervals_and_bounds_disjoint_gaps() {
         let mut tracker = SequenceTracker::default();
         assert!(tracker.accept(1));
-        // Permanent gap at 2 followed by contiguous run exceeding window collapses ahead.
-        for seq in 3..=(MAX_OUT_OF_ORDER_SEQUENCES as i64 + 10) {
+        for seq in 3..=1030 {
             assert!(tracker.accept(seq));
-            assert!(tracker.ahead.len() <= MAX_OUT_OF_ORDER_SEQUENCES);
         }
+        assert_eq!(tracker.ahead.len(), 1);
+        assert!(!tracker.accept(3));
+        assert!(!tracker.accept(500));
+        assert!(!tracker.accept(1030));
+        assert!(tracker.accept(2));
+        assert_eq!(tracker.contiguous, 1030);
+        assert!(tracker.ahead.is_empty());
+        assert!(!tracker.accept(2));
+
+        // Bridging two disjoint intervals collapses them into one.
+        assert!(tracker.accept(1032));
+        assert!(tracker.accept(1034));
+        assert_eq!(tracker.ahead.len(), 2);
+        assert!(tracker.accept(1033));
+        assert_eq!(tracker.ahead.len(), 1);
+        assert!(tracker.accept(1031));
+        assert_eq!(tracker.contiguous, 1034);
         assert!(tracker.ahead.is_empty());
 
-        // Sparse gaps also keep ahead bounded.
+        // Adversarial alternating gaps keep disjoint interval count bounded.
         let mut sparse = SequenceTracker::default();
-        for i in 1..=(MAX_OUT_OF_ORDER_SEQUENCES as i64 + 50) {
+        for i in 1..=(MAX_OUT_OF_ORDER_INTERVALS as i64 + 50) {
             assert!(sparse.accept(i * 2));
-            assert!(sparse.ahead.len() <= MAX_OUT_OF_ORDER_SEQUENCES);
+            assert!(sparse.ahead.len() <= MAX_OUT_OF_ORDER_INTERVALS);
         }
+
+        // i64::MAX does not overflow.
+        let mut max_tracker = SequenceTracker::default();
+        assert!(max_tracker.accept(i64::MAX - 1));
+        assert!(max_tracker.accept(i64::MAX));
+        assert!(!max_tracker.accept(i64::MAX));
+        assert_eq!(max_tracker.ahead.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_retry_after_build_finished_finalizes_without_grace() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+
+        let (sink, collector) = Sink::memory();
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-overlap".into(),
+            invocation_id: "inv-overlap".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let finish_bep = finished_event(false);
+
+        let (req_tx1, req_rx1) = mpsc::channel(8);
+        let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
+        let rpc1 = tokio::spawn(handle_event_stream(
+            ReceiverStream::new(req_rx1),
+            ack_tx1,
+            Arc::clone(&sessions),
+        ));
+
+        req_tx1
+            .send(Ok(bazel_event_request(
+                Some(stream_id.clone()),
+                1,
+                &started_bep,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx1.recv().await.unwrap().unwrap().sequence_number, 1);
+
+        // Overlapping retry attaches before RPC 1 sends BuildFinished or closes.
+        let (req_tx2, req_rx2) = mpsc::channel(8);
+        let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
+        let rpc2 = tokio::spawn(handle_event_stream(
+            ReceiverStream::new(req_rx2),
+            ack_tx2,
+            Arc::clone(&sessions),
+        ));
+
+        req_tx2
+            .send(Ok(bes_request(
+                Some(stream_id.clone()),
+                2,
+                BesEvent::ConsoleOutput(Default::default()),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 2);
+
+        req_tx1
+            .send(Ok(bazel_event_request(
+                Some(stream_id.clone()),
+                3,
+                &finish_bep,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx1.recv().await.unwrap().unwrap().sequence_number, 3);
+        drop(req_tx1);
+        tokio::time::timeout(Duration::from_secs(1), rpc1)
+            .await
+            .expect("RPC 1 must finish promptly after BuildFinished")
+            .unwrap();
+
+        // RPC 2 sees only a trailing event and closes cleanly: must not wait 60s grace.
+        req_tx2
+            .send(Ok(bes_request(
+                Some(stream_id),
+                4,
+                BesEvent::ConsoleOutput(Default::default()),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 4);
+        drop(req_tx2);
+        tokio::time::timeout(Duration::from_secs(1), rpc2)
+            .await
+            .expect("overlapping retry must observe shared completion and skip grace")
+            .unwrap();
+
+        sessions
+            .drain(Duration::from_secs(1))
+            .await
+            .expect("worker must finalize immediately once both RPCs close");
+        assert!(
+            collector.snapshot().iter().any(|s| s.name == "bazel build"),
+            "root span must be finalized"
+        );
     }
 }
