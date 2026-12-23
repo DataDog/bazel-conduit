@@ -199,8 +199,6 @@ fn short_path(path: &str) -> String {
     }
 }
 
-
-
 /// Backfill curated spawn-derived attributes onto the parent action span.
 ///
 /// Only called for the **first** matching [`SpawnExec`] per action — subsequent
@@ -423,7 +421,12 @@ mod tests {
         let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
 
         // Overflowing start_time degrades to (None, None).
-        for bad_start in [ts(i64::MAX, 0), ts(i64::MIN, 0), ts(10, -1), ts(10, i32::MAX)] {
+        for bad_start in [
+            ts(i64::MAX, 0),
+            ts(i64::MIN, 0),
+            ts(10, -1),
+            ts(10, i32::MAX),
+        ] {
             let spawn = SpawnExec {
                 metrics: Some(SpawnMetrics {
                     start_time: Some(bad_start),
@@ -472,7 +475,10 @@ mod tests {
             let spans = collector.snapshot();
             assert_eq!(spans.len(), 1);
             let expected = nanos_to_system_time(expected_span_nanos);
-            assert_eq!((spans[0].start_time, spans[0].end_time), (expected, expected));
+            assert_eq!(
+                (spans[0].start_time, spans[0].end_time),
+                (expected, expected)
+            );
         }
 
         // Absent total_time still produces a zero-width range at start.

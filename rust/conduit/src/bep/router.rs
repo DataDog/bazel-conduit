@@ -727,12 +727,15 @@ impl EventRouter {
                         .test_attempt_duration
                         .as_ref()
                         .and_then(|d| crate::time::duration_to_nanos(d.seconds, d.nanos));
-                    let (start_time_nanos, duration_nanos) = match (start_time_nanos, duration_nanos) {
-                        (Some(start), Some(duration)) if start.checked_add(duration).is_some() => {
+                    let (start_time_nanos, duration_nanos) =
+                        match (start_time_nanos, duration_nanos) {
                             (Some(start), Some(duration))
-                        }
-                        _ => (event_time_nanos, event_time_nanos.map(|_| 0)),
-                    };
+                                if start.checked_add(duration).is_some() =>
+                            {
+                                (Some(start), Some(duration))
+                            }
+                            _ => (event_time_nanos, event_time_nanos.map(|_| 0)),
+                        };
                     if let Some(mapper) = &mut self.mapper {
                         mapper.on_test_result(&TestResultEvent {
                             label: &label,
@@ -837,8 +840,7 @@ fn payload_time_nanos(event: &BuildEvent) -> Option<i64> {
             let start = t.test_attempt_start.as_ref()?;
             let duration = t.test_attempt_duration.as_ref()?;
             let start_nanos = crate::time::timestamp_to_nanos(start.seconds, start.nanos)?;
-            let duration_nanos =
-                crate::time::duration_to_nanos(duration.seconds, duration.nanos)?;
+            let duration_nanos = crate::time::duration_to_nanos(duration.seconds, duration.nanos)?;
             return start_nanos.checked_add(duration_nanos);
         }
         _ => None,
