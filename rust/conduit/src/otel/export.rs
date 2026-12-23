@@ -1553,10 +1553,9 @@ mod tests {
 
         let trace_attrs = Arc::new(Mutex::new(Vec::new()));
         let log_attrs = Arc::new(Mutex::new(Vec::new()));
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(Capture {
@@ -1567,7 +1566,7 @@ mod tests {
                     trace_attrs: trace_attrs.clone(),
                     log_attrs: log_attrs.clone(),
                 }))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
 
         let config = ExportConfig::Otlp {
@@ -1630,16 +1629,15 @@ mod tests {
             }
         }
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TraceServiceServer::new(DelayedAccept(
                     Duration::from_millis(150),
                 )))
-                .serve(addr),
+                .serve_with_incoming(incoming),
         );
 
         let short_cfg = ExportConfig::Otlp {

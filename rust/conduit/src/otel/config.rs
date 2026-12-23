@@ -164,6 +164,7 @@ impl OtlpConfig {
     pub fn validate_endpoint(&self) -> anyhow::Result<()> {
         if let Some(rest) = self.endpoint.strip_prefix("unix:") {
             let path = rest.strip_prefix("//").unwrap_or(rest);
+            let path = path.split(['?', '#']).next().unwrap_or("");
             anyhow::ensure!(
                 !path.is_empty(),
                 "invalid OTLP endpoint: unix: URI must include a socket path"
@@ -175,8 +176,28 @@ impl OtlpConfig {
         })?;
         match uri.scheme_str() {
             Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
+                let Some(authority) = uri.authority() else {
+                    anyhow::bail!("invalid OTLP endpoint: http:// URI must include a host");
+                };
                 if uri.host().is_none_or(str::is_empty) {
                     anyhow::bail!("invalid OTLP endpoint: http:// URI must include a host");
+                }
+                let raw_authority = authority.as_str();
+                let hostport = raw_authority
+                    .rsplit_once('@')
+                    .map_or(raw_authority, |(_, hp)| hp);
+                let explicit_port = if let Some(after_ipv6) = hostport.strip_prefix('[') {
+                    after_ipv6
+                        .split_once(']')
+                        .and_then(|(_, rest)| rest.strip_prefix(':'))
+                } else {
+                    hostport.split_once(':').map(|(_, port)| port)
+                };
+                if let Some(port_str) = explicit_port {
+                    let valid_port = !port_str.is_empty()
+                        && port_str.bytes().all(|b| b.is_ascii_digit())
+                        && uri.port_u16().is_some_and(|p| p > 0);
+                    anyhow::ensure!(valid_port, "invalid OTLP endpoint: invalid port");
                 }
             }
             Some(scheme) if scheme.eq_ignore_ascii_case("https") => {
@@ -608,6 +629,8 @@ mod tests {
         for valid in [
             "http://localhost:4317",
             "HTTP://127.0.0.1:4317",
+            "http://[::1]:4317",
+            "http://otlp.example.com/v1",
             "http://otlp.example.com:4317/v1",
             "unix:///tmp/otlp.sock",
             "unix:/tmp/otlp.sock",
@@ -633,8 +656,16 @@ mod tests {
             "grpc://localhost:4317",
             "http:///v1",
             "http://user:pass@/",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:non-numeric",
+            "http://[::1]:65536",
+            "http://[::1]:",
             "unix:",
             "unix://",
+            "unix://?api_key=secret",
+            "unix:?api_key=secret",
             "not a uri",
         ] {
             let cfg = OtlpConfig {
@@ -651,6 +682,8 @@ mod tests {
             "ftp://myuser:s3cr3t@otlp.example.com:4317",
             "myuser:s3cr3t@otlp.example.com:4317",
             "myuser:s3cr3t@host/bad path",
+            "http://myuser:s3cr3t@127.0.0.1:65536",
+            "unix://?myuser=s3cr3t",
         ] {
             let cfg = OtlpConfig {
                 endpoint: secret_endpoint.into(),
