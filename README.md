@@ -34,7 +34,7 @@ bazel build //pkg:app                      root: command, patterns, exit code, b
 - **Log records** carry the build's `ERROR:`, `FAIL:` and `WARNING:` output, including a
   failed action's stderr and failed test output, correlated with the trace. See [Logs](#logs).
 
-Traces use `service.name=bazel`.
+Traces and logs default to `service.name=bazel` (configurable via `--service-name` or [OpenTelemetry environment variables](#opentelemetry-environment-variables)).
 
 ## Install
 
@@ -211,7 +211,8 @@ Bazel build can still be replayed successfully.
 | `-p, --port <PORT>` | BES gRPC port. | `8080` |
 | `--max-sessions <COUNT>` | Max concurrent BES invocations (`>= 1`; `0` is rejected). Excess new sessions get gRPC `RESOURCE_EXHAUSTED` (retried by Bazel's BES client); live-session resumes remain allowed. | `256` |
 | `--export <MODE>` | `none`, `stdout` (OTLP-JSON, one request per line), or `otlp` (gRPC). | `none` |
-| `--otlp-endpoint <URL>` | OTLP gRPC endpoint. | `http://localhost:4317` |
+| `--service-name <NAME>` | OpenTelemetry `service.name` resource attribute. Overrides `OTEL_SERVICE_NAME` and `service.name` in `OTEL_RESOURCE_ATTRIBUTES`. | `bazel` |
+| `--otlp-endpoint <URL>` | OTLP gRPC endpoint (`http://` or `https://`). Overrides `OTEL_EXPORTER_OTLP_ENDPOINT`. | `http://localhost:4317` |
 | `--otlp-max-export-batch-size <N>` | Max spans per OTLP export request (`>= 1`; `0` is rejected). Keep requests under the receiver's gRPC message limit (4 MiB by default; OTLP gRPC export also caps estimated batch size at 3 MiB). | `512` |
 | `--trace-profile <PROFILE>` | `lightweight` or `full`. See [Trace profiles](#trace-profiles). | `lightweight` |
 | `--max-action-spans <N>` | Lightweight: how many successful actions (the slowest) keep a span per invocation. | `200` |
@@ -224,6 +225,19 @@ Bazel build can still be replayed successfully.
 | `--no-redact` | Disable the configurable redactor. See [Secret redaction](#secret-redaction). | scrubbing on |
 | `--redact-name-pattern <SUBSTR>` | Replace the default sensitive-name list (repeatable). | built-in list |
 | `-l, --log-level <LEVEL>` | Conduit's own stderr logging: `trace`, `debug`, `info`, `warn`, `error`. | `info` |
+
+### OpenTelemetry environment variables
+
+Conduit honors standard OpenTelemetry SDK environment variables when `--export` is `stdout`
+or `otlp`. Explicit CLI flags always override environment variables, and empty or blank
+environment values are treated as unset.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OTEL_SERVICE_NAME` | Sets `service.name`. Precedence: `--service-name` > `OTEL_SERVICE_NAME` > `service.name` in `OTEL_RESOURCE_ATTRIBUTES` > `bazel`. | `bazel` |
+| `OTEL_RESOURCE_ATTRIBUTES` | Comma-separated `key=value` resource attributes (W3C Baggage list syntax, UTF-8 percent-decoded values, last value wins). Malformed entries are warned and skipped. | none |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP gRPC endpoint fallback when `--otlp-endpoint` is omitted (`--export=otlp`). Must be an `http://` or `https://` URI with a host. | `http://localhost:4317` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | OTLP connect and per-RPC export timeout in positive integer milliseconds (`--export=otlp`, capped at 24 h). Invalid values warn and fall back to the default. | `2000` (2 s) |
 
 ## Trace profiles
 
