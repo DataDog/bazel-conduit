@@ -4,7 +4,6 @@
 use crate::otel::span::{KeyValue, Status};
 use std::borrow::Cow;
 
-
 use super::super::attributes::*;
 use super::TestResultEvent;
 
@@ -61,4 +60,3 @@ pub(super) fn build_test_attrs(ev: &TestResultEvent<'_>) -> Vec<KeyValue> {
 
     attrs
 }
-

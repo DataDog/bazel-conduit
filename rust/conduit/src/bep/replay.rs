@@ -67,7 +67,11 @@ mod tests {
             command: "build".into(),
             ..Default::default()
         };
-        event(Id::Started(BuildStartedId {}), Payload::Started(started), false)
+        event(
+            Id::Started(BuildStartedId {}),
+            Payload::Started(started),
+            false,
+        )
     }
 
     fn finished() -> BuildEvent {
@@ -75,7 +79,11 @@ mod tests {
             exit_code: Some(Default::default()),
             ..Default::default()
         };
-        event(Id::BuildFinished(BuildFinishedId {}), Payload::Finished(finished), true)
+        event(
+            Id::BuildFinished(BuildFinishedId {}),
+            Payload::Finished(finished),
+            true,
+        )
     }
 
     #[test]

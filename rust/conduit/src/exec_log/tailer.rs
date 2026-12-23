@@ -39,11 +39,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::logging::safe;
 use prost::Message;
 use spawn_proto::tools::protos::{ExecLogEntry, SpawnExec};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use crate::logging::safe;
 
 use super::compact::{LimitedReader, State};
 use super::{
@@ -230,14 +230,13 @@ pub fn spawn_with_defaults(path: PathBuf) -> TailerHandle {
 }
 
 fn default_trusted_root(path: &Path) -> PathBuf {
-    let root = if path.is_absolute() {
+    if path.is_absolute() {
         path.parent()
             .and_then(|parent| parent.canonicalize().ok())
             .unwrap_or_else(|| PathBuf::from("."))
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    };
-    root
+    }
 }
 
 fn run(
@@ -263,11 +262,11 @@ fn run(
         reader.read_exact(&mut buf)?;
         let entry = ExecLogEntry::decode(buf.as_slice())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if let Some(spawn) = state.ingest(entry)? {
-            if tx.blocking_send(spawn).is_err() {
-                // Receiver dropped: mapper is gone. Exit quietly.
-                return Ok(());
-            }
+        if let Some(spawn) = state.ingest(entry)?
+            && tx.blocking_send(spawn).is_err()
+        {
+            // Receiver dropped: mapper is gone. Exit quietly.
+            return Ok(());
         }
     }
     Ok(())
@@ -403,10 +402,7 @@ mod tests {
     /// per invocation, but our decoder doesn't actually care because the
     /// underlying file is read as a continuous byte stream.
     fn append_frame(path: &Path, entries: &[ExecLogEntry]) {
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         let mut enc = zstd::Encoder::new(file, 0).unwrap();
         for e in entries {
             let len = e.encoded_len() as u64;
@@ -653,10 +649,18 @@ mod tests {
     async fn decompressed_cap_applies_after_zstd() {
         const CAP: usize = 4096;
         let f = NamedTempFile::new().unwrap();
-        append_frame(f.path(), &spawn_log(&format!("//pkg:{}", "a".repeat(4 * CAP))));
+        append_frame(
+            f.path(),
+            &spawn_log(&format!("//pkg:{}", "a".repeat(4 * CAP))),
+        );
         assert!(std::fs::metadata(f.path()).unwrap().len() < CAP as u64);
 
-        let mut handle = spawn(f.path().to_path_buf(), None, DEFAULT_EXECLOG_MAX_MESSAGE_BYTES, CAP);
+        let mut handle = spawn(
+            f.path().to_path_buf(),
+            None,
+            DEFAULT_EXECLOG_MAX_MESSAGE_BYTES,
+            CAP,
+        );
         let got = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv()).await;
         handle.shutdown();
         let error = loop {
@@ -666,7 +670,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         handle.wait().await.unwrap();
-        assert!(matches!(got, Ok(None)), "oversized spawn must not be delivered");
+        assert!(
+            matches!(got, Ok(None)),
+            "oversized spawn must not be delivered"
+        );
         assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }
 }

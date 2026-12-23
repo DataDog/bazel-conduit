@@ -145,7 +145,8 @@ impl Redactor {
     fn scrub_env_value(&self, val: &str) -> Option<String> {
         // `val` is `NAME` or `NAME=VALUE`. Without `=`, no value is on the wire.
         let (name, _) = val.split_once('=')?;
-        self.name_matches(name).then(|| format!("{name}={REDACTED}"))
+        self.name_matches(name)
+            .then(|| format!("{name}={REDACTED}"))
     }
 
     fn scrub_env_flag(&self, arg: &str) -> Option<String> {
@@ -174,7 +175,10 @@ impl Redactor {
         }
         let rest = arg.strip_prefix("--")?;
         let (name, _) = rest.split_once('=')?;
-        if !name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        if !name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -183,7 +187,13 @@ impl Redactor {
         }
         let norm: String = name
             .bytes()
-            .map(|b| if b == b'-' { '_' } else { (b as char).to_ascii_uppercase() })
+            .map(|b| {
+                if b == b'-' {
+                    '_'
+                } else {
+                    (b as char).to_ascii_uppercase()
+                }
+            })
             .collect();
         self.name_matches_segment(&norm)
             .then(|| format!("--{name}={REDACTED}"))
@@ -305,7 +315,8 @@ impl Redactor {
                                     out.push(q);
                                 }
                                 any_change = true;
-                                state = next_state_after_redaction(token, inner, &s, open_q, close_q);
+                                state =
+                                    next_state_after_redaction(token, inner, &s, open_q, close_q);
                             }
                             None => {
                                 out.push_str(token);
@@ -436,10 +447,10 @@ fn strip_token_quotes(token: &str) -> (Option<char>, &str, Option<char>) {
         return (None, token, None);
     };
     let rest = &token[1..];
-    if scan_quote_state(None, token).is_none() {
-        if let Some(inner) = rest.strip_suffix(q) {
-            return (Some(q), inner, Some(q));
-        }
+    if scan_quote_state(None, token).is_none()
+        && let Some(inner) = rest.strip_suffix(q)
+    {
+        return (Some(q), inner, Some(q));
     }
     (Some(q), rest, None)
 }
@@ -604,8 +615,7 @@ mod tests {
         let r = Redactor::default_enabled();
         let input =
             "--client_env=TOKEN=a --action_env=PASSWORD=b --define=OTHER=c --client_env=PATH=/bin";
-        let expected =
-            "--client_env=TOKEN=*** --action_env=PASSWORD=*** --define=OTHER=c --client_env=PATH=/bin";
+        let expected = "--client_env=TOKEN=*** --action_env=PASSWORD=*** --define=OTHER=c --client_env=PATH=/bin";
         assert_eq!(r.scrub_text(input), expected);
     }
 
@@ -665,7 +675,11 @@ mod tests {
     #[test]
     fn scrub_args_returns_owned_vec_unchanged_when_nothing_to_redact() {
         let r = Redactor::default_enabled();
-        let input = vec!["bazel".to_string(), "build".to_string(), "//x:y".to_string()];
+        let input = vec![
+            "bazel".to_string(),
+            "build".to_string(),
+            "//x:y".to_string(),
+        ];
         assert_eq!(r.scrub_args(&input), input);
     }
 
@@ -677,11 +691,26 @@ mod tests {
                 "--build_metadata=REPO_URL=https://gitlab-ci-token:s3cr3t@gitlab.example.com/g/p.git",
                 "--build_metadata=REPO_URL=https://gitlab.example.com/g/p.git",
             ),
-            ("--remote_cache=grpcs://user:pw@cache.example.com:443", "--remote_cache=grpcs://cache.example.com:443"),
-            ("--bes_backend=grpc://tok@a?b=c@d", "--bes_backend=grpc://a?b=c@d"),
-            ("--client_env=REPO=https://u:p@h/r", "--client_env=REPO=https://h/r"),
-            ("https://a:b@one/x,https://c:d@two/y", "https://one/x,https://two/y"),
-            ("https://u:p@one,https://c:d@two/y", "https://one,https://two/y"),
+            (
+                "--remote_cache=grpcs://user:pw@cache.example.com:443",
+                "--remote_cache=grpcs://cache.example.com:443",
+            ),
+            (
+                "--bes_backend=grpc://tok@a?b=c@d",
+                "--bes_backend=grpc://a?b=c@d",
+            ),
+            (
+                "--client_env=REPO=https://u:p@h/r",
+                "--client_env=REPO=https://h/r",
+            ),
+            (
+                "https://a:b@one/x,https://c:d@two/y",
+                "https://one/x,https://two/y",
+            ),
+            (
+                "https://u:p@one,https://c:d@two/y",
+                "https://one,https://two/y",
+            ),
         ] {
             assert_eq!(r.scrub_arg(arg), expected);
         }
@@ -775,7 +804,13 @@ mod tests {
     #[test]
     fn bare_assignment_ignores_flags_and_non_identifiers() {
         let r = Redactor::default_enabled();
-        for arg in ["--author=y", "-Dpassword=z", "1TOKEN=x", "MY-TOKEN=x", "=TOKEN"] {
+        for arg in [
+            "--author=y",
+            "-Dpassword=z",
+            "1TOKEN=x",
+            "MY-TOKEN=x",
+            "=TOKEN",
+        ] {
             assert_eq!(r.scrub_arg(arg), arg);
         }
     }
@@ -948,10 +983,7 @@ mod tests {
                 "'--client_env=TOKEN=x' \"--password=s3cr3t\" --author=y",
                 "'--client_env=TOKEN=***' \"--password=***\" --author=y",
             ),
-            (
-                "API_TOKEN='a b' next",
-                "API_TOKEN=*** *** next",
-            ),
+            ("API_TOKEN='a b' next", "API_TOKEN=*** *** next"),
             (
                 "'--client_env=TOKEN=a b' next",
                 "'--client_env=TOKEN=*** ***' next",
@@ -976,10 +1008,7 @@ mod tests {
                 "API_TOKEN=\"first second\\\" CANARY\" next",
                 "API_TOKEN=*** *** *** next",
             ),
-            (
-                "API_TOKEN='a b'CANARY next",
-                "API_TOKEN=*** *** next",
-            ),
+            ("API_TOKEN='a b'CANARY next", "API_TOKEN=*** *** next"),
             (
                 "API_TOKEN='a b'\"c CANARY\" next",
                 "API_TOKEN=*** *** *** next",
@@ -992,10 +1021,7 @@ mod tests {
                 "--remote_header --author=y --remote_header --password=s3cr3t --remote_header -X-Api-Key=s3cr3t",
                 "--remote_header --author=y --remote_header --password=*** --remote_header -X-Api-Key=***",
             ),
-            (
-                "echo 'https://u:p@host/r' ok",
-                "echo 'https://host/r' ok",
-            ),
+            ("echo 'https://u:p@host/r' ok", "echo 'https://host/r' ok"),
         ];
 
         for (input, expected) in text_cases {

@@ -59,6 +59,7 @@ impl TrustedRoot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -71,7 +72,9 @@ impl TrustedRoot {
                 }
                 let parent = path
                     .parent()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
+                    })?
                     .canonicalize()?;
                 let name = path.file_name().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "path has no filename")
@@ -114,7 +117,11 @@ impl TrustedRoot {
                     | libc::O_NOFOLLOW
                     | libc::O_CLOEXEC
                     | libc::O_NONBLOCK
-                    | if final_component { 0 } else { libc::O_DIRECTORY };
+                    | if final_component {
+                        0
+                    } else {
+                        libc::O_DIRECTORY
+                    };
                 // Each component is opened relative to the already-open parent,
                 // so renames and symlink swaps cannot escape the root descriptor.
                 let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
@@ -208,9 +215,8 @@ fn final_path_for_handle(file: &File) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; 260];
     loop {
         // SAFETY: `file` keeps `handle` live, and `buf` is writable for `buf.len()` UTF-16 units.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
-        };
+        let len =
+            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -370,4 +376,3 @@ mod tests {
         );
     }
 }
-
