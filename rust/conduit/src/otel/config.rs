@@ -190,9 +190,13 @@ impl OtlpConfig {
                     .rsplit_once('@')
                     .map_or(raw_authority, |(_, hp)| hp);
                 let explicit_port = if let Some(after_ipv6) = hostport.strip_prefix('[') {
-                    let Some((_, rest)) = after_ipv6.split_once(']') else {
+                    let Some((ipv6_literal, rest)) = after_ipv6.split_once(']') else {
                         anyhow::bail!("invalid OTLP endpoint: malformed IPv6 host");
                     };
+                    anyhow::ensure!(
+                        ipv6_literal.parse::<std::net::Ipv6Addr>().is_ok(),
+                        "invalid OTLP endpoint: invalid IPv6 host"
+                    );
                     if rest.is_empty() {
                         None
                     } else if let Some(port) = rest.strip_prefix(':') {
@@ -669,6 +673,8 @@ mod tests {
             "http://[::1]:",
             "http://[::1]suffix:65536",
             "http://[::1]suffix",
+            "http://[]:4317",
+            "http://[not-ipv6]:4317",
             "unix:",
             "unix://",
             "unix://?api_key=secret",
@@ -693,6 +699,7 @@ mod tests {
             "myuser:s3cr3t@host/bad path",
             "http://myuser:s3cr3t@127.0.0.1:65536",
             "http://myuser:s3cr3t@[::1]suffix:65536",
+            "http://myuser:s3cr3t@[not-ipv6]:4317",
             "unix://?myuser=s3cr3t",
             "unix:///tmp/conduit.sock?myuser=s3cr3t",
         ] {
@@ -708,6 +715,10 @@ mod tests {
             assert!(
                 !err.contains("myuser"),
                 "leaked user for {secret_endpoint}: {err}"
+            );
+            assert!(
+                !err.contains("not-ipv6"),
+                "leaked host for {secret_endpoint}: {err}"
             );
         }
 

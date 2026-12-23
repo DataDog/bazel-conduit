@@ -236,8 +236,8 @@ environment values are treated as unset.
 |----------|-------------|---------|
 | `OTEL_SERVICE_NAME` | Sets `service.name`. Precedence: `--service-name` > `OTEL_SERVICE_NAME` > `service.name` in `OTEL_RESOURCE_ATTRIBUTES` > `bazel`. | `bazel` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Comma-separated `key=value` resource attributes (W3C Baggage list syntax, UTF-8 percent-decoded keys and values, last value wins). Malformed entries are warned and skipped. | none |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP gRPC endpoint fallback when `--otlp-endpoint` is omitted (`--export=otlp`). Must be an `http://` (with host) or `unix:` URI; `https://` is rejected because TLS is not supported. | `http://localhost:4317` |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | OTLP connect and per-RPC export timeout in positive integer milliseconds (`--export=otlp`, capped at 24 h). Invalid values warn and fall back to the default. | `2000` (2 s) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP gRPC endpoint fallback when `--otlp-endpoint` is omitted (`--export=otlp`). Must be an `http://` (with host) or Unix-only `unix:` socket URI; `https://` is rejected because TLS is not supported. | `http://localhost:4317` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | OTLP HTTP connect timeout and per-RPC export timeout in positive integer milliseconds (`--export=otlp`, capped at 24 h; `unix:` endpoints are bounded by the per-RPC timeout, and shutdown/replay drain stays bounded by the exporter's drain limits). Invalid values warn and fall back to the default. | `2000` (2 s) |
 
 ## Trace profiles
 
