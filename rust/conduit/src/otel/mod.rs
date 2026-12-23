@@ -3,6 +3,7 @@
 
 //! OTel mapper – BEP events → OpenTelemetry spans.
 
+pub mod config;
 pub mod export;
 pub mod mapper;
 pub mod span;
@@ -13,6 +14,10 @@ pub mod redact {
     pub use conduit_otel_redact::*;
 }
 
-pub use export::{ExportConfig, Exporter, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE};
+pub use config::{
+    DEFAULT_OTLP_ENDPOINT, DEFAULT_OTLP_EXPORT_TIMEOUT, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+    DEFAULT_SERVICE_NAME, OtlpConfig, ResourceConfig,
+};
+pub use export::{ExportConfig, Exporter};
 pub use mapper::{ActionCompletedEvent, LogMode, OtelMapper, TestResultEvent};
-pub use redact::{Redactor, DEFAULT_REDACT_PATTERNS};
+pub use redact::{DEFAULT_REDACT_PATTERNS, Redactor};
