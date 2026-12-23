@@ -20,9 +20,9 @@ use tracing::warn;
 
 /// Per-event cap; a corrupt length prefix must not drive the allocation.
 const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
-// Keep in-flight decoded frames small so large BEP messages (up to MAX_EVENT_BYTES)
-// cannot retain gigabytes in the handoff channel.
-const REPLAY_CHANNEL_CAPACITY: usize = 8;
+// One-frame handoff so large BEP messages (up to MAX_EVENT_BYTES) cannot retain
+// multiple decoded frames in flight simultaneously.
+const REPLAY_CHANNEL_CAPACITY: usize = 1;
 
 fn read_next_event<R: Read>(
     reader: &mut BufReader<R>,
@@ -124,8 +124,10 @@ async fn replay_async_with_timeout<R: Read + Send + 'static>(
                 }
                 Some(_) => false,
             };
-            if should_pace && !exporter.wait_for_replay_capacity(pacing_idle_timeout).await {
-                stalled_at = Some(exporter.exported_total());
+            if should_pace
+                && let Err(stalled) = exporter.wait_for_replay_capacity(pacing_idle_timeout).await
+            {
+                stalled_at = Some(stalled);
             }
         }
         count += 1;
@@ -417,11 +419,23 @@ mod tests {
             "replay should stop pacing after first stall timeout, took {elapsed:?}"
         );
 
+        router.finish();
+        // finish_replay must not spend a second full idle budget when replay
+        // pacing already stalled with zero progress since.
+        let finish_err = exporter.finish_replay().await.unwrap_err();
+        assert!(
+            finish_err.to_string().contains("incomplete replay export"),
+            "unexpected error: {finish_err}"
+        );
+        let total_elapsed = started_at.elapsed();
+        assert!(
+            total_elapsed < Duration::from_millis(600),
+            "replay + finish_replay should stay within one idle budget, took {total_elapsed:?}"
+        );
+
         let (lock, cvar) = &*release;
         *lock.lock().unwrap() = true;
         cvar.notify_all();
-        router.finish();
-        let _ = exporter.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread")]

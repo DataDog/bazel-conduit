@@ -129,6 +129,9 @@ pub struct Exporter {
     queue: Queue,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
+    // Exact `exported_total` observed when replay pacing timed out without progress;
+    // lets `finish_replay` avoid waiting a second full idle budget when still stalled.
+    replay_stalled_at: std::sync::Mutex<Option<u64>>,
 }
 
 impl Exporter {
@@ -184,6 +187,7 @@ impl Exporter {
             },
             stop,
             task,
+            replay_stalled_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -219,18 +223,27 @@ impl Exporter {
     }
 
     /// Yield until the primary export queue has enough free capacity for
-    /// replay to continue without dropping items. Returns `false` if the
-    /// exporter stalls without making progress for `idle_timeout`.
-    pub(crate) async fn wait_for_replay_capacity(&self, idle_timeout: Duration) -> bool {
+    /// replay to continue without dropping items. Returns `Err(exported_total)`
+    /// carrying the exact counter observed when `idle_timeout` fired if the
+    /// exporter stalled without making progress.
+    pub(crate) async fn wait_for_replay_capacity(&self, idle_timeout: Duration) -> Result<(), u64> {
         let low_water = (self.queue.tx.max_capacity() / 2).max(1);
         if self.queue.tx.capacity() >= low_water {
-            return true;
+            *self.replay_stalled_at.lock().unwrap() = None;
+            return Ok(());
         }
         let mut last = self.exported_total();
         loop {
             match tokio::time::timeout(idle_timeout, self.queue.tx.reserve_many(low_water)).await {
-                Ok(Ok(_permits)) => return true,
-                Ok(Err(_closed)) => return false,
+                Ok(Ok(_permits)) => {
+                    *self.replay_stalled_at.lock().unwrap() = None;
+                    return Ok(());
+                }
+                Ok(Err(_closed)) => {
+                    let now = self.exported_total();
+                    *self.replay_stalled_at.lock().unwrap() = Some(now);
+                    return Err(now);
+                }
                 Err(_elapsed) => {
                     let now = self.exported_total();
                     if now > last {
@@ -240,7 +253,8 @@ impl Exporter {
                     warn!(
                         "Exporter did not make progress within {idle_timeout:?}; pausing replay pacing until exports resume"
                     );
-                    return false;
+                    *self.replay_stalled_at.lock().unwrap() = Some(now);
+                    return Err(now);
                 }
             }
         }
@@ -263,11 +277,21 @@ impl Exporter {
     }
 
     /// Offline replay has no server termination deadline. Keep draining while
-    /// exports make progress, but still stop if the receiver stalls.
+    /// exports make progress, but still stop if the receiver stalls. If replay
+    /// pacing already exhausted an idle budget with no progress since, do not
+    /// wait a second full idle timeout.
     pub async fn finish_replay(self) -> anyhow::Result<()> {
-        let counts = self
-            .shutdown_with_timeouts(REPLAY_PACING_IDLE_TIMEOUT, None)
-            .await;
+        let still_stalled = self
+            .replay_stalled_at
+            .lock()
+            .unwrap()
+            .is_some_and(|stalled| self.exported_total() <= stalled);
+        let idle_timeout = if still_stalled {
+            Duration::ZERO
+        } else {
+            REPLAY_PACING_IDLE_TIMEOUT
+        };
+        let counts = self.shutdown_with_timeouts(idle_timeout, None).await;
         anyhow::ensure!(
             counts.dropped_spans == 0 && counts.dropped_logs == 0,
             "incomplete replay export: dropped_spans={} dropped_logs={}",
