@@ -202,14 +202,6 @@ fn is_bes_stream_finished(ordered: &crate::bes_proto::OrderedBuildEvent) -> bool
     )
 }
 
-fn is_bep_completion(event: &crate::build_event_stream::BuildEvent) -> bool {
-    event.last_message
-        || matches!(
-            event.payload,
-            Some(crate::build_event_stream::build_event::Payload::Finished(_))
-        )
-}
-
 /// BES gRPC server.
 pub struct BesServer {
     sessions: Arc<Sessions>,
@@ -269,6 +261,8 @@ struct SequenceTracker {
     highest: i64,
     // Disjoint, non-adjacent inclusive [start, end] intervals above contiguous + 1.
     ahead: BTreeMap<i64, i64>,
+    gaps: u64,
+    regressions: u64,
     evictions: u64,
 }
 
@@ -285,13 +279,25 @@ impl SequenceTracker {
         if let Some(expected) = self.highest.checked_add(1)
             && sequence > expected
         {
-            warn!(sequence, expected, "BES sequence gap detected");
+            self.gaps += 1;
+            if self.gaps.is_power_of_two() {
+                warn!(
+                    sequence,
+                    expected,
+                    gaps = self.gaps,
+                    "BES sequence gap detected"
+                );
+            }
         } else if sequence < self.highest {
-            warn!(
-                sequence,
-                highest = self.highest,
-                "Out-of-order BES sequence regression"
-            );
+            self.regressions += 1;
+            if self.regressions.is_power_of_two() {
+                warn!(
+                    sequence,
+                    highest = self.highest,
+                    regressions = self.regressions,
+                    "Out-of-order BES sequence regression"
+                );
+            }
         }
         self.highest = self.highest.max(sequence);
         if self.contiguous.checked_add(1) == Some(sequence) {
@@ -432,6 +438,12 @@ impl PublishBuildEvent for BesServer {
     }
 }
 
+enum StreamEnd {
+    Finalize,
+    CleanEof,
+    Broken,
+}
+
 async fn handle_event_stream<S>(
     mut stream: S,
     ack_tx: mpsc::Sender<Result<PublishBuildToolEventStreamResponse, Status>>,
@@ -441,14 +453,14 @@ async fn handle_event_stream<S>(
 {
     let mut event_count: u64 = 0;
     let mut session: Option<(Option<crate::bes_events::StreamId>, bool, AttachedSession)> = None;
-    let completed = loop {
+    let end = loop {
         match stream.next().await {
             Some(Ok(req)) => {
                 event_count += 1;
                 let Some(ordered) = req.ordered_build_event.as_ref() else {
                     let status = Status::invalid_argument("missing ordered_build_event");
                     let _ = ack_tx.send(Err(status)).await;
-                    break true;
+                    break StreamEnd::Finalize;
                 };
                 trace!(
                     sequence = ordered.sequence_number,
@@ -469,7 +481,7 @@ async fn handle_event_stream<S>(
                                 "stream_id does not match attached session",
                             );
                             let _ = ack_tx.send(Err(status)).await;
-                            break true;
+                            break StreamEnd::Finalize;
                         }
                         attached
                     }
@@ -484,21 +496,17 @@ async fn handle_event_stream<S>(
                             }
                             Err(status) => {
                                 let _ = ack_tx.send(Err(status)).await;
-                                break true;
+                                break StreamEnd::Finalize;
                             }
                         }
                     }
                 };
 
-                if is_bes_stream_finished(ordered) {
-                    attached.finished.send_replace(true);
-                }
-
+                let mut is_terminal = is_bes_stream_finished(ordered);
                 let routed_event = match decode_bep_event_from_request(&req) {
                     DecodedEvent::Event(event, time) => {
-                        if is_bep_completion(&event) {
-                            attached.finished.send_replace(true);
-                        }
+                        // BuildFinished is followed by BuildMetrics/BuildToolLogs; only last_message ends BEP.
+                        is_terminal |= event.last_message;
                         (ordered.sequence_number, Some(event), time)
                     }
                     DecodedEvent::Ignored => (ordered.sequence_number, None, None),
@@ -521,7 +529,7 @@ async fn handle_event_stream<S>(
                     warn!("Routing worker channel closed");
                     let status = Status::unavailable("conduit is shutting down");
                     let _ = ack_tx.send(Err(status)).await;
-                    break true;
+                    break StreamEnd::Finalize;
                 }
 
                 let response = PublishBuildToolEventStreamResponse {
@@ -530,35 +538,56 @@ async fn handle_event_stream<S>(
                 };
                 if ack_tx.send(Ok(response)).await.is_err() {
                     debug!("ACK channel closed");
-                    break false;
+                    break StreamEnd::Broken;
+                }
+                if is_terminal {
+                    attached.finished.send_replace(true);
                 }
             }
             None => {
                 info!("gRPC stream completed ({event_count} events received)");
-                break session
+                break if session
                     .as_ref()
-                    .is_some_and(|(_, _, attached)| *attached.finished.borrow());
+                    .is_some_and(|(_, _, attached)| *attached.finished.borrow())
+                {
+                    StreamEnd::Finalize
+                } else {
+                    StreamEnd::CleanEof
+                };
             }
             Some(Err(e)) => {
                 error!(error = %safe(&e.to_string()), "Stream error");
                 let _ = ack_tx
                     .send(Err(Status::internal(format!("Stream error: {e}"))))
                     .await;
-                break false;
+                break StreamEnd::Broken;
             }
         }
     };
     // Close the response stream before waiting so clients do not block on grace.
     drop(ack_tx);
-    // Hold resumable sessions open until a retry attaches, completion lands, shutdown starts, or grace expires.
-    if let (false, Some((_, true, mut attached))) = (completed, session) {
+    // Hold resumable sessions open until a retry attaches, shutdown starts, or grace expires
+    // (clean EOF also wakes if an overlapping RPC observes terminal completion).
+    if let Some((_, true, mut attached)) = session {
         let mut stop = sessions.stop.clone();
-        let mut finished = attached.finished.subscribe();
-        tokio::select! {
-            _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
-            _ = attached.resumed.changed() => {}
-            Ok(_) = finished.wait_for(|done| *done) => {}
-            Ok(_) = stop.wait_for(|stopped| *stopped) => {}
+        match end {
+            StreamEnd::Finalize => {}
+            StreamEnd::CleanEof => {
+                let mut finished = attached.finished.subscribe();
+                tokio::select! {
+                    _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
+                    _ = attached.resumed.changed() => {}
+                    Ok(_) = finished.wait_for(|done| *done) => {}
+                    Ok(_) = stop.wait_for(|stopped| *stopped) => {}
+                }
+            }
+            StreamEnd::Broken => {
+                tokio::select! {
+                    _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
+                    _ = attached.resumed.changed() => {}
+                    Ok(_) = stop.wait_for(|stopped| *stopped) => {}
+                }
+            }
         }
         drop(attached.tx);
     }
@@ -1405,7 +1434,7 @@ mod tests {
 
         let (_, target_bep, _) = target_completed(3, "//pkg:rejoined");
         let target_bep = target_bep.unwrap();
-        let finish_bep = finished_event(false);
+        let finish_bep = finished_event(true);
         let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
         handle_event_stream(
             tokio_stream::iter([
@@ -1461,10 +1490,18 @@ mod tests {
 
         let cases = [
             (
-                "inv-finished",
+                "inv-finished-last-message",
                 vec![
-                    bazel_event_request(Some(stream_id("inv-finished")), 1, &started_bep),
-                    bazel_event_request(Some(stream_id("inv-finished")), 2, &finished_event(false)),
+                    bazel_event_request(
+                        Some(stream_id("inv-finished-last-message")),
+                        1,
+                        &started_bep,
+                    ),
+                    bazel_event_request(
+                        Some(stream_id("inv-finished-last-message")),
+                        2,
+                        &finished_event(true),
+                    ),
                 ],
             ),
             (
@@ -1983,7 +2020,8 @@ mod tests {
         assert_eq!(tracker.contiguous, 1034);
         assert!(tracker.ahead.is_empty());
 
-        // Adversarial alternating gaps stay bounded without advancing contiguous over unseen gaps.
+        // Adversarial alternating gaps stay bounded without advancing contiguous over unseen gaps,
+        // and gap/regression warnings are power-of-two rate-limited.
         let capture = crate::logging::LogCapture::start();
         let mut sparse = SequenceTracker::default();
         for i in 1..=(MAX_OUT_OF_ORDER_INTERVALS as i64 + 1) {
@@ -1992,15 +2030,24 @@ mod tests {
         }
         assert_eq!(sparse.ahead.len(), MAX_OUT_OF_ORDER_INTERVALS);
         assert_eq!(sparse.contiguous, 0);
+        // Deliver 5 unseen odd sequences to exercise regression warning rate-limiting.
+        for seq in [1, 3, 5, 7, 9] {
+            assert!(sparse.accept(seq));
+        }
+        assert_eq!(sparse.contiguous, 10);
+
+        let logs = capture.output();
         assert!(
-            capture
-                .output()
-                .contains("Out-of-order BES sequence window full"),
+            logs.contains("Out-of-order BES sequence window full"),
             "expected eviction warning"
         );
-        // Unseen sequence 1 must still be routed rather than dropped as a duplicate.
-        assert!(sparse.accept(1));
-        assert_eq!(sparse.contiguous, 2);
+        // 1025 gaps -> powers of two 1, 2, 4, ..., 1024 = 11 warnings.
+        assert_eq!(logs.matches("BES sequence gap detected").count(), 11);
+        // 5 regressions -> powers of two 1, 2, 4 = 3 warnings.
+        assert_eq!(
+            logs.matches("Out-of-order BES sequence regression").count(),
+            3
+        );
 
         // i64::MAX does not overflow.
         let mut max_tracker = SequenceTracker::default();
@@ -2030,7 +2077,7 @@ mod tests {
         };
         let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
         let started_bep = started_bep.unwrap();
-        let finish_bep = finished_event(false);
+        let finish_bep = finished_event(true);
 
         let (req_tx1, req_rx1) = mpsc::channel(8);
         let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
@@ -2130,7 +2177,7 @@ mod tests {
         };
         let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
         let started_bep = started_bep.unwrap();
-        let finish_bep = finished_event(false);
+        let finish_bep = finished_event(true);
 
         let (req_tx1, req_rx1) = mpsc::channel(8);
         let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
@@ -2195,6 +2242,350 @@ mod tests {
             .drain(Duration::from_secs(1))
             .await
             .expect("worker must finalize without waiting 60s grace");
+        assert!(
+            collector.snapshot().iter().any(|s| s.name == "bazel build"),
+            "root span must be finalized"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_eof_after_non_terminal_build_finished_holds_session_for_trailing_events() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sink, collector) = Sink::memory();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new()
+                    .with_trace_policy(crate::state::TracePolicy::new(
+                        crate::state::TraceProfile::Full,
+                        0,
+                        200,
+                    ))
+                    .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-trailing".into(),
+            invocation_id: "inv-trailing".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let configured_bep = target_configured("//pkg:trailing");
+        // BuildFinished with last_message = false: Bazel still sends BuildMetrics/BuildToolLogs after.
+        let non_terminal_finished = finished_event(false);
+
+        let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
+        let stream1 = tokio::spawn(handle_event_stream(
+            tokio_stream::iter([
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    1,
+                    &started_bep,
+                )),
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    2,
+                    &configured_bep,
+                )),
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    3,
+                    &non_terminal_finished,
+                )),
+            ]),
+            ack_tx1,
+            Arc::clone(&sessions),
+        ));
+        for expected in 1..=3 {
+            assert_eq!(
+                ack_rx1.recv().await.unwrap().unwrap().sequence_number,
+                expected
+            );
+        }
+        assert!(ack_rx1.recv().await.is_none());
+        tokio::task::yield_now().await;
+        assert!(
+            !stream1.is_finished(),
+            "clean EOF after non-terminal BuildFinished must hold grace"
+        );
+        assert!(
+            collector.snapshot().is_empty(),
+            "worker must stay live for trailing BEP events"
+        );
+
+        let (_, mut trailing_bep, _) = target_completed(4, "//pkg:trailing");
+        let trailing_bep = trailing_bep.take().unwrap();
+        let terminal_metrics = BuildEvent {
+            last_message: true,
+            ..Default::default()
+        };
+
+        let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_event_stream(
+                tokio_stream::iter([
+                    Ok(bazel_event_request(
+                        Some(stream_id.clone()),
+                        4,
+                        &trailing_bep,
+                    )),
+                    Ok(bazel_event_request(Some(stream_id), 5, &terminal_metrics)),
+                ]),
+                ack_tx2,
+                Arc::clone(&sessions),
+            ),
+        )
+        .await
+        .expect("retry ending with last_message = true must finalize promptly");
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 4);
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 5);
+        assert!(ack_rx2.recv().await.is_none());
+
+        tokio::time::timeout(Duration::from_secs(1), stream1)
+            .await
+            .expect("stream1 grace wait must wake when retry attaches")
+            .unwrap();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        let spans = collector.snapshot();
+        assert!(spans.iter().any(|s| s.name == "bazel build"));
+        assert!(spans.iter().any(|s| s.name == "target //pkg:trailing"));
+    }
+
+    #[tokio::test]
+    async fn stream_error_after_terminal_event_holds_resume_grace() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sink, collector) = Sink::memory();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new()
+                    .with_trace_policy(crate::state::TracePolicy::new(
+                        crate::state::TraceProfile::Full,
+                        0,
+                        200,
+                    ))
+                    .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-err".into(),
+            invocation_id: "inv-err".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let configured_bep = target_configured("//pkg:after_err");
+        let finish_bep = finished_event(true);
+
+        let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
+        let stream1 = tokio::spawn(handle_event_stream(
+            tokio_stream::iter([
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    1,
+                    &started_bep,
+                )),
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    2,
+                    &configured_bep,
+                )),
+                Ok(bazel_event_request(Some(stream_id.clone()), 3, &finish_bep)),
+                Err(Status::unavailable("connection reset")),
+            ]),
+            ack_tx1,
+            Arc::clone(&sessions),
+        ));
+
+        for expected in 1..=3 {
+            assert_eq!(
+                ack_rx1.recv().await.unwrap().unwrap().sequence_number,
+                expected
+            );
+        }
+        assert_eq!(
+            ack_rx1.recv().await.unwrap().unwrap_err().code(),
+            tonic::Code::Internal
+        );
+        assert!(ack_rx1.recv().await.is_none());
+        tokio::task::yield_now().await;
+        assert!(
+            !stream1.is_finished(),
+            "broken stream after terminal event must still hold resume grace"
+        );
+        assert!(
+            collector.snapshot().is_empty(),
+            "worker must stay open during broken-stream grace"
+        );
+
+        let (_, target_bep, _) = target_completed(4, "//pkg:after_err");
+        let target_bep = target_bep.unwrap();
+        let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_event_stream(
+                tokio_stream::iter([
+                    Ok(bazel_event_request(Some(stream_id.clone()), 4, &target_bep)),
+                    Ok(bes_request(
+                        Some(stream_id),
+                        5,
+                        BesEvent::ComponentStreamFinished(Default::default()),
+                    )),
+                ]),
+                ack_tx2,
+                Arc::clone(&sessions),
+            ),
+        )
+        .await
+        .expect("retry after stream error must complete promptly");
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 4);
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 5);
+        assert!(ack_rx2.recv().await.is_none());
+
+        tokio::time::timeout(Duration::from_secs(1), stream1)
+            .await
+            .expect("broken stream grace wait must wake when retry attaches")
+            .unwrap();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        let spans = collector.snapshot();
+        assert!(spans.iter().any(|s| s.name == "bazel build"));
+        assert!(spans.iter().any(|s| s.name == "target //pkg:after_err"));
+    }
+
+    #[tokio::test]
+    async fn lost_ack_on_terminal_event_holds_resume_grace_without_marking_finished() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sink, collector) = Sink::memory();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-lost-ack".into(),
+            invocation_id: "inv-lost-ack".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let finish_bep = finished_event(true);
+
+        let (req_tx1, req_rx1) = mpsc::channel(8);
+        let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
+        let stream1 = tokio::spawn(handle_event_stream(
+            ReceiverStream::new(req_rx1),
+            ack_tx1,
+            Arc::clone(&sessions),
+        ));
+        req_tx1
+            .send(Ok(bazel_event_request(
+                Some(stream_id.clone()),
+                1,
+                &started_bep,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx1.recv().await.unwrap().unwrap().sequence_number, 1);
+
+        // Drop ack_rx1 before the terminal event so sending its ACK fails.
+        drop(ack_rx1);
+        req_tx1
+            .send(Ok(bazel_event_request(
+                Some(stream_id.clone()),
+                2,
+                &finish_bep,
+            )))
+            .await
+            .unwrap();
+        drop(req_tx1);
+        tokio::task::yield_now().await;
+        assert!(
+            !stream1.is_finished(),
+            "failed ACK on terminal event must still hold resume grace"
+        );
+        assert!(
+            collector.snapshot().is_empty(),
+            "worker must stay live while waiting for retry"
+        );
+
+        // Retry sends a non-terminal event and closes cleanly: because stream1's terminal ACK
+        // failed, session.finished must still be false, so stream2 also holds grace.
+        let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
+        let stream2 = tokio::spawn(handle_event_stream(
+            tokio_stream::iter([Ok(bes_request(
+                Some(stream_id.clone()),
+                3,
+                BesEvent::ConsoleOutput(Default::default()),
+            ))]),
+            ack_tx2,
+            Arc::clone(&sessions),
+        ));
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 3);
+        assert!(ack_rx2.recv().await.is_none());
+        tokio::time::timeout(Duration::from_secs(1), stream1)
+            .await
+            .expect("stream1 must wake when stream2 attaches")
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !stream2.is_finished(),
+            "failed terminal ACK must not have marked session finished"
+        );
+
+        // Final retry delivers ComponentStreamFinished and gets ACKed cleanly.
+        let (ack_tx3, mut ack_rx3) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_event_stream(
+                tokio_stream::iter([Ok(bes_request(
+                    Some(stream_id),
+                    4,
+                    BesEvent::ComponentStreamFinished(Default::default()),
+                ))]),
+                ack_tx3,
+                Arc::clone(&sessions),
+            ),
+        )
+        .await
+        .expect("acked ComponentStreamFinished must finalize promptly");
+        assert_eq!(ack_rx3.recv().await.unwrap().unwrap().sequence_number, 4);
+        assert!(ack_rx3.recv().await.is_none());
+
+        tokio::time::timeout(Duration::from_secs(1), stream2)
+            .await
+            .expect("stream2 must wake when stream3 attaches")
+            .unwrap();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
         assert!(
             collector.snapshot().iter().any(|s| s.name == "bazel build"),
             "root span must be finalized"
