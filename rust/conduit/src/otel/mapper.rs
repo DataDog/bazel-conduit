@@ -375,6 +375,12 @@ pub struct OtelMapper {
     workspace_metadata_thread: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
     #[cfg(test)]
     workspace_metadata_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    workspace_metadata_after_send: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    workspace_metadata_thread_limit: usize,
+    #[cfg(test)]
+    workspace_metadata_buffer_cap: usize,
 
     /// Action spans, keyed by (target_label, mnemonic, primary_output). Only
     /// populated while compact exec-log streaming is active, holding live
@@ -495,6 +501,12 @@ impl OtelMapper {
             workspace_metadata_thread: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             workspace_metadata_hook: None,
+            #[cfg(test)]
+            workspace_metadata_after_send: None,
+            #[cfg(test)]
+            workspace_metadata_thread_limit: MAX_CONCURRENT_WORKSPACE_METADATA_THREADS,
+            #[cfg(test)]
+            workspace_metadata_buffer_cap: PENDING_METADATA_BUFFER_CAP,
             trace_policy: crate::state::TracePolicy::new(
                 crate::state::TraceProfile::Full,
                 crate::state::DEFAULT_TRACE_MIN_DURATION_MS,
@@ -763,13 +775,26 @@ impl OtelMapper {
         let thread_slot = self.workspace_metadata_thread.clone();
         #[cfg(test)]
         let hook = self.workspace_metadata_hook.clone();
+        #[cfg(test)]
+        let after_send = self.workspace_metadata_after_send.clone();
         if tokio::runtime::Handle::try_current().is_ok() {
+            #[cfg(test)]
+            let limit = self.workspace_metadata_thread_limit;
+            #[cfg(not(test))]
+            let limit = MAX_CONCURRENT_WORKSPACE_METADATA_THREADS;
+            let Some(permit) = WorkspaceMetadataThreadPermit::try_acquire(limit) else {
+                warn!(
+                    max = limit,
+                    "Too many concurrent workspace metadata threads; skipping .git fallback"
+                );
+                self.abandon_workspace_metadata();
+                return;
+            };
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let ws_dir = workspace_dir.clone();
-            let root = trusted_root.clone();
             let spawned = std::thread::Builder::new()
                 .name("conduit-workspace-meta".into())
                 .spawn(move || {
+                    let _permit = permit;
                     #[cfg(test)]
                     {
                         *thread_slot.lock().unwrap() = Some(std::thread::current().id());
@@ -777,19 +802,35 @@ impl OtelMapper {
                             hook();
                         }
                     }
-                    let metadata = discover_workspace_metadata(&ws_dir, &root);
+                    let metadata = discover_workspace_metadata(&workspace_dir, &trusted_root);
                     let _ = tx.send(metadata);
+                    #[cfg(test)]
+                    if let Some(after_send) = after_send {
+                        after_send();
+                    }
                 });
-            if spawned.is_ok() {
-                self.tracer.hold_spans(PENDING_METADATA_BUFFER_CAP);
-                self.workspace_metadata_pending = Some(WorkspaceMetadataPending {
-                    rx,
-                    deadline: std::time::Instant::now()
-                        + finalization::WORKSPACE_METADATA_WAIT_TIMEOUT,
-                });
-                return;
+            match spawned {
+                Ok(_) => {
+                    #[cfg(test)]
+                    let cap = self.workspace_metadata_buffer_cap;
+                    #[cfg(not(test))]
+                    let cap = PENDING_METADATA_BUFFER_CAP;
+                    self.tracer.hold_telemetry(cap);
+                    self.workspace_metadata_pending = Some(WorkspaceMetadataPending {
+                        rx,
+                        deadline: std::time::Instant::now()
+                            + finalization::WORKSPACE_METADATA_WAIT_TIMEOUT,
+                    });
+                }
+                Err(err) => {
+                    warn!(
+                        error = %safe(&err.to_string()),
+                        "Failed to spawn workspace metadata thread; skipping .git fallback"
+                    );
+                    self.abandon_workspace_metadata();
+                }
             }
-            warn!("Failed to spawn workspace metadata thread; falling back to inline read");
+            return;
         }
         #[cfg(test)]
         {
@@ -803,7 +844,7 @@ impl OtelMapper {
     }
 
     /// Non-blocking poll of in-flight workspace metadata discovery; applies
-    /// defaults and releases buffered spans once ready or past deadline.
+    /// defaults and releases buffered telemetry once ready or past deadline.
     pub(crate) fn poll_workspace_metadata(&mut self) {
         let Some(pending) = self.workspace_metadata_pending.as_mut() else {
             return;
@@ -812,7 +853,7 @@ impl OtelMapper {
             Ok(metadata) => {
                 self.workspace_metadata_pending = None;
                 apply_workspace_metadata(&self.tracer, metadata);
-                self.tracer.release_held_spans();
+                self.tracer.release_held_telemetry();
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.abandon_workspace_metadata();
@@ -828,7 +869,7 @@ impl OtelMapper {
 
     fn abandon_workspace_metadata(&mut self) {
         self.workspace_metadata_pending = None;
-        self.tracer.release_held_spans();
+        self.tracer.release_held_telemetry();
     }
 
     fn set_repository_url(&self, url: &str) {
@@ -1172,9 +1213,37 @@ impl OtelMapper {
     }
 }
 
-/// Upper bound on spans held while waiting for background workspace metadata
-/// discovery so a hung filesystem cannot grow memory without bound.
+/// Upper bound on telemetry items (spans and logs) held while waiting for
+/// background workspace metadata discovery so a hung filesystem cannot grow
+/// memory without bound.
 const PENDING_METADATA_BUFFER_CAP: usize = 4_096;
+
+/// Cap concurrent detached `.git` / `MODULE.bazel` reader threads so a hung
+/// filesystem across many invocations cannot exhaust OS thread limits.
+const MAX_CONCURRENT_WORKSPACE_METADATA_THREADS: usize = 8;
+static ACTIVE_WORKSPACE_METADATA_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct WorkspaceMetadataThreadPermit;
+
+impl WorkspaceMetadataThreadPermit {
+    fn try_acquire(limit: usize) -> Option<Self> {
+        ACTIVE_WORKSPACE_METADATA_THREADS
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| (cur < limit).then_some(cur + 1),
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for WorkspaceMetadataThreadPermit {
+    fn drop(&mut self) {
+        ACTIVE_WORKSPACE_METADATA_THREADS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
 
 struct WorkspaceMetadataPending {
     rx: tokio::sync::oneshot::Receiver<WorkspaceMetadata>,

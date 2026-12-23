@@ -224,6 +224,15 @@ pub(crate) enum Item {
     Log(LogData),
 }
 
+impl Item {
+    fn attributes_mut(&mut self) -> &mut Vec<KeyValue> {
+        match self {
+            Item::Span(s) => &mut s.attributes,
+            Item::Log(l) => &mut l.attributes,
+        }
+    }
+}
+
 /// Where ended spans and log records go. Cloned into every span.
 #[derive(Clone, Default)]
 pub struct Sink(SinkInner);
@@ -293,20 +302,56 @@ impl MemorySpans {
 #[derive(Default)]
 struct TracerScope {
     shared: Mutex<Vec<KeyValue>>,
-    pending_spans: Mutex<Option<PendingSpans>>,
+    pending: Mutex<Option<PendingTelemetry>>,
     finalizing: AtomicBool,
 }
 
-struct PendingSpans {
-    items: Vec<(SpanData, bool)>,
+struct PendingTelemetry {
+    items: Vec<(Sink, Item, bool)>,
     cap: usize,
 }
 
-fn apply_shared_attrs(data: &mut SpanData, shared: &[KeyValue]) {
+fn apply_shared_attrs(attrs: &mut Vec<KeyValue>, shared: &[KeyValue]) {
     for kv in shared {
-        if !data.attributes.iter().any(|a| a.key == kv.key) {
-            data.attributes.push(kv.clone());
+        if !attrs.iter().any(|a| a.key == kv.key) {
+            attrs.push(kv.clone());
         }
+    }
+}
+
+fn send_item(sink: &Sink, item: Item, overflow: bool) {
+    if overflow {
+        sink.send_overflow(item);
+    } else {
+        sink.send(item);
+    }
+}
+
+/// Buffer `item` while workspace metadata discovery is in flight (up to `cap`).
+/// When `cap` is already full, only the new overflowing item is emitted
+/// immediately with current shared attributes; already-accepted items stay
+/// buffered until discovery completes or times out.
+fn emit_scoped_item(scope: &TracerScope, sink: &Sink, item: Item, overflow: bool) {
+    let emit_now = {
+        let mut pending = scope.pending.lock().unwrap();
+        match pending.as_mut() {
+            Some(buf) if buf.items.len() < buf.cap => {
+                buf.items.push((sink.clone(), item, overflow));
+                None
+            }
+            _ => Some(item),
+        }
+    };
+    if let Some(mut item) = emit_now {
+        {
+            let shared = scope.shared.lock().unwrap();
+            apply_shared_attrs(item.attributes_mut(), &shared);
+        }
+        send_item(
+            sink,
+            item,
+            overflow || scope.finalizing.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -380,41 +425,7 @@ impl Span {
         if let Some(mut data) = self.data.take() {
             data.end_time = end.max(data.start_time);
             let overflow = self.scope.finalizing.load(Ordering::Relaxed);
-            let (to_flush, emit_now) = {
-                let mut pending = self.scope.pending_spans.lock().unwrap();
-                match pending.as_mut() {
-                    Some(buf) if buf.items.len() < buf.cap => {
-                        buf.items.push((data, overflow));
-                        (Vec::new(), None)
-                    }
-                    Some(_) => {
-                        // Cap reached (e.g. hung filesystem): release buffered
-                        // spans immediately rather than growing unbounded.
-                        let drained = pending.take().unwrap().items;
-                        (drained, Some(data))
-                    }
-                    None => (Vec::new(), Some(data)),
-                }
-            };
-            if !to_flush.is_empty() || emit_now.is_some() {
-                let shared = self.scope.shared.lock().unwrap().clone();
-                for (mut span, ov) in to_flush {
-                    apply_shared_attrs(&mut span, &shared);
-                    self.send_to_sink(span, ov);
-                }
-                if let Some(mut span) = emit_now {
-                    apply_shared_attrs(&mut span, &shared);
-                    self.send_to_sink(span, overflow);
-                }
-            }
-        }
-    }
-
-    fn send_to_sink(&self, data: SpanData, overflow: bool) {
-        if overflow || self.scope.finalizing.load(Ordering::Relaxed) {
-            self.sink.send_overflow(Item::Span(data));
-        } else {
-            self.sink.send(Item::Span(data));
+            emit_scoped_item(&self.scope, &self.sink, Item::Span(data), overflow);
         }
     }
 }
@@ -567,24 +578,26 @@ impl Tracer {
         }
     }
 
-    /// Buffer ended spans up to `cap` until workspace metadata settles so
-    /// early spans still receive `.git` fallback attributes.
-    pub(crate) fn hold_spans(&self, cap: usize) {
-        let mut pending = self.scope.pending_spans.lock().unwrap();
+    /// Buffer ended spans and logs up to `cap` until workspace metadata settles
+    /// so early telemetry receives `.git` fallback attributes. Once `cap` is
+    /// reached, only newly arriving items bypass the buffer; already-buffered
+    /// items remain held until `release_held_telemetry`.
+    pub(crate) fn hold_telemetry(&self, cap: usize) {
+        let mut pending = self.scope.pending.lock().unwrap();
         if pending.is_none() {
-            *pending = Some(PendingSpans {
+            *pending = Some(PendingTelemetry {
                 items: Vec::new(),
                 cap,
             });
         }
     }
 
-    /// Stop buffering ended spans and flush any buffered spans with the
+    /// Stop buffering telemetry and flush any buffered spans and logs with the
     /// current shared attributes applied.
-    pub(crate) fn release_held_spans(&self) {
-        let drained = self
+    pub(crate) fn release_held_telemetry(&self) {
+        let mut drained = self
             .scope
-            .pending_spans
+            .pending
             .lock()
             .unwrap()
             .take()
@@ -592,16 +605,22 @@ impl Tracer {
         if drained.is_empty() {
             return;
         }
-        let shared = self.scope.shared.lock().unwrap().clone();
-        let finalizing = self.scope.finalizing.load(Ordering::Relaxed);
-        for (mut data, overflow) in drained {
-            apply_shared_attrs(&mut data, &shared);
-            if overflow || finalizing {
-                self.sink.send_overflow(Item::Span(data));
-            } else {
-                self.sink.send(Item::Span(data));
+        {
+            let shared = self.scope.shared.lock().unwrap();
+            for (_, item, _) in &mut drained {
+                apply_shared_attrs(item.attributes_mut(), &shared);
             }
         }
+        let finalizing = self.scope.finalizing.load(Ordering::Relaxed);
+        for (sink, item, overflow) in drained {
+            send_item(&sink, item, overflow || finalizing);
+        }
+    }
+
+    /// Emit a log record scoped to this tracer so it shares the same pending
+    /// metadata buffer and shared `vcs.*` / `git.*` attributes as spans.
+    pub(crate) fn emit_log(&self, logger: &Logger, record: LogData, overflow: bool) {
+        emit_scoped_item(&self.scope, &logger.sink, Item::Log(record), overflow);
     }
 
     /// Adds (or replaces) an attribute on every span of this tracer that has
@@ -672,10 +691,6 @@ impl Logger {
 
     pub fn emit(&self, record: LogData) {
         self.sink.send(Item::Log(record));
-    }
-
-    pub(crate) fn emit_overflow(&self, record: LogData) {
-        self.sink.send_overflow(Item::Log(record));
     }
 }
 

@@ -28,12 +28,12 @@ pub(super) async fn wait_workspace_metadata_async(
     stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) {
     let Some(mut pending) = mapper.workspace_metadata_pending.take() else {
-        mapper.tracer.release_held_spans();
+        mapper.tracer.release_held_telemetry();
         return;
     };
     if let Ok(metadata) = pending.rx.try_recv() {
         super::apply_workspace_metadata(&mapper.tracer, metadata);
-        mapper.tracer.release_held_spans();
+        mapper.tracer.release_held_telemetry();
         return;
     }
     let shutting_down = mapper.shut_down || stop.as_ref().is_some_and(|s| *s.borrow());
@@ -74,14 +74,14 @@ pub(super) async fn wait_workspace_metadata_async(
         }
     }
     // Dropping `pending.rx` disconnects the channel so late thread completion
-    // cannot mutate the tracer; release any buffered spans now.
+    // cannot mutate the tracer; release any buffered telemetry now.
     drop(pending);
-    mapper.tracer.release_held_spans();
+    mapper.tracer.release_held_telemetry();
 }
 
 pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
     let Some(mut pending) = mapper.workspace_metadata_pending.take() else {
-        mapper.tracer.release_held_spans();
+        mapper.tracer.release_held_telemetry();
         return;
     };
     loop {
@@ -106,7 +106,7 @@ pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
         }
     }
     drop(pending);
-    mapper.tracer.release_held_spans();
+    mapper.tracer.release_held_telemetry();
 }
 
 enum DrainStop {
