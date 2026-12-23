@@ -91,14 +91,19 @@ pub fn clamp_time_range(
     bound_start: Option<i64>,
     bound_end: Option<i64>,
 ) -> (Option<i64>, Option<i64>) {
-    if let (Some(s), Some(e), Some(bs)) = (start, end, bound_start) {
-        if s < bs && e <= bs {
-            let shifted_end = bs.saturating_add(e.saturating_sub(s).max(0));
-            return (
-                Some(bs),
-                Some(bound_end.map_or(shifted_end, |be| shifted_end.min(be)).max(bs)),
-            );
-        }
+    if let (Some(s), Some(e), Some(bs)) = (start, end, bound_start)
+        && s < bs
+        && e <= bs
+    {
+        let shifted_end = bs.saturating_add(e.saturating_sub(s).max(0));
+        return (
+            Some(bs),
+            Some(
+                bound_end
+                    .map_or(shifted_end, |be| shifted_end.min(be))
+                    .max(bs),
+            ),
+        );
     }
     let clamped_start = match (start, bound_start) {
         (Some(s), Some(bs)) => Some(s.max(bs)),
@@ -116,7 +121,6 @@ pub fn clamp_time_range(
 
 pub(super) const COMMAND_LINE_CAP_BYTES: usize = 4096; // 4 KB
 pub(super) const ROOT_SPAN_NAME_CAP_BYTES: usize = 256;
-
 
 /// Truncate `s` to at most `max_bytes` bytes, stepping back to the nearest
 /// UTF-8 boundary and appending `suffix`. Returns the original string when
@@ -308,14 +312,20 @@ pub(super) fn read_git_info(workspace_dir: &Path, trusted_root: &Path) -> GitInf
     let head = read_bounded(&git_dir.join("HEAD"), trusted_root).unwrap_or_default();
     let head = head.trim();
     let (commit, branch) = match head.strip_prefix("ref: ") {
-        Some(refname) if refname.starts_with("refs/") && !refname.split('/').any(|c| c == "..") => (
-            resolve_ref(&common_dir, refname, trusted_root),
-            refname.strip_prefix("refs/heads/").map(str::to_string),
-        ),
+        Some(refname) if refname.starts_with("refs/") && !refname.split('/').any(|c| c == "..") => {
+            (
+                resolve_ref(&common_dir, refname, trusted_root),
+                refname.strip_prefix("refs/heads/").map(str::to_string),
+            )
+        }
         Some(_) => (None, None),
         None => (is_object_id(head).then(|| head.to_string()), None),
     };
-    GitInfo { url: origin_url(&common_dir, trusted_root), commit, branch }
+    GitInfo {
+        url: origin_url(&common_dir, trusted_root),
+        commit,
+        branch,
+    }
 }
 
 fn resolve_git_dir(workspace_dir: &Path, trusted_root: &Path) -> Option<PathBuf> {
@@ -350,10 +360,10 @@ fn origin_url(common_dir: &Path, trusted_root: &Path) -> Option<String> {
     for line in config.lines().map(str::trim) {
         if line.starts_with('[') {
             in_origin = line == r#"[remote "origin"]"#;
-        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_origin) {
-            if key.trim() == "url" {
-                return Some(value.trim().to_string());
-            }
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_origin)
+            && key.trim() == "url"
+        {
+            return Some(value.trim().to_string());
         }
     }
     None
@@ -367,12 +377,18 @@ fn is_object_id(s: &str) -> bool {
 /// Regular files only: the path comes from the BES client, and opening a
 /// FIFO would block the stream.
 fn open_bounded(path: &Path, trusted_root: &Path) -> Option<std::io::Take<std::fs::File>> {
-    Some(crate::filesystem::open_read_beneath(trusted_root, path).ok()?.take(GIT_FILE_LIMIT))
+    Some(
+        crate::filesystem::open_read_beneath(trusted_root, path)
+            .ok()?
+            .take(GIT_FILE_LIMIT),
+    )
 }
 
 fn read_bounded(path: &Path, trusted_root: &Path) -> Option<String> {
     let mut content = String::new();
-    open_bounded(path, trusted_root)?.read_to_string(&mut content).ok()?;
+    open_bounded(path, trusted_root)?
+        .read_to_string(&mut content)
+        .ok()?;
     Some(content)
 }
 
@@ -416,11 +432,7 @@ fn strip_starlark_comments(input: &str) -> Cow<'_, str> {
 /// the canonical idioms emitted by `bazel new`, `bazel mod tidy`, and
 /// every real-world MODULE.bazel I've seen; degenerate inputs fall
 /// through to the basename in `detect_workspace_name`.
-pub(super) fn read_starlark_name(
-    path: &Path,
-    func: &str,
-    trusted_root: &Path,
-) -> Option<String> {
+pub(super) fn read_starlark_name(path: &Path, func: &str, trusted_root: &Path) -> Option<String> {
     let raw = read_bounded(path, trusted_root)?;
     let content = strip_starlark_comments(&raw);
     let needle = format!("{func}(");

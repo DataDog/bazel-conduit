@@ -1,4 +1,14 @@
 common --enable_platform_specific_config
 common:linux --host_platform=//platforms:local_gnu
 
+# Opt-in hermetic Rust checks; rust_clippy_aspect defaults to -Dwarnings without invalidating the analysis cache.
+build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy --output_groups=-default,+clippy_checks
+
+build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build:rustfmt --output_groups=-default,+rustfmt_checks
+
+build:lint --config=clippy
+build:lint --config=rustfmt
+
 try-import %workspace%/user.bazelrc

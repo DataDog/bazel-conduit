@@ -112,7 +112,10 @@ mod tests {
     #[test]
     fn parse_accepts_known_profiles() {
         assert_eq!(TraceProfile::parse("Full"), Some(TraceProfile::Full));
-        assert_eq!(TraceProfile::parse("LIGHT"), Some(TraceProfile::Lightweight));
+        assert_eq!(
+            TraceProfile::parse("LIGHT"),
+            Some(TraceProfile::Lightweight)
+        );
         assert_eq!(TraceProfile::parse("auto"), None);
         assert_eq!(TraceProfile::default(), TraceProfile::Lightweight);
     }

@@ -2,23 +2,23 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 use clap::{Args, Parser, Subcommand};
-use conduit_lib::bep::{replay, EventRouter};
-use conduit_lib::grpc::{run_server, DEFAULT_MAX_SESSIONS};
+use conduit_lib::bep::{EventRouter, replay};
+use conduit_lib::grpc::{DEFAULT_MAX_SESSIONS, run_server};
 use conduit_lib::logging::safe;
 use conduit_lib::otel::{
-    ExportConfig, Exporter, LogMode, Redactor, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
-    DEFAULT_REDACT_PATTERNS,
+    DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE, DEFAULT_REDACT_PATTERNS, ExportConfig, Exporter, LogMode,
+    Redactor,
 };
 use conduit_lib::state::{
-    TracePolicy, TraceProfile, DEFAULT_MAX_ACTION_SPANS, DEFAULT_TRACE_MIN_DURATION_MS,
+    DEFAULT_MAX_ACTION_SPANS, DEFAULT_TRACE_MIN_DURATION_MS, TracePolicy, TraceProfile,
 };
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 #[cfg(unix)]
-use tokio::signal::unix::{signal, SignalKind};
-use tracing::{info, warn, Level};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{Level, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 /// BEP to OpenTelemetry trace converter
@@ -219,7 +219,10 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::anyhow!("invalid --workspace-root '{}': {err}", dir.display())
             })?;
             if !root.is_dir() {
-                anyhow::bail!("invalid --workspace-root '{}': not a directory", dir.display());
+                anyhow::bail!(
+                    "invalid --workspace-root '{}': not a directory",
+                    dir.display()
+                );
             }
             Some(root)
         }
@@ -245,7 +248,10 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("Trace profile: {trace_policy}");
     let log_mode = LogMode::parse(&args.logs).ok_or_else(|| {
-        anyhow::anyhow!("invalid --logs '{}' (expected errors, all or none)", args.logs)
+        anyhow::anyhow!(
+            "invalid --logs '{}' (expected errors, all or none)",
+            args.logs
+        )
     })?;
     info!("Logs: {log_mode}");
 
@@ -273,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
             let mut router = make_router();
             let replayed = File::open(&file)
                 .map_err(anyhow::Error::from)
-                .and_then(|f| Ok(replay(f, &mut router)?));
+                .and_then(|f| replay(f, &mut router));
             router.drain_exec_log().await;
             router.finish();
             // Flush even a partial replay, preserving the original read error.
@@ -296,7 +302,14 @@ async fn main() -> anyhow::Result<()> {
             listen_addr,
             max_sessions,
             ..
-        } => serve(SocketAddr::new(listen_addr, port), max_sessions.get(), make_router).await,
+        } => {
+            serve(
+                SocketAddr::new(listen_addr, port),
+                max_sessions.get(),
+                make_router,
+            )
+            .await
+        }
     };
 
     if let Some(exporter) = exporter {

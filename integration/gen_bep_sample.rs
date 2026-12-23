@@ -35,11 +35,16 @@ fn event(id: Id, payload: Payload) -> BuildEvent {
 }
 
 fn main() {
-    let out = std::env::args().nth(1).expect("usage: gen_bep_sample <out>");
+    let out = std::env::args()
+        .nth(1)
+        .expect("usage: gen_bep_sample <out>");
     let mut finished = event(
         Id::BuildFinished(BuildFinishedId {}),
         Payload::Finished(BuildFinished {
-            exit_code: Some(ExitCode { name: "SUCCESS".into(), code: 0 }),
+            exit_code: Some(ExitCode {
+                name: "SUCCESS".into(),
+                code: 0,
+            }),
             finish_time: at(5_000),
             ..Default::default()
         }),
@@ -60,7 +65,10 @@ fn main() {
             }),
         ),
         event(
-            Id::TargetConfigured(TargetConfiguredId { label: LABEL.into(), ..Default::default() }),
+            Id::TargetConfigured(TargetConfiguredId {
+                label: LABEL.into(),
+                ..Default::default()
+            }),
             Payload::Configured(TargetConfigured {
                 target_kind: "rust_library rule".into(),
                 ..Default::default()
@@ -81,8 +89,14 @@ fn main() {
             }),
         ),
         event(
-            Id::TargetCompleted(TargetCompletedId { label: LABEL.into(), ..Default::default() }),
-            Payload::Completed(TargetComplete { success: true, ..Default::default() }),
+            Id::TargetCompleted(TargetCompletedId {
+                label: LABEL.into(),
+                ..Default::default()
+            }),
+            Payload::Completed(TargetComplete {
+                success: true,
+                ..Default::default()
+            }),
         ),
         finished,
     ];
