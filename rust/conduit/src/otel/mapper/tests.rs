@@ -258,8 +258,8 @@ async fn workspace_metadata_discovery_runs_off_tokio_worker_thread() {
     let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
     assert!(
-        mapper.workspace_metadata_task.is_some(),
-        "expected spawn_blocking task under Tokio runtime"
+        mapper.workspace_metadata_pending.is_some(),
+        "expected detached workspace metadata discovery under Tokio runtime"
     );
     mapper.wait_workspace_metadata().await;
     assert_ne!(
@@ -351,6 +351,200 @@ async fn workspace_metadata_completes_via_drain_exec_log_and_finish_fallback() {
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
     assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("feature"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn early_action_span_receives_git_metadata_when_discovery_finishes_late() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    // End a full-profile action span while discovery is still blocked.
+    mapper.on_action_completed(ActionCompletedEvent {
+        label: Some("//pkg:early".into()),
+        mnemonic: Some("CppCompile".into()),
+        success: true,
+        primary_output: Some("bazel-out/early.o".into()),
+        ..Default::default()
+    });
+    assert!(
+        collector.snapshot().is_empty(),
+        "early action span should be buffered while workspace metadata is pending"
+    );
+
+    // BuildMetadata arrives while discovery is still running; its override must win.
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([("COMMIT_SHA".into(), SHA_B.into())]),
+    });
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    let spans = collector.snapshot();
+    let action = find_span(&spans, |s| s.name.contains("CppCompile")).expect("action span flushed");
+    assert_eq!(
+        attr_value(&action, VCS_REPOSITORY_NAME).as_deref(),
+        Some("bazel-conduit")
+    );
+    assert_eq!(attr_value(&action, GIT_BRANCH).as_deref(), Some("main"));
+    assert_eq!(
+        attr_value(&action, GIT_COMMIT_SHA).as_deref(),
+        Some(SHA_B),
+        "BuildMetadata override must beat late .git discovery"
+    );
+
+    mapper.finish();
+}
+
+#[test]
+fn timed_out_workspace_metadata_neither_blocks_runtime_nor_mutates_tracer() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    let finished_hook = finished.clone();
+
+    let (sink, collector) = crate::otel::span::Sink::memory();
+    let tracer = crate::otel::span::Tracer::new(sink);
+    let mut mapper = OtelMapper::new(tracer, None).with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+        let (lock, cvar) = &*finished_hook;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let scoped_tracer = rt.block_on(async {
+        mapper.on_build_started("11111111-1111-1111-1111-111111111111", "build", None, None);
+        mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+        {
+            let (lock, cvar) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cvar.wait(started).unwrap();
+            }
+        }
+        mapper.on_action_completed(ActionCompletedEvent {
+            label: Some("//pkg:early".into()),
+            mnemonic: Some("CppCompile".into()),
+            success: true,
+            primary_output: Some("bazel-out/early.o".into()),
+            ..Default::default()
+        });
+        mapper.workspace_metadata_pending.as_mut().unwrap().deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(50);
+
+        mapper.wait_workspace_metadata().await;
+        let tracer_clone = mapper.tracer.clone();
+        mapper.finish();
+        tracer_clone
+    });
+
+    // Dropping the Tokio runtime must not block on the still-wedged metadata thread.
+    let drop_start = std::time::Instant::now();
+    drop(rt);
+    assert!(
+        drop_start.elapsed() < std::time::Duration::from_millis(500),
+        "Runtime::drop blocked on stuck metadata thread: {:?}",
+        drop_start.elapsed()
+    );
+
+    // Unblock the detached thread and wait for it to complete; it must not mutate the tracer.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    {
+        let (lock, cvar) = &*finished;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cvar.wait(done).unwrap();
+        }
+    }
+    // Give the thread a brief moment to attempt `tx.send` after hook return.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let mut late = scoped_tracer.build_with_context(
+        scoped_tracer.span_builder("after-timeout"),
+        &crate::otel::span::Context::new(),
+    );
+    late.end();
+
+    let spans = collector.snapshot();
+    let early =
+        find_span(&spans, |s| s.name.contains("CppCompile")).expect("buffered span flushed");
+    assert_eq!(attr_value(&early, GIT_COMMIT_SHA), None);
+    let after = find_span(&spans, |s| s.name == "after-timeout").expect("late span");
+    assert_eq!(attr_value(&after, GIT_COMMIT_SHA), None);
+    assert_eq!(attr_value(&after, GIT_BRANCH), None);
 }
 
 #[test]

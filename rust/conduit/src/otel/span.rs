@@ -293,7 +293,21 @@ impl MemorySpans {
 #[derive(Default)]
 struct TracerScope {
     shared: Mutex<Vec<KeyValue>>,
+    pending_spans: Mutex<Option<PendingSpans>>,
     finalizing: AtomicBool,
+}
+
+struct PendingSpans {
+    items: Vec<(SpanData, bool)>,
+    cap: usize,
+}
+
+fn apply_shared_attrs(data: &mut SpanData, shared: &[KeyValue]) {
+    for kv in shared {
+        if !data.attributes.iter().any(|a| a.key == kv.key) {
+            data.attributes.push(kv.clone());
+        }
+    }
 }
 
 pub(crate) struct FinalizationGuard {
@@ -365,16 +379,42 @@ impl Span {
     pub fn end_with_timestamp(&mut self, end: SystemTime) {
         if let Some(mut data) = self.data.take() {
             data.end_time = end.max(data.start_time);
-            for kv in self.scope.shared.lock().unwrap().iter() {
-                if !data.attributes.iter().any(|a| a.key == kv.key) {
-                    data.attributes.push(kv.clone());
+            let overflow = self.scope.finalizing.load(Ordering::Relaxed);
+            let (to_flush, emit_now) = {
+                let mut pending = self.scope.pending_spans.lock().unwrap();
+                match pending.as_mut() {
+                    Some(buf) if buf.items.len() < buf.cap => {
+                        buf.items.push((data, overflow));
+                        (Vec::new(), None)
+                    }
+                    Some(_) => {
+                        // Cap reached (e.g. hung filesystem): release buffered
+                        // spans immediately rather than growing unbounded.
+                        let drained = pending.take().unwrap().items;
+                        (drained, Some(data))
+                    }
+                    None => (Vec::new(), Some(data)),
+                }
+            };
+            if !to_flush.is_empty() || emit_now.is_some() {
+                let shared = self.scope.shared.lock().unwrap().clone();
+                for (mut span, ov) in to_flush {
+                    apply_shared_attrs(&mut span, &shared);
+                    self.send_to_sink(span, ov);
+                }
+                if let Some(mut span) = emit_now {
+                    apply_shared_attrs(&mut span, &shared);
+                    self.send_to_sink(span, overflow);
                 }
             }
-            if self.scope.finalizing.load(Ordering::Relaxed) {
-                self.sink.send_overflow(Item::Span(data));
-            } else {
-                self.sink.send(Item::Span(data));
-            }
+        }
+    }
+
+    fn send_to_sink(&self, data: SpanData, overflow: bool) {
+        if overflow || self.scope.finalizing.load(Ordering::Relaxed) {
+            self.sink.send_overflow(Item::Span(data));
+        } else {
+            self.sink.send(Item::Span(data));
         }
     }
 }
@@ -524,6 +564,43 @@ impl Tracer {
         FinalizationGuard {
             scope: self.scope.clone(),
             prev,
+        }
+    }
+
+    /// Buffer ended spans up to `cap` until workspace metadata settles so
+    /// early spans still receive `.git` fallback attributes.
+    pub(crate) fn hold_spans(&self, cap: usize) {
+        let mut pending = self.scope.pending_spans.lock().unwrap();
+        if pending.is_none() {
+            *pending = Some(PendingSpans {
+                items: Vec::new(),
+                cap,
+            });
+        }
+    }
+
+    /// Stop buffering ended spans and flush any buffered spans with the
+    /// current shared attributes applied.
+    pub(crate) fn release_held_spans(&self) {
+        let drained = self
+            .scope
+            .pending_spans
+            .lock()
+            .unwrap()
+            .take()
+            .map_or_else(Vec::new, |buf| buf.items);
+        if drained.is_empty() {
+            return;
+        }
+        let shared = self.scope.shared.lock().unwrap().clone();
+        let finalizing = self.scope.finalizing.load(Ordering::Relaxed);
+        for (mut data, overflow) in drained {
+            apply_shared_attrs(&mut data, &shared);
+            if overflow || finalizing {
+                self.sink.send_overflow(Item::Span(data));
+            } else {
+                self.sink.send(Item::Span(data));
+            }
         }
     }
 
