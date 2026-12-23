@@ -9,7 +9,7 @@ use crate::build_event_stream::BuildEvent;
 use crate::exec_log::read_message_len;
 use crate::logging::safe;
 use crate::otel::Exporter;
-use crate::otel::export::SHUTDOWN_IDLE_TIMEOUT;
+use crate::otel::export::REPLAY_PACING_IDLE_TIMEOUT;
 use prost::Message;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -20,7 +20,21 @@ use tracing::warn;
 
 /// Per-event cap; a corrupt length prefix must not drive the allocation.
 const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
-const REPLAY_CHANNEL_CAPACITY: usize = 128;
+// Keep in-flight decoded frames small so large BEP messages (up to MAX_EVENT_BYTES)
+// cannot retain gigabytes in the handoff channel.
+const REPLAY_CHANNEL_CAPACITY: usize = 8;
+
+fn read_next_event<R: Read>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<Option<BuildEvent>> {
+    let Some(len) = read_message_len(reader, MAX_EVENT_BYTES)? else {
+        return Ok(None);
+    };
+    buf.resize(len, 0);
+    reader.read_exact(buf)?;
+    Ok(Some(BuildEvent::decode(buf.as_slice())?))
+}
 
 /// Route every event from `reader` until EOF or `last_message`. Returns the
 /// number of events read. The file carries no BES event times, so spans
@@ -29,10 +43,7 @@ pub fn replay<R: Read>(reader: R, router: &mut EventRouter) -> anyhow::Result<us
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut count = 0;
-    while let Some(len) = read_message_len(&mut reader, MAX_EVENT_BYTES)? {
-        buf.resize(len, 0);
-        reader.read_exact(&mut buf)?;
-        let event = BuildEvent::decode(buf.as_slice())?;
+    while let Some(event) = read_next_event(&mut reader, &mut buf)? {
         count += 1;
         if let Err(e) = router.route_build_event(&event, None) {
             warn!(error = %safe(&e.to_string()), "Failed to route BEP event");
@@ -52,7 +63,7 @@ pub async fn replay_async<R: Read + Send + 'static>(
     router: &mut EventRouter,
     exporter: Option<&Exporter>,
 ) -> anyhow::Result<usize> {
-    replay_async_with_timeout(reader, router, exporter, SHUTDOWN_IDLE_TIMEOUT).await
+    replay_async_with_timeout(reader, router, exporter, REPLAY_PACING_IDLE_TIMEOUT).await
 }
 
 /// Open `path` and replay its binary BEP events off Tokio worker threads.
@@ -72,20 +83,13 @@ fn read_events<R: Read>(reader: R, tx: &mpsc::Sender<anyhow::Result<BuildEvent>>
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     loop {
-        let event = match read_message_len(&mut reader, MAX_EVENT_BYTES) {
-            Ok(Some(len)) => {
-                buf.resize(len, 0);
-                match reader.read_exact(&mut buf) {
-                    Ok(()) => BuildEvent::decode(buf.as_slice()).map_err(anyhow::Error::from),
-                    Err(err) => Err(anyhow::Error::from(err)),
-                }
-            }
+        let item = match read_next_event(&mut reader, &mut buf) {
+            Ok(Some(event)) => Ok(event),
             Ok(None) => return,
-            Err(err) => Err(anyhow::Error::from(err)),
+            Err(err) => Err(err),
         };
-        let is_last = event.as_ref().is_ok_and(|e| e.last_message);
-        let is_err = event.is_err();
-        if tx.blocking_send(event).is_err() || is_last || is_err {
+        let stop = item.as_ref().map_or(true, |e| e.last_message);
+        if tx.blocking_send(item).is_err() || stop {
             return;
         }
     }
@@ -101,7 +105,7 @@ async fn replay_async_with_timeout<R: Read + Send + 'static>(
     let reader_task = tokio::task::spawn_blocking(move || read_events(reader, &tx));
 
     let mut count = 0usize;
-    let mut pacing = exporter.is_some();
+    let mut stalled_at: Option<u64> = None;
     let mut read_err = None;
     while let Some(item) = rx.recv().await {
         let event = match item {
@@ -111,13 +115,18 @@ async fn replay_async_with_timeout<R: Read + Send + 'static>(
                 break;
             }
         };
-        if pacing
-            && let Some(exporter) = exporter
-            && !exporter
-                .wait_for_replay_capacity_with_timeout(pacing_idle_timeout)
-                .await
-        {
-            pacing = false;
+        if let Some(exporter) = exporter {
+            let should_pace = match stalled_at {
+                None => true,
+                Some(prev) if exporter.exported_total() > prev => {
+                    stalled_at = None;
+                    true
+                }
+                Some(_) => false,
+            };
+            if should_pace && !exporter.wait_for_replay_capacity(pacing_idle_timeout).await {
+                stalled_at = Some(exporter.exported_total());
+            }
         }
         count += 1;
         if let Err(e) = router.route_build_event(&event, None) {
@@ -413,6 +422,227 @@ mod tests {
         cvar.notify_all();
         router.finish();
         let _ = exporter.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_async_paces_through_transient_stall_without_dropping_spans() {
+        use crate::state::{TracePolicy, TraceProfile};
+        use std::sync::{Arc, Mutex};
+
+        // Default pacing idle timeout must cover a full 3-attempt OTLP retry
+        // cycle (3 * 2 s + 250 ms + 500 ms = 6.75 s).
+        assert!(REPLAY_PACING_IDLE_TIMEOUT > Duration::from_millis(6_750));
+
+        struct TransientPauseWriter {
+            paused_once: bool,
+            buf: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl std::io::Write for TransientPauseWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if !self.paused_once {
+                    self.paused_once = true;
+                    std::thread::sleep(Duration::from_millis(150));
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const ACTION_COUNT: usize = 80;
+        let mut events = Vec::with_capacity(ACTION_COUNT + 2);
+        events.push(started());
+        for i in 0..ACTION_COUNT {
+            events.push(action_event(i));
+        }
+        events.push(finished());
+        let bytes = encode(&events);
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let exporter = Exporter::start_stdout_with_writer_and_batch_size(
+            TransientPauseWriter {
+                paused_once: false,
+                buf: buf.clone(),
+            },
+            4,
+            8,
+        )
+        .unwrap();
+        let mut router = EventRouter::new()
+            .with_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX))
+            .with_export(exporter.tracer(), exporter.logger());
+
+        let count = replay_async_with_timeout(
+            std::io::Cursor::new(bytes),
+            &mut router,
+            Some(&exporter),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, ACTION_COUNT + 2);
+        router.drain_exec_log().await;
+        router.finish();
+        exporter.finish_replay().await.unwrap();
+
+        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.matches("\"action CppCompile ").count(), ACTION_COUNT);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_async_reenables_pacing_after_exporter_recovers_from_stall() {
+        use crate::state::{TracePolicy, TraceProfile};
+        use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
+
+        struct ChannelReader {
+            rx: std_mpsc::Receiver<Vec<u8>>,
+            cur: Vec<u8>,
+            pos: usize,
+        }
+
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                while self.pos >= self.cur.len() {
+                    match self.rx.recv() {
+                        Ok(chunk) => {
+                            self.cur = chunk;
+                            self.pos = 0;
+                        }
+                        Err(_) => return Ok(0),
+                    }
+                }
+                let n = out.len().min(self.cur.len() - self.pos);
+                out[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        struct RecoverableWriter {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            stalled_once: bool,
+            buf: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl std::io::Write for RecoverableWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if !self.stalled_once {
+                    self.stalled_once = true;
+                    {
+                        let (lock, cvar) = &*self.entered;
+                        *lock.lock().unwrap() = true;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*self.release;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+
+        let exporter = Exporter::start_stdout_with_writer_and_batch_size(
+            RecoverableWriter {
+                entered: entered.clone(),
+                release: release.clone(),
+                stalled_once: false,
+                buf: buf.clone(),
+            },
+            4,
+            8,
+        )
+        .unwrap();
+        let mut router = EventRouter::new()
+            .with_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX))
+            .with_export(exporter.tracer(), exporter.logger());
+
+        let (wave_tx, wave_rx) = std_mpsc::channel::<Vec<u8>>();
+        let reader = ChannelReader {
+            rx: wave_rx,
+            cur: Vec::new(),
+            pos: 0,
+        };
+
+        const WAVE1: usize = 20;
+        const WAVE2: usize = 120;
+        let mut wave1 = Vec::with_capacity(WAVE1 + 1);
+        wave1.push(started());
+        for i in 0..WAVE1 {
+            wave1.push(action_event(i));
+        }
+        wave_tx.send(encode(&wave1)).unwrap();
+
+        let replay_fut = replay_async_with_timeout(
+            reader,
+            &mut router,
+            Some(&exporter),
+            Duration::from_millis(80),
+        );
+        let coordinator = async {
+            // Wait until the first batch enters the writer and the 80 ms stall
+            // timeout has fired so `stalled_at` is recorded.
+            while !*entered.0.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(160)).await;
+
+            // Unblock the writer and wait until exports visibly advance.
+            {
+                let (lock, cvar) = &*release;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while exporter.exported_total() == 0 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(exporter.exported_total() > 0, "exporter should recover");
+
+            // Send wave 2 (>10x queue capacity); pacing must re-enable and
+            // deliver every wave-2 span without drops.
+            let mut wave2 = Vec::with_capacity(WAVE2 + 1);
+            for i in WAVE1..WAVE1 + WAVE2 {
+                wave2.push(action_event(i));
+            }
+            wave2.push(finished());
+            wave_tx.send(encode(&wave2)).unwrap();
+            drop(wave_tx);
+        };
+
+        let (count_res, ()) = tokio::join!(replay_fut, coordinator);
+        assert_eq!(count_res.unwrap(), WAVE1 + WAVE2 + 2);
+        router.drain_exec_log().await;
+        router.finish();
+        let _ = exporter.shutdown().await;
+
+        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        for i in WAVE1..WAVE1 + WAVE2 {
+            let needle = format!("\"bazel-out/a{i}.o\"");
+            assert!(
+                output.contains(&needle),
+                "missing wave-2 span {needle} after pacing should have re-enabled"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

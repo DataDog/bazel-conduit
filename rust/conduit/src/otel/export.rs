@@ -33,9 +33,12 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPORT_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
-pub(crate) const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 // 3 s gRPC drain + 10 s exporter flush fits inside the 15 s Kubernetes grace period.
 const SHUTDOWN_MAX_DURATION: Duration = Duration::from_secs(10);
+// Exceeds a full 3-attempt OTLP retry cycle (3 * 2 s + 250 ms + 500 ms = 6.75 s)
+// so transient retries do not trip replay stall detection.
+pub(crate) const REPLAY_PACING_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// W3C trace flags: every span conduit emits is sampled.
 const SAMPLED: u32 = 1;
 
@@ -209,38 +212,33 @@ impl Exporter {
         ))
     }
 
-    /// Yield until the primary export queue has enough free capacity for
-    /// replay to continue without dropping items. Returns `false` if the
-    /// exporter stalls without making progress for [`SHUTDOWN_IDLE_TIMEOUT`].
-    pub async fn wait_for_replay_capacity(&self) -> bool {
-        self.wait_for_replay_capacity_with_timeout(SHUTDOWN_IDLE_TIMEOUT)
-            .await
+    /// Total spans and logs successfully exported so far.
+    pub(crate) fn exported_total(&self) -> u64 {
+        let s = &self.queue.stats;
+        s.exported_spans.load(Ordering::Relaxed) + s.exported_logs.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn wait_for_replay_capacity_with_timeout(
-        &self,
-        idle_timeout: Duration,
-    ) -> bool {
+    /// Yield until the primary export queue has enough free capacity for
+    /// replay to continue without dropping items. Returns `false` if the
+    /// exporter stalls without making progress for `idle_timeout`.
+    pub(crate) async fn wait_for_replay_capacity(&self, idle_timeout: Duration) -> bool {
         let low_water = (self.queue.tx.max_capacity() / 2).max(1);
         if self.queue.tx.capacity() >= low_water {
             return true;
         }
-        let progress = |s: &Stats| {
-            s.exported_spans.load(Ordering::Relaxed) + s.exported_logs.load(Ordering::Relaxed)
-        };
-        let mut last = progress(&self.queue.stats);
+        let mut last = self.exported_total();
         loop {
             match tokio::time::timeout(idle_timeout, self.queue.tx.reserve_many(low_water)).await {
                 Ok(Ok(_permits)) => return true,
                 Ok(Err(_closed)) => return false,
                 Err(_elapsed) => {
-                    let now = progress(&self.queue.stats);
+                    let now = self.exported_total();
                     if now > last {
                         last = now;
                         continue;
                     }
                     warn!(
-                        "Exporter did not make progress within {idle_timeout:?}; stopping replay pacing"
+                        "Exporter did not make progress within {idle_timeout:?}; pausing replay pacing until exports resume"
                     );
                     return false;
                 }
@@ -268,7 +266,7 @@ impl Exporter {
     /// exports make progress, but still stop if the receiver stalls.
     pub async fn finish_replay(self) -> anyhow::Result<()> {
         let counts = self
-            .shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None)
+            .shutdown_with_timeouts(REPLAY_PACING_IDLE_TIMEOUT, None)
             .await;
         anyhow::ensure!(
             counts.dropped_spans == 0 && counts.dropped_logs == 0,
