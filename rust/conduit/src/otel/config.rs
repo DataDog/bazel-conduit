@@ -3,6 +3,7 @@
 
 //! OpenTelemetry resource and OTLP exporter configuration.
 
+use super::redact::strip_url_credentials;
 use super::span::{KeyValue, Value};
 use crate::logging::safe;
 use std::time::Duration;
@@ -237,7 +238,7 @@ impl OtlpConfig {
             return "<invalid>".to_string();
         }
         if self.endpoint.starts_with("unix:") {
-            return self.endpoint.clone();
+            return strip_url_credentials(&self.endpoint).into_owned();
         }
         let Ok(uri) = self.endpoint.parse::<tonic::transport::Uri>() else {
             return "<invalid>".to_string();

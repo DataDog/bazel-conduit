@@ -474,6 +474,21 @@ mod tests {
         };
         assert!(format_export_config(&valid_unix).contains("endpoint: \"unix:///tmp/otlp.sock\""));
 
+        let unix_with_creds = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "unix://review-user:review-password@collector/conduit.sock".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let rendered = format_export_config(&unix_with_creds);
+        assert!(!rendered.contains("review-user"), "{rendered}");
+        assert!(!rendered.contains("review-password"), "{rendered}");
+        assert!(
+            rendered.contains("endpoint: \"unix://collector/conduit.sock\""),
+            "{rendered}"
+        );
+
         let unix_with_query = ExportConfig::Otlp {
             otlp: OtlpConfig {
                 endpoint: "unix:///tmp/otlp.sock?api_key=review-marker#frag".to_string(),
