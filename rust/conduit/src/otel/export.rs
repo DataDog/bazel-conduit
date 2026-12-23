@@ -13,7 +13,6 @@ use super::span::{
 use crate::logging::safe;
 use otlp_proto::opentelemetry::proto as otlp;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -142,7 +141,10 @@ impl Exporter {
     ) -> anyhow::Result<Option<Exporter>> {
         let (backend, batch_size) = match config {
             ExportConfig::None => return Ok(None),
-            ExportConfig::Stdout => (Backend::Stdout, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE),
+            ExportConfig::Stdout => (
+                Backend::Stdout(StdoutWriter::spawn(std::io::stdout())?),
+                DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            ),
             ExportConfig::Otlp {
                 endpoint,
                 max_export_batch_size,
@@ -153,6 +155,12 @@ impl Exporter {
                 (Backend::Otlp(channel), (*max_export_batch_size).max(1))
             }
         };
+        Ok(Some(Self::start_with_backend(
+            backend, batch_size, queue_size,
+        )))
+    }
+
+    fn start_with_backend(backend: Backend, batch_size: usize, queue_size: usize) -> Exporter {
         let (tx, rx) = mpsc::channel(queue_size);
         let (overflow_tx, overflow_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(Stats::default());
@@ -165,7 +173,7 @@ impl Exporter {
             batch_size,
             stats.clone(),
         ));
-        Ok(Some(Exporter {
+        Exporter {
             queue: Queue {
                 tx,
                 overflow_tx,
@@ -173,7 +181,19 @@ impl Exporter {
             },
             stop,
             task,
-        }))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_stdout_with_writer<W: std::io::Write + Send + 'static>(
+        writer: W,
+        queue_size: usize,
+    ) -> anyhow::Result<Exporter> {
+        Ok(Self::start_with_backend(
+            Backend::Stdout(StdoutWriter::spawn(writer)?),
+            DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            queue_size,
+        ))
     }
 
     pub fn tracer(&self) -> Tracer {
@@ -263,8 +283,41 @@ impl Exporter {
     }
 }
 
+/// Dedicated OS writer thread so backpressured stdout neither stalls a Tokio
+/// worker nor hangs `Runtime::drop` on shutdown.
+struct StdoutWriter {
+    tx: mpsc::Sender<(String, oneshot::Sender<bool>)>,
+}
+
+impl StdoutWriter {
+    fn spawn<W: std::io::Write + Send + 'static>(mut writer: W) -> anyhow::Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<(String, oneshot::Sender<bool>)>(1);
+        std::thread::Builder::new()
+            .name("conduit-stdout-export".into())
+            .spawn(move || {
+                while let Some((line, ack)) = rx.blocking_recv() {
+                    let ok = writer
+                        .write_all(line.as_bytes())
+                        .and_then(|_| writer.flush())
+                        .is_ok();
+                    let _ = ack.send(ok);
+                }
+            })?;
+        Ok(Self { tx })
+    }
+
+    async fn write_line(&self, mut line: String) -> bool {
+        line.push('\n');
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.tx.send((line, ack_tx)).await.is_err() {
+            return false;
+        }
+        ack_rx.await.unwrap_or(false)
+    }
+}
+
 enum Backend {
-    Stdout,
+    Stdout(StdoutWriter),
     Otlp(tonic::transport::Channel),
 }
 
@@ -359,7 +412,7 @@ async fn flush(
     stats: &Stats,
 ) {
     let max_bytes = match backend {
-        Backend::Stdout => usize::MAX,
+        Backend::Stdout(_) => usize::MAX,
         Backend::Otlp(_) => MAX_SPAN_BATCH_BYTES,
     };
     while !spans.is_empty() {
@@ -374,8 +427,8 @@ async fn flush(
         }
         let batch: Vec<SpanData> = spans.drain(..n).collect();
         let exported = match backend {
-            Backend::Stdout => {
-                if write_line(&spans_json(&batch)) {
+            Backend::Stdout(writer) => {
+                if writer.write_line(spans_json(&batch)).await {
                     batch.len() as u64
                 } else {
                     0
@@ -397,8 +450,8 @@ async fn flush(
         }
         let batch: Vec<LogData> = logs.drain(..n).collect();
         let exported = match backend {
-            Backend::Stdout => {
-                if write_line(&logs_json(&batch)) {
+            Backend::Stdout(writer) => {
+                if writer.write_line(logs_json(&batch)).await {
                     batch.len() as u64
                 } else {
                     0
@@ -469,14 +522,6 @@ fn log_size(l: &LogData) -> usize {
     const RECORD_OVERHEAD: usize = 128;
     let attrs: usize = l.attributes.iter().map(attr_size).sum();
     l.body.len() + attrs + RECORD_OVERHEAD
-}
-
-fn write_line(line: &str) -> bool {
-    let mut out = std::io::stdout().lock();
-    out.write_all(line.as_bytes())
-        .and_then(|_| out.write_all(b"\n"))
-        .and_then(|_| out.flush())
-        .is_ok()
 }
 
 /// Returns how many spans the receiver accepted.
@@ -1349,5 +1394,183 @@ mod tests {
         // 48 deferred actions + 1 synthetic target + 1 root span, all ended synchronously in finish().
         assert_eq!((counts.exported_spans, counts.dropped_spans), (50, 0));
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdout_exporter_flushes_spans_and_logs_on_dedicated_thread() {
+        use std::sync::Mutex;
+
+        struct RecordingWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            thread_id: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        }
+
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                *self.thread_id.lock().unwrap() = Some(std::thread::current().id());
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let worker_thread = std::thread::current().id();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_thread = Arc::new(Mutex::new(None));
+        let exporter = Exporter::start_stdout_with_writer(
+            RecordingWriter {
+                buf: buf.clone(),
+                thread_id: writer_thread.clone(),
+            },
+            16,
+        )
+        .unwrap();
+
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("stdout-span"), &Context::new())
+            .end();
+        exporter.logger().emit(LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Info,
+            body: "stdout-log".into(),
+            attributes: Vec::new(),
+        });
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(
+            counts,
+            ExportCounts {
+                exported_spans: 1,
+                dropped_spans: 0,
+                exported_logs: 1,
+                dropped_logs: 0,
+            }
+        );
+        assert_ne!(
+            writer_thread.lock().unwrap().expect("writer ran"),
+            worker_thread,
+            "stdout write must run off the Tokio worker thread"
+        );
+        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected one span line and one log line: {output}"
+        );
+        assert!(lines[0].contains("\"stdout-span\""));
+        assert!(lines[1].contains("\"stdout-log\""));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdout_exporter_counts_broken_pipe_writes_as_dropped() {
+        struct BrokenPipeWriter;
+
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _data: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let exporter = Exporter::start_stdout_with_writer(BrokenPipeWriter, 16).unwrap();
+        let tracer = exporter.tracer();
+        for _ in 0..2 {
+            tracer
+                .build_with_context(tracer.span_builder("s"), &Context::new())
+                .end();
+        }
+        exporter.logger().emit(LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Error,
+            body: "err".into(),
+            attributes: Vec::new(),
+        });
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(
+            counts,
+            ExportCounts {
+                exported_spans: 0,
+                dropped_spans: 2,
+                exported_logs: 0,
+                dropped_logs: 1,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdout_exporter_shutdown_does_not_hang_when_backpressured() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingWriter {
+            entered: Option<oneshot::Sender<()>>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl std::io::Write for BlockingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let exporter = Exporter::start_stdout_with_writer(
+            BlockingWriter {
+                entered: Some(entered_tx),
+                release: release.clone(),
+            },
+            16,
+        )
+        .unwrap();
+
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("blocked"), &Context::new())
+            .end();
+
+        entered_rx.await.expect("writer entered write()");
+        // Prove the single Tokio worker remains responsive while stdout is blocked.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let started = std::time::Instant::now();
+        let counts = exporter
+            .shutdown_with_timeouts(Duration::from_millis(100), Some(Duration::from_millis(200)))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "shutdown hung on backpressured stdout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 1));
+
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }
