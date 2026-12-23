@@ -242,6 +242,117 @@ fn git_checkout_identifies_spans_until_build_metadata_overrides() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_metadata_discovery_runs_off_tokio_worker_thread() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let worker_thread = std::thread::current().id();
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    assert!(
+        mapper.workspace_metadata_task.is_some(),
+        "expected spawn_blocking task under Tokio runtime"
+    );
+    mapper.wait_workspace_metadata().await;
+    assert_ne!(
+        mapper
+            .workspace_metadata_thread
+            .lock()
+            .unwrap()
+            .expect("discovery ran"),
+        worker_thread,
+        "workspace metadata discovery must run off the Tokio worker thread"
+    );
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("bazel-conduit")
+    );
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("main"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_workspace_metadata_does_not_clobber_build_metadata() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/from-git\n");
+    write(&ws_dir.join(".git/refs/heads/from-git"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/from-git.git\n",
+    );
+
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([
+            (
+                "REPO_URL".into(),
+                "https://github.com/DataDog/from-metadata.git".into(),
+            ),
+            ("COMMIT_SHA".into(), SHA_B.into()),
+        ]),
+    });
+
+    // Simulate the blocking discovery task finishing after BuildMetadata arrived.
+    let metadata = discover_workspace_metadata(&ws_dir, ws.path());
+    apply_workspace_metadata(&mapper.tracer, metadata);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("from-metadata")
+    );
+    assert_eq!(
+        attr_value(&root, GIT_REPOSITORY_URL).as_deref(),
+        Some("https://github.com/DataDog/from-metadata.git")
+    );
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_B));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("from-git"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_metadata_completes_via_drain_exec_log_and_finish_fallback() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/feature\n");
+    write(&ws_dir.join(".git/refs/heads/feature"), SHA_A);
+
+    // Path 1: async drain_exec_log().await awaits workspace metadata before finish().
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.drain_exec_log().await;
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("feature"));
+
+    // Path 2: callers skipping drain_exec_log() still get metadata via finish()'s sync fallback.
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("feature"));
+}
+
 #[test]
 fn build_metadata_maps_repository_identity() {
     let (mut mapper, collector) = mapper_with_collector();

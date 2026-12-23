@@ -290,6 +290,14 @@ impl EventRouter {
     /// tailer's final burst yields to Tokio instead of blocking a worker
     /// thread. [`Self::finish`] then sees no active tailer and skips its
     /// synchronous drain.
+    /// Await any in-flight `.git` / `MODULE.bazel` metadata read. No-op when
+    /// none is pending.
+    pub async fn wait_workspace_metadata(&mut self) {
+        if let Some(mapper) = &mut self.mapper {
+            mapper.wait_workspace_metadata().await;
+        }
+    }
+
     pub async fn drain_exec_log(&mut self) {
         if let Some(mapper) = &mut self.mapper {
             mapper.drain_exec_log().await;

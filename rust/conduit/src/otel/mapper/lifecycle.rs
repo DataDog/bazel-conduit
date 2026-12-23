@@ -88,15 +88,11 @@ impl OtelMapper {
                 };
                 if let Some(path) = resolved {
                     let root = self.workspace_root.clone().unwrap_or_else(|| path.clone());
-                    if let Some(name) = super::detect_workspace_name(&path, &root) {
-                        self.tracer
-                            .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
-                    }
-                    self.set_git_fallback(&path);
-                    self.workspace_directory = Some(path);
+                    self.workspace_directory = Some(path.clone());
+                    self.start_workspace_metadata_discovery(path, root);
                 } else {
                     if let Some(name) = requested.file_name().and_then(|n| n.to_str()) {
-                        self.tracer.set_shared_attribute(KeyValue::new(
+                        self.tracer.set_shared_attribute_default(KeyValue::new(
                             VCS_REPOSITORY_NAME,
                             name.to_string(),
                         ));

@@ -19,6 +19,61 @@ const TAILER_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(60);
 const TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(1);
 const TAILER_WORKER_EXIT_TIMEOUT: Duration = Duration::from_millis(300);
 const TAILER_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const WORKSPACE_METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const WORKSPACE_METADATA_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const WORKSPACE_METADATA_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+pub(super) async fn wait_workspace_metadata_async(
+    mapper: &mut OtelMapper,
+    stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) {
+    let Some(mut task) = mapper.workspace_metadata_task.take() else {
+        return;
+    };
+    let shutting_down = mapper.shut_down || stop.as_ref().is_some_and(|s| *s.borrow());
+    let timeout = if shutting_down {
+        WORKSPACE_METADATA_SHUTDOWN_WAIT_TIMEOUT
+    } else {
+        WORKSPACE_METADATA_WAIT_TIMEOUT
+    };
+    let wait = tokio::time::timeout(timeout, &mut task);
+    let completed = match stop {
+        Some(stop_rx) if !shutting_down => {
+            let outcome = tokio::select! {
+                res = wait => Some(res.is_ok()),
+                Ok(_) = stop_rx.wait_for(|stopped| *stopped) => None,
+            };
+            match outcome {
+                Some(done) => done,
+                None => {
+                    mapper.on_shutdown();
+                    tokio::time::timeout(WORKSPACE_METADATA_SHUTDOWN_WAIT_TIMEOUT, &mut task)
+                        .await
+                        .is_ok()
+                }
+            }
+        }
+        _ => wait.await.is_ok(),
+    };
+    if !completed {
+        task.abort();
+        warn!("Timed out waiting for workspace metadata discovery");
+    }
+}
+
+pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
+    let Some(task) = mapper.workspace_metadata_task.take() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + WORKSPACE_METADATA_WAIT_TIMEOUT;
+    while !task.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(WORKSPACE_METADATA_SYNC_POLL_INTERVAL);
+    }
+    if !task.is_finished() {
+        task.abort();
+        warn!("Timed out waiting for workspace metadata discovery");
+    }
+}
 
 enum DrainStop {
     Eof,

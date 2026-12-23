@@ -295,9 +295,32 @@ pub(super) struct GitInfo {
     pub branch: Option<String>,
 }
 
-/// Bounds every `.git` read; `packed-refs` is scanned line by line and runs
-/// to ~10 MiB in datadog-agent.
+/// Combined workspace repository name and `.git` fallback metadata.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct WorkspaceMetadata {
+    pub repo_name: Option<String>,
+    pub git: GitInfo,
+}
+
+/// Bounds streaming `packed-refs` reads (runs to ~10 MiB in datadog-agent).
 const GIT_FILE_LIMIT: u64 = 64 << 20;
+/// Bounds single-read workspace metadata files (`HEAD`, `commondir`, loose
+/// refs, `config`, `MODULE.bazel`).
+const SMALL_METADATA_FILE_LIMIT: u64 = 1 << 20;
+
+pub(super) fn discover_workspace_metadata(
+    workspace_dir: &Path,
+    trusted_root: &Path,
+) -> WorkspaceMetadata {
+    let git = read_git_info(workspace_dir, trusted_root);
+    let repo_name = git
+        .url
+        .as_deref()
+        .map(strip_url_credentials)
+        .and_then(|url| repository_name_from_url(&url))
+        .or_else(|| detect_workspace_name(workspace_dir, trusted_root));
+    WorkspaceMetadata { repo_name, git }
+}
 
 /// Read [`GitInfo`] from `<workspace_dir>/.git` without running git. Handles
 /// linked worktrees, where `.git` is a `gitdir:` file and config and branch
@@ -347,7 +370,11 @@ fn resolve_ref(common_dir: &Path, refname: &str, trusted_root: &Path) -> Option<
             return Some(sha.to_string());
         }
     }
-    let packed = BufReader::new(open_bounded(&common_dir.join("packed-refs"), trusted_root)?);
+    let packed = BufReader::new(open_bounded(
+        &common_dir.join("packed-refs"),
+        trusted_root,
+        GIT_FILE_LIMIT,
+    )?);
     packed.lines().map_while(Result::ok).find_map(|line| {
         let (sha, name) = line.split_once(' ')?;
         (name == refname && is_object_id(sha)).then(|| sha.to_string())
@@ -376,17 +403,21 @@ fn is_object_id(s: &str) -> bool {
 
 /// Regular files only: the path comes from the BES client, and opening a
 /// FIFO would block the stream.
-fn open_bounded(path: &Path, trusted_root: &Path) -> Option<std::io::Take<std::fs::File>> {
+fn open_bounded(
+    path: &Path,
+    trusted_root: &Path,
+    limit: u64,
+) -> Option<std::io::Take<std::fs::File>> {
     Some(
         crate::filesystem::open_read_beneath(trusted_root, path)
             .ok()?
-            .take(GIT_FILE_LIMIT),
+            .take(limit),
     )
 }
 
 fn read_bounded(path: &Path, trusted_root: &Path) -> Option<String> {
     let mut content = String::new();
-    open_bounded(path, trusted_root)?
+    open_bounded(path, trusted_root, SMALL_METADATA_FILE_LIMIT)?
         .read_to_string(&mut content)
         .ok()?;
     Some(content)

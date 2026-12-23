@@ -537,6 +537,15 @@ impl Tracer {
         }
     }
 
+    /// Adds a fallback attribute on every span of this tracer that has not
+    /// ended yet, unless a shared attribute with the same key is already set.
+    pub fn set_shared_attribute_default(&self, kv: KeyValue) {
+        let mut shared = self.scope.shared.lock().unwrap();
+        if !shared.iter().any(|a| a.key == kv.key) {
+            shared.push(kv);
+        }
+    }
+
     pub fn span_builder(&self, name: impl Into<Cow<'static, str>>) -> SpanBuilder {
         SpanBuilder {
             name: name.into(),
@@ -660,6 +669,28 @@ mod tests {
             vec![KeyValue::new("own", "span"), KeyValue::new("repo", "new")],
         );
         assert!(spans[1].attributes.is_empty());
+    }
+
+    #[test]
+    fn shared_attribute_default_does_not_override_explicit_value() {
+        let (sink, spans) = Sink::memory();
+        let tracer = Tracer::new(sink);
+        let mut span = tracer.build_with_context(tracer.span_builder("s"), &Context::new());
+        tracer.set_shared_attribute_default(KeyValue::new("default_only", "from_git"));
+        tracer.set_shared_attribute(KeyValue::new("explicit", "from_metadata"));
+        tracer.set_shared_attribute_default(KeyValue::new("explicit", "late_git"));
+        tracer.set_shared_attribute(KeyValue::new("overridden", "from_metadata"));
+        span.end();
+
+        let attrs = &spans.snapshot()[0].attributes;
+        assert_eq!(
+            attrs,
+            &vec![
+                KeyValue::new("default_only", "from_git"),
+                KeyValue::new("explicit", "from_metadata"),
+                KeyValue::new("overridden", "from_metadata"),
+            ]
+        );
     }
 
     #[test]
