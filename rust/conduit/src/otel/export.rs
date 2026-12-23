@@ -7,9 +7,12 @@
 //! exports with bounded retry; anything that cannot be queued or exported is
 //! dropped and counted, never buffered without bound.
 
+pub use super::config::DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE;
+use super::config::{OtlpConfig, ResourceConfig};
 use super::span::{
     Item, KeyValue, LogData, Logger, Severity, Sink, SpanData, SpanKind, Status, Tracer, Value,
 };
+use crate::logging::safe;
 use otlp_proto::opentelemetry::proto as otlp;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -18,11 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
-use crate::logging::safe;
 
-/// Default max records per OTLP export RPC. Sized below gRPC's 4 MiB default
-/// receive limit so conduit works against off-the-shelf receivers.
-pub const DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE: usize = 512;
 /// Log records are up to 64 KiB each and spans with exec-log attributes can be
 /// multiple KiB each, so batches are also bounded by byte size with headroom
 /// under gRPC's 4 MiB default receive limit.
@@ -31,7 +30,6 @@ const MAX_SPAN_BATCH_BYTES: usize = MAX_LOG_BATCH_BYTES;
 
 const QUEUE_SIZE: usize = 65_536;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
-const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPORT_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,10 +42,12 @@ const SAMPLED: u32 = 1;
 pub enum ExportConfig {
     None,
     /// OTLP-JSON, one export request per line, on stdout.
-    Stdout,
+    Stdout {
+        resource: ResourceConfig,
+    },
     Otlp {
-        endpoint: String,
-        max_export_batch_size: usize,
+        otlp: OtlpConfig,
+        resource: ResourceConfig,
     },
 }
 
@@ -142,15 +142,22 @@ impl Exporter {
     ) -> anyhow::Result<Option<Exporter>> {
         let (backend, batch_size) = match config {
             ExportConfig::None => return Ok(None),
-            ExportConfig::Stdout => (Backend::Stdout, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE),
-            ExportConfig::Otlp {
-                endpoint,
-                max_export_batch_size,
-            } => {
-                let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
-                    .connect_timeout(EXPORT_TIMEOUT)
-                    .connect_lazy();
-                (Backend::Otlp(channel), (*max_export_batch_size).max(1))
+            ExportConfig::Stdout { resource } => (
+                Backend::Stdout {
+                    resource_attrs: resource.to_key_values(),
+                },
+                DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            ),
+            ExportConfig::Otlp { otlp, resource } => {
+                let channel = otlp.connect_lazy()?;
+                (
+                    Backend::Otlp {
+                        channel,
+                        timeout: otlp.timeout,
+                        resource: resource_proto(resource),
+                    },
+                    otlp.max_export_batch_size.max(1),
+                )
             }
         };
         let (tx, rx) = mpsc::channel(queue_size);
@@ -195,7 +202,9 @@ impl Exporter {
     /// Offline replay has no server termination deadline. Keep draining while
     /// exports make progress, but still stop if the receiver stalls.
     pub async fn finish_replay(self) -> anyhow::Result<()> {
-        let counts = self.shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None).await;
+        let counts = self
+            .shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None)
+            .await;
         anyhow::ensure!(
             counts.dropped_spans == 0 && counts.dropped_logs == 0,
             "incomplete replay export: dropped_spans={} dropped_logs={}",
@@ -220,7 +229,10 @@ impl Exporter {
         loop {
             let idle_deadline = tokio::time::Instant::now() + idle_timeout;
             let step_deadline = deadline.map_or(idle_deadline, |end| end.min(idle_deadline));
-            if tokio::time::timeout_at(step_deadline, &mut task).await.is_ok() {
+            if tokio::time::timeout_at(step_deadline, &mut task)
+                .await
+                .is_ok()
+            {
                 break;
             }
             if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
@@ -259,8 +271,14 @@ impl Exporter {
 }
 
 enum Backend {
-    Stdout,
-    Otlp(tonic::transport::Channel),
+    Stdout {
+        resource_attrs: Vec<KeyValue>,
+    },
+    Otlp {
+        channel: tonic::transport::Channel,
+        timeout: Duration,
+        resource: otlp::resource::v1::Resource,
+    },
 }
 
 fn push_item(item: Item, spans: &mut Vec<SpanData>, logs: &mut Vec<LogData>) {
@@ -354,46 +372,60 @@ async fn flush(
     stats: &Stats,
 ) {
     let max_bytes = match backend {
-        Backend::Stdout => usize::MAX,
-        Backend::Otlp(_) => MAX_SPAN_BATCH_BYTES,
+        Backend::Stdout { .. } => usize::MAX,
+        Backend::Otlp { .. } => MAX_SPAN_BATCH_BYTES,
     };
     while !spans.is_empty() {
         let n = span_batch_len(spans, batch_size, max_bytes);
         if n == 0 {
-            warn!(bytes = span_size(&spans[0]), "Dropping span over the export size limit");
+            warn!(
+                bytes = span_size(&spans[0]),
+                "Dropping span over the export size limit"
+            );
             spans.remove(0);
             continue;
         }
         let batch: Vec<SpanData> = spans.drain(..n).collect();
         let exported = match backend {
-            Backend::Stdout => {
-                if write_line(&spans_json(&batch)) {
+            Backend::Stdout { resource_attrs } => {
+                if write_line(&spans_json(&batch, resource_attrs)) {
                     batch.len() as u64
                 } else {
                     0
                 }
             }
-            Backend::Otlp(channel) => export_spans(channel, batch).await,
+            Backend::Otlp {
+                channel,
+                timeout,
+                resource,
+            } => export_spans(channel, *timeout, resource, batch).await,
         };
         stats.exported_spans.fetch_add(exported, Ordering::Relaxed);
     }
     while !logs.is_empty() {
         let n = log_batch_len(logs, batch_size, max_bytes);
         if n == 0 {
-            warn!(bytes = log_size(&logs[0]), "Dropping log record over the export size limit");
+            warn!(
+                bytes = log_size(&logs[0]),
+                "Dropping log record over the export size limit"
+            );
             logs.remove(0);
             continue;
         }
         let batch: Vec<LogData> = logs.drain(..n).collect();
         let exported = match backend {
-            Backend::Stdout => {
-                if write_line(&logs_json(&batch)) {
+            Backend::Stdout { resource_attrs } => {
+                if write_line(&logs_json(&batch, resource_attrs)) {
                     batch.len() as u64
                 } else {
                     0
                 }
             }
-            Backend::Otlp(channel) => export_logs(channel, batch).await,
+            Backend::Otlp {
+                channel,
+                timeout,
+                resource,
+            } => export_logs(channel, *timeout, resource, batch).await,
         };
         stats.exported_logs.fetch_add(exported, Ordering::Relaxed);
     }
@@ -469,13 +501,18 @@ fn write_line(line: &str) -> bool {
 }
 
 /// Returns how many spans the receiver accepted.
-async fn export_spans(channel: &tonic::transport::Channel, batch: Vec<SpanData>) -> u64 {
+async fn export_spans(
+    channel: &tonic::transport::Channel,
+    timeout: Duration,
+    resource: &otlp::resource::v1::Resource,
+    batch: Vec<SpanData>,
+) -> u64 {
     use otlp::collector::trace::v1::ExportTraceServiceRequest;
     use otlp::collector::trace::v1::trace_service_client::TraceServiceClient;
     let n = batch.len() as u64;
     let request = ExportTraceServiceRequest {
         resource_spans: vec![otlp::trace::v1::ResourceSpans {
-            resource: Some(resource()),
+            resource: Some(resource.clone()),
             scope_spans: vec![otlp::trace::v1::ScopeSpans {
                 scope: Some(scope()),
                 spans: batch.into_iter().map(span_proto).collect(),
@@ -486,7 +523,7 @@ async fn export_spans(channel: &tonic::transport::Channel, batch: Vec<SpanData>)
     };
     let mut client = TraceServiceClient::new(channel.clone());
     for attempt in 1..=EXPORT_ATTEMPTS {
-        let result = tokio::time::timeout(EXPORT_TIMEOUT, client.export(request.clone())).await;
+        let result = tokio::time::timeout(timeout, client.export(request.clone())).await;
         let result = result.map(|r| {
             r.map(|resp| {
                 resp.into_inner()
@@ -503,13 +540,18 @@ async fn export_spans(channel: &tonic::transport::Channel, batch: Vec<SpanData>)
 }
 
 /// Returns how many log records the receiver accepted.
-async fn export_logs(channel: &tonic::transport::Channel, batch: Vec<LogData>) -> u64 {
+async fn export_logs(
+    channel: &tonic::transport::Channel,
+    timeout: Duration,
+    resource: &otlp::resource::v1::Resource,
+    batch: Vec<LogData>,
+) -> u64 {
     use otlp::collector::logs::v1::ExportLogsServiceRequest;
     use otlp::collector::logs::v1::logs_service_client::LogsServiceClient;
     let n = batch.len() as u64;
     let request = ExportLogsServiceRequest {
         resource_logs: vec![otlp::logs::v1::ResourceLogs {
-            resource: Some(resource()),
+            resource: Some(resource.clone()),
             scope_logs: vec![otlp::logs::v1::ScopeLogs {
                 scope: Some(scope()),
                 log_records: batch.into_iter().map(log_proto).collect(),
@@ -520,7 +562,7 @@ async fn export_logs(channel: &tonic::transport::Channel, batch: Vec<LogData>) -
     };
     let mut client = LogsServiceClient::new(channel.clone());
     for attempt in 1..=EXPORT_ATTEMPTS {
-        let result = tokio::time::timeout(EXPORT_TIMEOUT, client.export(request.clone())).await;
+        let result = tokio::time::timeout(timeout, client.export(request.clone())).await;
         let result = result.map(|r| {
             r.map(|resp| {
                 resp.into_inner()
@@ -589,14 +631,6 @@ fn unix_nanos(t: SystemTime) -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-fn resource_attrs() -> Vec<KeyValue> {
-    vec![
-        KeyValue::new("service.name", "bazel"),
-        KeyValue::new("telemetry.sdk.name", "conduit"),
-        KeyValue::new("telemetry.sdk.version", env!("CARGO_PKG_VERSION")),
-    ]
-}
-
 fn kind_code(kind: SpanKind) -> i32 {
     match kind {
         SpanKind::Internal => 1,
@@ -614,9 +648,9 @@ fn status_parts(status: &Status) -> (i32, &str) {
 
 // ---- OTLP protobuf ----
 
-fn resource() -> otlp::resource::v1::Resource {
+pub(crate) fn resource_proto(config: &ResourceConfig) -> otlp::resource::v1::Resource {
     otlp::resource::v1::Resource {
-        attributes: resource_attrs().into_iter().map(kv_proto).collect(),
+        attributes: config.to_key_values().into_iter().map(kv_proto).collect(),
         ..Default::default()
     }
 }
@@ -763,12 +797,18 @@ fn json_value(out: &mut String, value: &Value) {
     }
 }
 
-fn json_envelope(out: &mut String, resource_key: &str, scope_key: &str, items_key: &str) {
+fn json_envelope(
+    out: &mut String,
+    resource_key: &str,
+    scope_key: &str,
+    items_key: &str,
+    resource_attrs: &[KeyValue],
+) {
     let _ = write!(
         out,
         "{{\"{resource_key}\":[{{\"resource\":{{\"attributes\":"
     );
-    json_attrs(out, &resource_attrs());
+    json_attrs(out, resource_attrs);
     let _ = write!(
         out,
         "}},\"{scope_key}\":[{{\"scope\":{{\"name\":\"conduit\",\"version\":\"{}\"}},\"{items_key}\":[",
@@ -776,9 +816,15 @@ fn json_envelope(out: &mut String, resource_key: &str, scope_key: &str, items_ke
     );
 }
 
-fn spans_json(spans: &[SpanData]) -> String {
+fn spans_json(spans: &[SpanData], resource_attrs: &[KeyValue]) -> String {
     let mut out = String::new();
-    json_envelope(&mut out, "resourceSpans", "scopeSpans", "spans");
+    json_envelope(
+        &mut out,
+        "resourceSpans",
+        "scopeSpans",
+        "spans",
+        resource_attrs,
+    );
     for (i, s) in spans.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -843,9 +889,15 @@ fn severity_text(s: Severity) -> &'static str {
     }
 }
 
-fn logs_json(logs: &[LogData]) -> String {
+fn logs_json(logs: &[LogData], resource_attrs: &[KeyValue]) -> String {
     let mut out = String::new();
-    json_envelope(&mut out, "resourceLogs", "scopeLogs", "logRecords");
+    json_envelope(
+        &mut out,
+        "resourceLogs",
+        "scopeLogs",
+        "logRecords",
+        resource_attrs,
+    );
     for (i, l) in logs.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -884,7 +936,10 @@ mod tests {
         span.set_attribute(KeyValue::new("b", true));
         span.set_status(Status::error("boom"));
         span.end();
-        let json = spans_json(&spans.snapshot());
+        let json = spans_json(
+            &spans.snapshot(),
+            &ResourceConfig::default().to_key_values(),
+        );
         assert!(json.starts_with(
             "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\""
         ));
@@ -901,7 +956,10 @@ mod tests {
     fn receiver_messages_are_logged_escaped() {
         let forged = crate::logging::FORGED;
         let capture = crate::logging::LogCapture::start();
-        assert_eq!(outcome("log", 1, 2, Ok(Ok(Some((1, forged.into()))))), Some(1));
+        assert_eq!(
+            outcome("log", 1, 2, Ok(Ok(Some((1, forged.into()))))),
+            Some(1)
+        );
         capture.assert_escaped();
 
         let capture = crate::logging::LogCapture::start();
@@ -913,8 +971,12 @@ mod tests {
     #[tokio::test]
     async fn unreachable_receiver_drops_and_counts() {
         let config = ExportConfig::Otlp {
-            endpoint: "http://127.0.0.1:1".into(),
-            max_export_batch_size: 10,
+            otlp: OtlpConfig {
+                endpoint: "http://127.0.0.1:1".into(),
+                max_export_batch_size: 10,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let tracer = exporter.tracer();
@@ -963,8 +1025,12 @@ mod tests {
                 .serve(addr),
         );
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{addr}"),
-            max_export_batch_size: 10,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                max_export_batch_size: 10,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let tracer = exporter.tracer();
@@ -1004,8 +1070,12 @@ mod tests {
                 .serve(addr),
         );
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{addr}"),
-            max_export_batch_size: DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                max_export_batch_size: DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let logger = exporter.logger();
@@ -1038,7 +1108,10 @@ mod tests {
             body: "x".repeat(5 << 20),
             attributes: Vec::new(),
         };
-        assert_eq!(log_batch_len(std::slice::from_ref(&big), 512, MAX_LOG_BATCH_BYTES), 0);
+        assert_eq!(
+            log_batch_len(std::slice::from_ref(&big), 512, MAX_LOG_BATCH_BYTES),
+            0
+        );
         assert_eq!(log_batch_len(&[big.clone(), big], 512, usize::MAX), 2);
     }
 
@@ -1047,8 +1120,12 @@ mod tests {
         // Accepts TCP but never speaks HTTP/2, so every attempt times out.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
-            max_export_batch_size: 10,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{}", listener.local_addr().unwrap()),
+                max_export_batch_size: 10,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let tracer = exporter.tracer();
@@ -1090,8 +1167,12 @@ mod tests {
                 .serve(addr),
         );
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{addr}"),
-            max_export_batch_size: DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                max_export_batch_size: DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let tracer = exporter.tracer();
@@ -1114,7 +1195,10 @@ mod tests {
             (counts.exported_spans, counts.dropped_spans),
             (DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE as u64, 1)
         );
-        assert!(rpcs.load(Ordering::Relaxed) >= 2, "expected multiple span RPCs");
+        assert!(
+            rpcs.load(Ordering::Relaxed) >= 2,
+            "expected multiple span RPCs"
+        );
     }
 
     #[test]
@@ -1150,10 +1234,7 @@ mod tests {
         }
         assert_eq!(stats.submitted_spans.load(Ordering::Relaxed), 5);
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 3);
-        let first_warnings = capture
-            .output()
-            .matches("Exporter queue full")
-            .count();
+        let first_warnings = capture.output().matches("Exporter queue full").count();
         assert_eq!(first_warnings, 1);
 
         // Drain one item, enqueue one success (clears burst flag), then overflow again.
@@ -1195,8 +1276,12 @@ mod tests {
                 .serve(addr),
         );
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{addr}"),
-            max_export_batch_size: 2,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                max_export_batch_size: 2,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start(&config).unwrap().unwrap();
         let tracer = exporter.tracer();
@@ -1239,8 +1324,12 @@ mod tests {
                 .serve(addr),
         );
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{addr}"),
-            max_export_batch_size: 2,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                max_export_batch_size: 2,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start_with_capacity(&config, 4).unwrap().unwrap();
         let stats = exporter.queue.stats.clone();
@@ -1270,8 +1359,14 @@ mod tests {
             elapsed < Duration::from_millis(850),
             "shutdown exceeded overall deadline: {elapsed:?}"
         );
-        assert!(counts.exported_spans > 0, "expected partial progress before deadline");
-        assert!(counts.dropped_spans > 0, "expected remaining backlog to be dropped");
+        assert!(
+            counts.exported_spans > 0,
+            "expected partial progress before deadline"
+        );
+        assert!(
+            counts.dropped_spans > 0,
+            "expected remaining backlog to be dropped"
+        );
         assert_eq!(counts.exported_spans + counts.dropped_spans, total);
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
     }
@@ -1302,8 +1397,12 @@ mod tests {
                 .serve(addr),
         );
         let config = ExportConfig::Otlp {
-            endpoint: format!("http://{addr}"),
-            max_export_batch_size: 8,
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                max_export_batch_size: 8,
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
         };
         let exporter = Exporter::start_with_capacity(&config, 4).unwrap().unwrap();
         let stats = exporter.queue.stats.clone();
@@ -1326,5 +1425,270 @@ mod tests {
         // 48 deferred actions + 1 synthetic target + 1 root span, all ended synchronously in finish().
         assert_eq!((counts.exported_spans, counts.dropped_spans), (50, 0));
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stdout_json_includes_configured_resource_attributes() {
+        let resource = ResourceConfig {
+            service_name: "my-service".into(),
+            attributes: vec![
+                ("deployment.environment".into(), "ci".into()),
+                ("team".into(), "agent-devx".into()),
+            ],
+        };
+        let attrs = resource.to_key_values();
+
+        let (sink, spans) = Sink::memory();
+        let tracer = Tracer::new(sink);
+        tracer
+            .build_with_context(tracer.span_builder("root"), &Context::new())
+            .end();
+        let spans_out = spans_json(&spans.snapshot(), &attrs);
+        assert!(
+            spans_out
+                .contains("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"my-service\"}}"),
+            "{spans_out}"
+        );
+        assert!(
+            spans_out.contains(
+                "{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"ci\"}}"
+            ),
+            "{spans_out}"
+        );
+        assert!(
+            spans_out.contains("{\"key\":\"team\",\"value\":{\"stringValue\":\"agent-devx\"}}"),
+            "{spans_out}"
+        );
+        assert_eq!(spans_out.matches("\"key\":\"service.name\"").count(), 1);
+
+        let logs_out = logs_json(
+            &[LogData {
+                timestamp: SystemTime::now(),
+                span_context: Default::default(),
+                severity: Severity::Error,
+                body: "boom".into(),
+                attributes: Vec::new(),
+            }],
+            &attrs,
+        );
+        assert!(
+            logs_out
+                .contains("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"my-service\"}}"),
+            "{logs_out}"
+        );
+        assert!(
+            logs_out.contains(
+                "{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"ci\"}}"
+            ),
+            "{logs_out}"
+        );
+        assert_eq!(logs_out.matches("\"key\":\"service.name\"").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn otlp_grpc_exports_configured_resource_attributes_for_traces_and_logs() {
+        use otlp::collector::logs::v1::logs_service_server::{LogsService, LogsServiceServer};
+        use otlp::collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse};
+        use otlp::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+        use otlp::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+        use std::sync::Mutex;
+
+        struct Capture {
+            trace_attrs: Arc<Mutex<Vec<(String, String)>>>,
+            log_attrs: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        fn extract_string_attrs(
+            resource: Option<otlp::resource::v1::Resource>,
+        ) -> Vec<(String, String)> {
+            resource
+                .map(|r| {
+                    r.attributes
+                        .into_iter()
+                        .map(|kv| {
+                            let val = match kv.value.and_then(|v| v.value) {
+                                Some(otlp::common::v1::any_value::Value::StringValue(s)) => s,
+                                other => format!("{other:?}"),
+                            };
+                            (kv.key, val)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        #[tonic::async_trait]
+        impl TraceService for Capture {
+            async fn export(
+                &self,
+                request: tonic::Request<ExportTraceServiceRequest>,
+            ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+                let res = request
+                    .into_inner()
+                    .resource_spans
+                    .into_iter()
+                    .next()
+                    .and_then(|rs| rs.resource);
+                *self.trace_attrs.lock().unwrap() = extract_string_attrs(res);
+                Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+            }
+        }
+
+        #[tonic::async_trait]
+        impl LogsService for Capture {
+            async fn export(
+                &self,
+                request: tonic::Request<ExportLogsServiceRequest>,
+            ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+                let res = request
+                    .into_inner()
+                    .resource_logs
+                    .into_iter()
+                    .next()
+                    .and_then(|rl| rl.resource);
+                *self.log_attrs.lock().unwrap() = extract_string_attrs(res);
+                Ok(tonic::Response::new(ExportLogsServiceResponse::default()))
+            }
+        }
+
+        let trace_attrs = Arc::new(Mutex::new(Vec::new()));
+        let log_attrs = Arc::new(Mutex::new(Vec::new()));
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(Capture {
+                    trace_attrs: trace_attrs.clone(),
+                    log_attrs: log_attrs.clone(),
+                }))
+                .add_service(LogsServiceServer::new(Capture {
+                    trace_attrs: trace_attrs.clone(),
+                    log_attrs: log_attrs.clone(),
+                }))
+                .serve(addr),
+        );
+
+        let config = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig {
+                service_name: "conduit-ci".into(),
+                attributes: vec![
+                    ("deployment.environment".into(), "staging".into()),
+                    ("service.version".into(), "1.2.3".into()),
+                ],
+            },
+        };
+        let exporter = Exporter::start(&config).unwrap().unwrap();
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("build"), &Context::new())
+            .end();
+        exporter.logger().emit(LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Error,
+            body: "err".into(),
+            attributes: Vec::new(),
+        });
+        let counts = exporter.shutdown().await;
+        assert_eq!(counts.exported_spans, 1);
+        assert_eq!(counts.exported_logs, 1);
+
+        let expected = vec![
+            ("service.name".into(), "conduit-ci".into()),
+            ("telemetry.sdk.name".into(), "conduit".into()),
+            (
+                "telemetry.sdk.version".into(),
+                env!("CARGO_PKG_VERSION").into(),
+            ),
+            ("deployment.environment".into(), "staging".into()),
+            ("service.version".into(), "1.2.3".into()),
+        ];
+        assert_eq!(*trace_attrs.lock().unwrap(), expected);
+        assert_eq!(*log_attrs.lock().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn otlp_timeout_enforced_against_delayed_receiver() {
+        use otlp::collector::trace::v1::trace_service_server::{TraceService, TraceServiceServer};
+        use otlp::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+
+        struct DelayedAccept(Duration);
+        #[tonic::async_trait]
+        impl TraceService for DelayedAccept {
+            async fn export(
+                &self,
+                _: tonic::Request<ExportTraceServiceRequest>,
+            ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+                tokio::time::sleep(self.0).await;
+                Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+            }
+        }
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(DelayedAccept(
+                    Duration::from_millis(150),
+                )))
+                .serve(addr),
+        );
+
+        let short_cfg = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                timeout: Duration::from_millis(30),
+                max_export_batch_size: 10,
+            },
+            resource: ResourceConfig::default(),
+        };
+        let exporter = Exporter::start(&short_cfg).unwrap().unwrap();
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("slow"), &Context::new())
+            .end();
+        let counts = exporter.shutdown().await;
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 1));
+
+        let ample_cfg = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: format!("http://{addr}"),
+                timeout: Duration::from_millis(500),
+                max_export_batch_size: 10,
+            },
+            resource: ResourceConfig::default(),
+        };
+        let exporter = Exporter::start(&ample_cfg).unwrap().unwrap();
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("ok"), &Context::new())
+            .end();
+        let counts = exporter.shutdown().await;
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn exporter_start_rejects_invalid_otlp_endpoint_without_leaking_credentials() {
+        let config = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "ftp://user:s3cr3t@otlp.example.com:4317".into(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let err = Exporter::start(&config)
+            .err()
+            .expect("invalid endpoint must fail")
+            .to_string();
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(!err.contains("user:"), "{err}");
     }
 }
