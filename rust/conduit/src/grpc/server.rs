@@ -475,7 +475,7 @@ pub(crate) fn decode_bep_event_from_request(
     let event_time_nanos = bes_event
         .event_time
         .as_ref()
-        .map(|ts| ts.seconds * 1_000_000_000 + ts.nanos as i64);
+        .and_then(|ts| crate::time::timestamp_to_nanos(ts.seconds, ts.nanos));
 
     let Some(event) = bes_event.event.as_ref() else {
         return DecodedEvent::Ignored;
@@ -1066,5 +1066,55 @@ mod tests {
                 spans.iter().map(|s| s.name.as_ref()).collect::<Vec<_>>(),
             );
         });
+    }
+
+    #[test]
+    fn decode_bep_event_handles_extreme_event_timestamps() {
+        use prost::Message;
+
+        let (_, valid_event, _) = started(1, "uuid-ts", "build");
+        let bazel_event = BesEvent::BazelEvent(crate::proto_types::Any {
+            type_url: "type.googleapis.com/build_event_stream.BuildEvent".into(),
+            value: valid_event.encode_to_vec(),
+        });
+        let make_req = |seconds: i64, nanos: i32| PublishBuildToolEventStreamRequest {
+            ordered_build_event: Some(crate::bes_proto::OrderedBuildEvent {
+                sequence_number: 1,
+                event: Some(crate::bes_events::BuildEvent {
+                    event_time: Some(
+                        publish_build_event_proto::build_events_proto::timestamp_proto::google::protobuf::Timestamp {
+                            seconds,
+                            nanos,
+                        },
+                    ),
+                    event: Some(bazel_event.clone()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        match decode_bep_event_from_request(&make_req(10, 500)) {
+            DecodedEvent::Event(_, ts) => assert_eq!(ts, Some(10_000_000_500)),
+            _ => panic!("expected decoded event"),
+        }
+
+        for (seconds, nanos) in [
+            (i64::MAX, 0),
+            (i64::MIN, 0),
+            (9_223_372_036, 854_775_808),
+            (0, i32::MAX),
+            (0, i32::MIN),
+            (10, -1),
+            (10, 1_000_000_000),
+        ] {
+            match decode_bep_event_from_request(&make_req(seconds, nanos)) {
+                DecodedEvent::Event(_, ts) => assert_eq!(
+                    ts, None,
+                    "expected None for out-of-range BES timestamp ({seconds}, {nanos})"
+                ),
+                _ => panic!("expected decoded event for ({seconds}, {nanos})"),
+            }
+        }
     }
 }

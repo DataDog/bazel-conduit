@@ -337,7 +337,7 @@ fn spawns_time_range(spawns: &[SpawnExec]) -> (Option<i64>, Option<i64>) {
 
 fn group_duration(spawns: &[SpawnExec]) -> i64 {
     match spawns_time_range(spawns) {
-        (Some(start), Some(end)) => (end - start).max(0),
+        (Some(start), Some(end)) => end.saturating_sub(start).max(0),
         _ => 0,
     }
 }

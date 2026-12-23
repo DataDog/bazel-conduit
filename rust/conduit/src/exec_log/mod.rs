@@ -199,10 +199,7 @@ fn short_path(path: &str) -> String {
     }
 }
 
-/// Convert a proto Duration (seconds + nanos) to milliseconds.
-fn duration_to_ms_raw(seconds: i64, nanos: i32) -> i64 {
-    seconds * 1000 + i64::from(nanos) / 1_000_000
-}
+
 
 /// Backfill curated spawn-derived attributes onto the parent action span.
 ///
@@ -241,11 +238,12 @@ pub(crate) fn apply_spawn_attrs_to_action(
                 &m.process_outputs_time,
             ),
         ] {
-            if let Some(d) = dur.as_ref() {
-                let ms = duration_to_ms_raw(d.seconds, d.nanos);
-                if ms > 0 {
-                    span.set_attribute(KeyValue::new(key, ms));
-                }
+            if let Some(ms) = dur
+                .as_ref()
+                .and_then(|d| crate::time::duration_to_ms(d.seconds, d.nanos))
+                .filter(|&ms| ms > 0)
+            {
+                span.set_attribute(KeyValue::new(key, ms));
             }
         }
     }
@@ -332,52 +330,22 @@ fn build_spawn_attributes(s: &SpawnExec, redactor: &Redactor) -> Vec<KeyValue> {
             attrs.push(KeyValue::new(BAZEL_SPAWN_INPUT_FILES, m.input_files as i64));
         }
 
-        if let Some(ref d) = m.execution_wall_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_EXEC_WALL_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.network_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_NETWORK_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.fetch_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_FETCH_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.queue_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_QUEUE_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.setup_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_SETUP_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.upload_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_UPLOAD_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.process_outputs_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_PROCESS_OUTPUTS_TIME_MS, ms));
-            }
-        }
-        if let Some(ref d) = m.retry_time {
-            let ms = duration_to_ms_raw(d.seconds, d.nanos);
-            if ms > 0 {
-                attrs.push(KeyValue::new(BAZEL_SPAWN_RETRY_TIME_MS, ms));
+        for (key, dur) in [
+            (BAZEL_SPAWN_EXEC_WALL_TIME_MS, &m.execution_wall_time),
+            (BAZEL_SPAWN_NETWORK_TIME_MS, &m.network_time),
+            (BAZEL_SPAWN_FETCH_TIME_MS, &m.fetch_time),
+            (BAZEL_SPAWN_QUEUE_TIME_MS, &m.queue_time),
+            (BAZEL_SPAWN_SETUP_TIME_MS, &m.setup_time),
+            (BAZEL_SPAWN_UPLOAD_TIME_MS, &m.upload_time),
+            (BAZEL_SPAWN_PROCESS_OUTPUTS_TIME_MS, &m.process_outputs_time),
+            (BAZEL_SPAWN_RETRY_TIME_MS, &m.retry_time),
+        ] {
+            if let Some(ms) = dur
+                .as_ref()
+                .and_then(|d| crate::time::duration_to_ms(d.seconds, d.nanos))
+                .filter(|&ms| ms > 0)
+            {
+                attrs.push(KeyValue::new(key, ms));
             }
         }
     }
@@ -393,27 +361,28 @@ pub(crate) fn spawn_trace_signal(s: &SpawnExec) -> (i32, bool, bool, Option<i64>
         .metrics
         .as_ref()
         .and_then(|m| m.total_time.as_ref())
-        .map(|d| duration_to_ms_raw(d.seconds, d.nanos));
+        .and_then(|d| crate::time::duration_to_ms(d.seconds, d.nanos));
     (s.exit_code, s.cache_hit, s.cacheable, duration_ms)
 }
 
 /// Extract (start_nanos, end_nanos) from SpawnMetrics.
 fn extract_timing(s: &SpawnExec) -> (Option<i64>, Option<i64>) {
-    if let Some(ref m) = s.metrics {
-        let start = m
-            .start_time
-            .as_ref()
-            .map(|t| t.seconds * 1_000_000_000 + i64::from(t.nanos));
-        let total_nanos = m
-            .total_time
-            .as_ref()
-            .map(|d| d.seconds * 1_000_000_000 + i64::from(d.nanos))
-            .unwrap_or(0);
-        let end = start.map(|s| s + total_nanos);
-        (start, end)
-    } else {
-        (None, None)
-    }
+    let Some(m) = s.metrics.as_ref() else {
+        return (None, None);
+    };
+    let start = m
+        .start_time
+        .as_ref()
+        .and_then(|t| crate::time::timestamp_to_nanos(t.seconds, t.nanos));
+    let total_nanos = match m.total_time.as_ref() {
+        Some(d) => crate::time::duration_to_nanos(d.seconds, d.nanos),
+        None => Some(0),
+    };
+    let end = match (start, total_nanos) {
+        (Some(s), Some(t)) => s.checked_add(t),
+        _ => None,
+    };
+    (start, end)
 }
 
 #[cfg(test)]
@@ -441,5 +410,85 @@ mod tests {
         let mut cursor = &bytes[..];
         let err = read_varint(&mut cursor).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn exec_log_timing_helpers_handle_extreme_proto_values() {
+        use spawn_proto::duration_proto::google::protobuf::Duration as ProtoDuration;
+        use spawn_proto::timestamp_proto::google::protobuf::Timestamp as ProtoTimestamp;
+        use spawn_proto::tools::protos::SpawnMetrics;
+
+        let ts = |seconds: i64, nanos: i32| ProtoTimestamp { seconds, nanos };
+        let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
+
+        // Overflowing start_time degrades to (None, None).
+        for bad_start in [ts(i64::MAX, 0), ts(i64::MIN, 0), ts(10, -1), ts(10, i32::MAX)] {
+            let spawn = SpawnExec {
+                metrics: Some(SpawnMetrics {
+                    start_time: Some(bad_start),
+                    total_time: Some(dur(1, 0)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(extract_timing(&spawn), (None, None));
+        }
+
+        // Valid start with overflowing total_time or overflowing start + total keeps start and drops end.
+        for (start, total) in [
+            (ts(10, 0), dur(i64::MAX, 0)),
+            (ts(10, 0), dur(i64::MIN, 0)),
+            (ts(10, 0), dur(0, i32::MIN)),
+            (ts(9_223_372_036, 854_775_800), dur(1, 0)),
+        ] {
+            let spawn = SpawnExec {
+                metrics: Some(SpawnMetrics {
+                    start_time: Some(start),
+                    total_time: Some(total),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (s, e) = extract_timing(&spawn);
+            assert!(s.is_some());
+            assert_eq!(e, None);
+        }
+
+        // Absent total_time still produces a zero-width range at start.
+        let no_total = SpawnExec {
+            metrics: Some(SpawnMetrics {
+                start_time: Some(ts(5, 0)),
+                total_time: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_timing(&no_total), (Some(5_000_000_000), Some(5_000_000_000)));
+
+        // spawn_trace_signal and build_spawn_attributes drop overflowing durations instead of wrapping.
+        let extreme_durations = SpawnExec {
+            metrics: Some(SpawnMetrics {
+                total_time: Some(dur(i64::MAX, 0)),
+                execution_wall_time: Some(dur(i64::MAX, 0)),
+                queue_time: Some(dur(i64::MIN, 0)),
+                network_time: Some(dur(0, i32::MAX)),
+                fetch_time: Some(dur(1, -1)),
+                setup_time: Some(dur(2, 500_000_000)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(spawn_trace_signal(&extreme_durations).3, None);
+        let attrs = build_spawn_attributes(&extreme_durations, &Redactor::new(false, Vec::<&str>::new()));
+        let keys: Vec<&str> = attrs.iter().map(|kv| kv.key.as_ref()).collect();
+        assert!(!keys.contains(&BAZEL_SPAWN_EXEC_WALL_TIME_MS));
+        assert!(!keys.contains(&BAZEL_SPAWN_QUEUE_TIME_MS));
+        assert!(!keys.contains(&BAZEL_SPAWN_NETWORK_TIME_MS));
+        assert!(!keys.contains(&BAZEL_SPAWN_FETCH_TIME_MS));
+        let setup_val = attrs
+            .iter()
+            .find(|kv| kv.key.as_ref() == BAZEL_SPAWN_SETUP_TIME_MS)
+            .expect("valid setup_time attribute should still be emitted");
+        assert_eq!(setup_val.value.to_string(), "2500");
     }
 }

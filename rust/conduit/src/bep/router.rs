@@ -434,7 +434,7 @@ impl EventRouter {
                     let start_time_nanos = s
                         .start_time
                         .as_ref()
-                        .map(|ts| ts.seconds * 1_000_000_000 + i64::from(ts.nanos));
+                        .and_then(|ts| crate::time::timestamp_to_nanos(ts.seconds, ts.nanos));
                     self.apply_started_event(StartedEventArgs {
                         uuid: if s.uuid.is_empty() {
                             "unknown".to_string()
@@ -501,7 +501,7 @@ impl EventRouter {
                     let finish_time_nanos = f
                         .finish_time
                         .as_ref()
-                        .map(|ts| ts.seconds * 1_000_000_000 + i64::from(ts.nanos));
+                        .and_then(|ts| crate::time::timestamp_to_nanos(ts.seconds, ts.nanos));
                     self.summary.exit_code = exit_code;
                     if let Some(mapper) = &mut self.mapper {
                         mapper.on_build_finished(exit_code, finish_time_nanos, exit_code_name);
@@ -607,12 +607,14 @@ impl EventRouter {
                         .stderr
                         .as_ref()
                         .and_then(crate::grpc::server::bep_file_uri);
-                    let start_nanos = act.start_time.as_ref().map(|ts| {
-                        ts.seconds * 1_000_000_000 + i64::from(ts.nanos)
-                    });
-                    let end_nanos = act.end_time.as_ref().map(|ts| {
-                        ts.seconds * 1_000_000_000 + i64::from(ts.nanos)
-                    });
+                    let start_nanos = act
+                        .start_time
+                        .as_ref()
+                        .and_then(|ts| crate::time::timestamp_to_nanos(ts.seconds, ts.nanos));
+                    let end_nanos = act
+                        .end_time
+                        .as_ref()
+                        .and_then(|ts| crate::time::timestamp_to_nanos(ts.seconds, ts.nanos));
                     let (cached, runner) = spawn_strategy(
                         act.strategy_details
                             .iter()
@@ -717,12 +719,18 @@ impl EventRouter {
                         .map(|e| e.hostname.as_str())
                         .filter(|h| !h.is_empty());
                     let cached_remotely: Option<bool> = ei.map(|e| e.cached_remotely);
-                    let start_time_nanos = pr.test_attempt_start.as_ref()
-                        .map(|ts| ts.seconds * 1_000_000_000 + i64::from(ts.nanos));
-                    let duration_nanos = pr.test_attempt_duration.as_ref()
-                        .map(|d| d.seconds * 1_000_000_000 + i64::from(d.nanos));
+                    let start_time_nanos = pr
+                        .test_attempt_start
+                        .as_ref()
+                        .and_then(|ts| crate::time::timestamp_to_nanos(ts.seconds, ts.nanos));
+                    let duration_nanos = pr
+                        .test_attempt_duration
+                        .as_ref()
+                        .and_then(|d| crate::time::duration_to_nanos(d.seconds, d.nanos));
                     let (start_time_nanos, duration_nanos) = match (start_time_nanos, duration_nanos) {
-                        (Some(start), Some(duration)) => (Some(start), Some(duration)),
+                        (Some(start), Some(duration)) if start.checked_add(duration).is_some() => {
+                            (Some(start), Some(duration))
+                        }
                         _ => (event_time_nanos, event_time_nanos.map(|_| 0)),
                     };
                     if let Some(mapper) = &mut self.mapper {
@@ -826,13 +834,16 @@ fn payload_time_nanos(event: &BuildEvent) -> Option<i64> {
         BepPayload::Action(a) => a.end_time.as_ref(),
         BepPayload::Finished(f) => f.finish_time.as_ref(),
         BepPayload::TestResult(t) => {
-            let (start, duration) = (t.test_attempt_start.as_ref()?, t.test_attempt_duration.as_ref()?);
-            let start = start.seconds * 1_000_000_000 + i64::from(start.nanos);
-            return Some(start + duration.seconds * 1_000_000_000 + i64::from(duration.nanos));
+            let start = t.test_attempt_start.as_ref()?;
+            let duration = t.test_attempt_duration.as_ref()?;
+            let start_nanos = crate::time::timestamp_to_nanos(start.seconds, start.nanos)?;
+            let duration_nanos =
+                crate::time::duration_to_nanos(duration.seconds, duration.nanos)?;
+            return start_nanos.checked_add(duration_nanos);
         }
         _ => None,
     }?;
-    Some(ts.seconds * 1_000_000_000 + i64::from(ts.nanos))
+    crate::time::timestamp_to_nanos(ts.seconds, ts.nanos)
 }
 
 /// Return a short name for the BEP event type (for diagnostic logging).
@@ -1311,5 +1322,133 @@ mod tests {
         assert_eq!(test_status_name(1), "PASSED");
         assert_eq!(test_status_name(0), "NO_STATUS");
         assert_eq!(test_status_name(999), "UNKNOWN");
+    }
+
+    #[test]
+    fn extreme_timestamps_and_durations_do_not_panic_or_corrupt_bep_clock() {
+        use crate::build_event_stream::{
+            ActionExecuted, BuildEvent, BuildEventId, BuildFinished, BuildStarted, TestResult,
+            build_event::Payload,
+            build_event_id::{
+                ActionCompletedId, BuildFinishedId, BuildStartedId, Id, TestResultId,
+            },
+        };
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, SpanId, Tracer};
+        use spawn_proto::duration_proto::google::protobuf::Duration as ProtoDuration;
+        use spawn_proto::timestamp_proto::google::protobuf::Timestamp as ProtoTimestamp;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let ts = |seconds: i64, nanos: i32| ProtoTimestamp { seconds, nanos };
+        let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
+
+        let (sink, collector) = Sink::memory();
+        let mut router = super::EventRouter::new()
+            .with_trace_policy(crate::state::TracePolicy::new(
+                crate::state::TraceProfile::Full,
+                0,
+                200,
+            ))
+            .with_mapper(OtelMapper::new(Tracer::new(sink), None));
+
+        // Valid build start establishes the clock at 100s.
+        let valid_started = BuildEvent {
+            id: Some(BuildEventId { id: Some(Id::Started(BuildStartedId {})) }),
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: "uuid-extreme".into(),
+                command: "test".into(),
+                start_time: Some(ts(100, 0)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        router.route_build_event(&valid_started, None).unwrap();
+
+        // Extreme Started / Action / TestResult / Finished payloads must all yield
+        // payload_time_nanos == None and route without panicking or wrapping.
+        let extreme_started = BuildEvent {
+            id: Some(BuildEventId { id: Some(Id::Started(BuildStartedId {})) }),
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: "uuid-bad".into(),
+                command: "test".into(),
+                start_time: Some(ts(i64::MAX, 0)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(super::payload_time_nanos(&extreme_started), None);
+
+        let extreme_action = BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(Id::ActionCompleted(ActionCompletedId {
+                    label: "//pkg:a".into(),
+                    primary_output: "a.o".into(),
+                    ..Default::default()
+                })),
+            }),
+            payload: Some(Payload::Action(ActionExecuted {
+                success: true,
+                r#type: "CppCompile".into(),
+                start_time: Some(ts(i64::MIN, 0)),
+                end_time: Some(ts(i64::MAX, i32::MAX)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(super::payload_time_nanos(&extreme_action), None);
+        router.route_build_event(&extreme_action, None).unwrap();
+
+        for (attempt, start, duration) in [
+            (1, ts(i64::MAX, 0), dur(1, 0)),
+            (2, ts(9_223_372_036, 854_775_800), dur(1, 0)),
+            (3, ts(100, -1), dur(1, 0)),
+            (4, ts(100, 0), dur(0, i32::MIN)),
+            (5, ts(100, 0), dur(i64::MIN, 0)),
+        ] {
+            let test_ev = BuildEvent {
+                id: Some(BuildEventId {
+                    id: Some(Id::TestResult(TestResultId {
+                        label: "//pkg:t".into(),
+                        attempt,
+                        run: 1,
+                        shard: 1,
+                        ..Default::default()
+                    })),
+                }),
+                payload: Some(Payload::TestResult(TestResult {
+                    status: 1,
+                    test_attempt_start: Some(start),
+                    test_attempt_duration: Some(duration),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            assert_eq!(super::payload_time_nanos(&test_ev), None);
+            router.route_build_event(&test_ev, None).unwrap();
+        }
+
+        let extreme_finished = BuildEvent {
+            id: Some(BuildEventId { id: Some(Id::BuildFinished(BuildFinishedId {})) }),
+            payload: Some(Payload::Finished(BuildFinished {
+                finish_time: Some(ts(i64::MIN, i32::MIN)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(super::payload_time_nanos(&extreme_finished), None);
+        router.route_build_event(&extreme_finished, None).unwrap();
+        router.finish();
+
+        let spans = collector.snapshot();
+        let root = spans
+            .iter()
+            .find(|s| s.parent_span_id == SpanId::INVALID)
+            .expect("root span");
+        let t100 = UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(
+            (root.start_time, root.end_time),
+            (t100, t100),
+            "overflowing events must not corrupt the build clock or root window"
+        );
     }
 }

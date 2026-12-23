@@ -40,16 +40,20 @@ pub(super) fn apply_build_metrics(mapper: &mut OtelMapper, m: &BuildMetrics) {
             KeyValue::new(BAZEL_METRICS_ANALYSIS_PHASE_MS, t.analysis_phase_time_in_ms),
             KeyValue::new(BAZEL_METRICS_EXECUTION_PHASE_MS, t.execution_phase_time_in_ms),
         ]);
-        if let Some(d) = &t.critical_path_time {
-            attrs.push(KeyValue::new(
-                BAZEL_METRICS_CRITICAL_PATH_MS,
-                d.seconds * 1000 + i64::from(d.nanos) / 1_000_000,
-            ));
+        if let Some(ms) = t
+            .critical_path_time
+            .as_ref()
+            .and_then(|d| crate::time::duration_to_ms(d.seconds, d.nanos))
+        {
+            attrs.push(KeyValue::new(BAZEL_METRICS_CRITICAL_PATH_MS, ms));
         }
-        if let Some(start) = mapper.root_span_start_nanos {
+        if let Some(wall_end) = mapper.root_span_start_nanos.and_then(|start| {
+            t.wall_time_in_ms
+                .checked_mul(1_000_000)
+                .and_then(|wall_nanos| start.checked_add(wall_nanos))
+        }) {
             // Wall time can stop short of the last action/target end, and
             // BuildFinished can precede it; the root must contain both.
-            let wall_end = start + t.wall_time_in_ms.saturating_mul(1_000_000);
             mapper.root_span_end_from_wall_nanos =
                 Some(mapper.finish_time_nanos.map_or(wall_end, |f| f.max(wall_end)));
         }
