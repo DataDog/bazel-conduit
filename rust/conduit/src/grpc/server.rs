@@ -27,8 +27,13 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, trace, warn};
 use crate::logging::safe;
 
-/// (BES sequence number, BEP event, BES event time in nanos)
-type RoutedEvent = (i64, crate::build_event_stream::BuildEvent, Option<i64>);
+/// (BES sequence number, optional BEP event, BES event time in nanos).
+/// `None` advances sequence tracking for acknowledged non-BEP/malformed BES envelopes.
+type RoutedEvent = (
+    i64,
+    Option<crate::build_event_stream::BuildEvent>,
+    Option<i64>,
+);
 
 /// BES `StreamId` as (build_id, invocation_id, component).
 type SessionKey = (String, String, i32);
@@ -63,7 +68,6 @@ struct Sessions {
     workers: Mutex<JoinSet<()>>,
     stop: watch::Receiver<bool>,
     max_sessions: usize,
-    resume_grace: Duration,
 }
 
 impl Sessions {
@@ -78,14 +82,7 @@ impl Sessions {
             workers: Mutex::new(JoinSet::new()),
             stop,
             max_sessions,
-            resume_grace: STREAM_RESUME_GRACE,
         }
-    }
-
-    #[cfg(test)]
-    fn with_resume_grace(mut self, resume_grace: Duration) -> Self {
-        self.resume_grace = resume_grace;
-        self
     }
 
     /// Wait (up to `timeout`) for every routing worker to finalize its trace.
@@ -171,17 +168,25 @@ impl Sessions {
     }
 }
 
-fn stream_key_ref(ordered: &crate::bes_proto::OrderedBuildEvent) -> Option<(&str, &str, i32)> {
+/// Session key: the full BES `StreamId`, or `None` (unresumable) without one.
+fn stream_key(ordered: &crate::bes_proto::OrderedBuildEvent) -> Option<SessionKey> {
     ordered
         .stream_id
         .as_ref()
         .filter(|s| !s.invocation_id.is_empty())
-        .map(|s| (s.build_id.as_str(), s.invocation_id.as_str(), s.component))
+        .map(|s| (s.build_id.clone(), s.invocation_id.clone(), s.component))
 }
 
-/// Session key: the full BES `StreamId`, or `None` (unresumable) without one.
-fn stream_key(ordered: &crate::bes_proto::OrderedBuildEvent) -> Option<SessionKey> {
-    stream_key_ref(ordered).map(|(b, i, c)| (b.to_owned(), i.to_owned(), c))
+fn format_stream_id(id: Option<&crate::bes_events::StreamId>) -> String {
+    match id {
+        Some(s) => format!(
+            "({}, {}, {})",
+            safe(&s.build_id),
+            safe(&s.invocation_id),
+            s.component
+        ),
+        None => "none".to_string(),
+    }
 }
 
 fn is_bes_stream_finished(ordered: &crate::bes_proto::OrderedBuildEvent) -> bool {
@@ -308,7 +313,7 @@ impl SequenceTracker {
     }
 }
 
-/// Route one event unless it is a retransmission; returns whether it was routed.
+/// Route one event unless it is a retransmission; returns whether a BEP event was routed.
 fn route_event(
     router: &mut EventRouter,
     sequences: &mut SequenceTracker,
@@ -317,6 +322,9 @@ fn route_event(
     if !sequences.accept(sequence) {
         return false;
     }
+    let Some(build_event) = build_event else {
+        return false;
+    };
     if let Err(e) = router.route_build_event(&build_event, event_time_nanos) {
         warn!(error = %safe(&e.to_string()), "Failed to route BEP event");
     }
@@ -398,7 +406,7 @@ async fn handle_event_stream<S>(
     S: Stream<Item = Result<PublishBuildToolEventStreamRequest, Status>> + Unpin,
 {
     let mut event_count: u64 = 0;
-    let mut session: Option<(Option<SessionKey>, AttachedSession)> = None;
+    let mut session: Option<(Option<crate::bes_events::StreamId>, bool, AttachedSession)> = None;
     let mut saw_completion = false;
     let completed = loop {
         match stream.next().await {
@@ -416,15 +424,11 @@ async fn handle_event_stream<S>(
                 );
 
                 let attached = match session.as_ref() {
-                    Some((attached_key, attached)) => {
-                        let expected = attached_key
-                            .as_ref()
-                            .map(|(b, i, c)| (b.as_str(), i.as_str(), *c));
-                        let actual = stream_key_ref(ordered);
-                        if expected != actual {
+                    Some((expected_stream_id, _, attached)) => {
+                        if *expected_stream_id != ordered.stream_id {
                             warn!(
-                                expected = ?expected,
-                                actual = ?actual,
+                                expected = %format_stream_id(expected_stream_id.as_ref()),
+                                actual = %format_stream_id(ordered.stream_id.as_ref()),
                                 sequence = ordered.sequence_number,
                                 "Mismatched stream_id on BES stream"
                             );
@@ -438,8 +442,13 @@ async fn handle_event_stream<S>(
                     }
                     None => {
                         let key = stream_key(ordered);
-                        match sessions.attach(key.clone()) {
-                            Ok(attached) => &session.insert((key, attached)).1,
+                        let resumable = key.is_some();
+                        match sessions.attach(key) {
+                            Ok(attached) => {
+                                &session
+                                    .insert((ordered.stream_id.clone(), resumable, attached))
+                                    .2
+                            }
                             Err(status) => {
                                 let _ = ack_tx.send(Err(status)).await;
                                 break true;
@@ -452,20 +461,14 @@ async fn handle_event_stream<S>(
                     saw_completion = true;
                 }
 
-                // Enqueue before ACK: an ACKed event must reach the trace.
-                match decode_bep_event_from_request(&req) {
+                let routed_event = match decode_bep_event_from_request(&req) {
                     DecodedEvent::Event(event, time) => {
                         if is_bep_completion(&event) {
                             saw_completion = true;
                         }
-                        if attached.tx.send((ordered.sequence_number, event, time)).await.is_err() {
-                            warn!("Routing worker channel closed");
-                            let status = Status::unavailable("conduit is shutting down");
-                            let _ = ack_tx.send(Err(status)).await;
-                            break true;
-                        }
+                        (ordered.sequence_number, Some(event), time)
                     }
-                    DecodedEvent::Ignored => {}
+                    DecodedEvent::Ignored => (ordered.sequence_number, None, None),
                     DecodedEvent::Malformed { type_url, error } => {
                         let count = attached.malformed.fetch_add(1, Ordering::Relaxed) + 1;
                         if count.is_power_of_two() {
@@ -477,7 +480,15 @@ async fn handle_event_stream<S>(
                                 "Malformed BazelEvent payload; dropping event while preserving ACK"
                             );
                         }
+                        (ordered.sequence_number, None, None)
                     }
+                };
+                // Enqueue before ACK so every ACKed sequence reaches the worker and trace.
+                if attached.tx.send(routed_event).await.is_err() {
+                    warn!("Routing worker channel closed");
+                    let status = Status::unavailable("conduit is shutting down");
+                    let _ = ack_tx.send(Err(status)).await;
+                    break true;
                 }
 
                 let response = PublishBuildToolEventStreamResponse {
@@ -505,10 +516,10 @@ async fn handle_event_stream<S>(
     // Close the response stream before waiting so clients do not block on grace.
     drop(ack_tx);
     // Hold resumable sessions open until a retry attaches, shutdown starts, or grace expires.
-    if let (false, Some((Some(_), mut attached))) = (completed, session) {
+    if let (false, Some((_, true, mut attached))) = (completed, session) {
         let mut stop = sessions.stop.clone();
         tokio::select! {
-            _ = tokio::time::sleep(sessions.resume_grace) => {}
+            _ = tokio::time::sleep(STREAM_RESUME_GRACE) => {}
             _ = attached.resumed.changed() => {}
             Ok(_) = stop.wait_for(|stopped| *stopped) => {}
         }
@@ -716,7 +727,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        (sequence, event, None)
+        (sequence, Some(event), None)
     }
 
     fn no_stop() -> watch::Receiver<bool> {
@@ -1005,7 +1016,7 @@ mod tests {
         let (_, valid_event, _) = started(1, "uuid-malformed", "build");
         let valid_bazel_event = BesEvent::BazelEvent(crate::proto_types::Any {
             type_url: "type.googleapis.com/build_event_stream.BuildEvent".into(),
-            value: valid_event.encode_to_vec(),
+            value: valid_event.unwrap().encode_to_vec(),
         });
         let malformed_bazel_event = || {
             BesEvent::BazelEvent(crate::proto_types::Any {
@@ -1144,8 +1155,8 @@ mod tests {
                 })),
                 ..Default::default()
             };
-            tx.send((1, started_event, None)).await.unwrap();
-            tx.send((2, options_event, None)).await.unwrap();
+            tx.send((1, Some(started_event), None)).await.unwrap();
+            tx.send((2, Some(options_event), None)).await.unwrap();
             drop(tx);
 
             let sibling_ran = Arc::new(AtomicBool::new(false));
@@ -1220,7 +1231,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        (sequence, event, None)
+        (sequence, Some(event), None)
     }
 
     fn finished_event(last_message: bool) -> BuildEvent {
@@ -1284,23 +1295,20 @@ mod tests {
         let (sink, collector) = Sink::memory();
         let spawned = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&spawned);
-        let sessions = Arc::new(
-            Sessions::new(
-                move || {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    EventRouter::new()
-                        .with_trace_policy(crate::state::TracePolicy::new(
-                            crate::state::TraceProfile::Full,
-                            0,
-                            200,
-                        ))
-                        .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
-                },
-                no_stop(),
-                DEFAULT_MAX_SESSIONS,
-            )
-            .with_resume_grace(Duration::from_secs(60)),
-        );
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new()
+                    .with_trace_policy(crate::state::TracePolicy::new(
+                        crate::state::TraceProfile::Full,
+                        0,
+                        200,
+                    ))
+                    .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
         let stream_id = crate::bes_events::StreamId {
             build_id: "build-eof".into(),
             invocation_id: "inv-eof".into(),
@@ -1308,6 +1316,7 @@ mod tests {
         };
 
         let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
         let configured_bep = target_configured("//pkg:rejoined");
         let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
         let stream1 = tokio::spawn(handle_event_stream(
@@ -1358,6 +1367,7 @@ mod tests {
         );
 
         let (_, target_bep, _) = target_completed(3, "//pkg:rejoined");
+        let target_bep = target_bep.unwrap();
         let finish_bep = finished_event(false);
         let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
         handle_event_stream(
@@ -1408,6 +1418,7 @@ mod tests {
             component: 3,
         };
         let (_, started_bep, _) = started(1, "uuid-done", "build");
+        let started_bep = started_bep.unwrap();
         let mut last_message_bep = started_bep.clone();
         last_message_bep.last_message = true;
 
@@ -1441,10 +1452,11 @@ mod tests {
         ];
 
         for (label, requests) in cases {
-            let sessions = Arc::new(
-                Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS)
-                    .with_resume_grace(Duration::from_secs(60)),
-            );
+            let sessions = Arc::new(Sessions::new(
+                EventRouter::new,
+                no_stop(),
+                DEFAULT_MAX_SESSIONS,
+            ));
             let (ack_tx, mut ack_rx) = mpsc::channel(8);
             tokio::time::timeout(
                 Duration::from_secs(1),
@@ -1467,25 +1479,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clean_eof_grace_wakes_on_shutdown_and_expires_without_reconnect() {
+    async fn clean_eof_grace_wakes_on_shutdown() {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let sessions = Arc::new(
-            Sessions::new(EventRouter::new, stop_rx, DEFAULT_MAX_SESSIONS)
-                .with_resume_grace(Duration::from_secs(60)),
-        );
+        let sessions = Arc::new(Sessions::new(
+            EventRouter::new,
+            stop_rx,
+            DEFAULT_MAX_SESSIONS,
+        ));
         let stream_id = crate::bes_events::StreamId {
             build_id: "build-stop".into(),
             invocation_id: "inv-stop".into(),
             component: 3,
         };
         let (_, started_bep, _) = started(1, "uuid-stop", "build");
+        let started_bep = started_bep.unwrap();
         let (ack_tx, mut ack_rx) = mpsc::channel(8);
         let task = tokio::spawn(handle_event_stream(
-            tokio_stream::iter([Ok(bazel_event_request(
-                Some(stream_id.clone()),
-                1,
-                &started_bep,
-            ))]),
+            tokio_stream::iter([Ok(bazel_event_request(Some(stream_id), 1, &started_bep))]),
             ack_tx,
             Arc::clone(&sessions),
         ));
@@ -1498,26 +1508,63 @@ mod tests {
             .expect("grace wait must wake on shutdown")
             .unwrap();
         sessions.drain(Duration::from_secs(1)).await.unwrap();
+    }
 
-        // Without shutdown or reconnect, grace expires and finalizes the session.
-        let expiring = Arc::new(
-            Sessions::new(EventRouter::new, no_stop(), DEFAULT_MAX_SESSIONS)
-                .with_resume_grace(Duration::from_millis(30)),
-        );
+    #[tokio::test(start_paused = true)]
+    async fn clean_eof_without_reconnect_finalizes_after_grace() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+
+        let (sink, collector) = Sink::memory();
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-expire".into(),
+            invocation_id: "inv-expire".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
         let (ack_tx, mut ack_rx) = mpsc::channel(8);
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            handle_event_stream(
-                tokio_stream::iter([Ok(bazel_event_request(Some(stream_id), 1, &started_bep))]),
-                ack_tx,
-                Arc::clone(&expiring),
-            ),
-        )
-        .await
-        .expect("grace window must expire cleanly");
+        let task = tokio::spawn(handle_event_stream(
+            tokio_stream::iter([Ok(bazel_event_request(Some(stream_id), 1, &started_bep))]),
+            ack_tx,
+            Arc::clone(&sessions),
+        ));
+
         assert_eq!(ack_rx.recv().await.unwrap().unwrap().sequence_number, 1);
         assert!(ack_rx.recv().await.is_none());
-        expiring.drain(Duration::from_secs(1)).await.unwrap();
+
+        // Just before the grace deadline: handler and worker must still be alive.
+        tokio::time::advance(STREAM_RESUME_GRACE - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "grace wait must not end before deadline"
+        );
+        assert!(
+            collector.snapshot().is_empty(),
+            "worker must stay open before grace expires"
+        );
+
+        // Once the grace deadline passes: handler exits and worker finalizes the trace.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            task.is_finished(),
+            "grace wait must end once deadline passes"
+        );
+        task.await.unwrap();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+        assert!(
+            collector.snapshot().iter().any(|s| s.name == "bazel build"),
+            "worker must finalize after grace expires"
+        );
     }
 
     #[tokio::test]
@@ -1530,68 +1577,118 @@ mod tests {
             invocation_id: "inv-a".into(),
             component: 3,
         };
+        let unresumable = crate::bes_events::StreamId {
+            build_id: "build-u".into(),
+            invocation_id: String::new(),
+            component: 3,
+        };
+        let oversized = "x".repeat(8192);
         let mismatches = [
-            Some(crate::bes_events::StreamId {
-                invocation_id: crate::logging::FORGED.into(),
-                ..base.clone()
-            }),
-            Some(crate::bes_events::StreamId {
-                build_id: "build-b".into(),
-                ..base.clone()
-            }),
-            Some(crate::bes_events::StreamId {
-                component: 2,
-                ..base.clone()
-            }),
-            None,
+            (
+                Some(base.clone()),
+                Some(crate::bes_events::StreamId {
+                    invocation_id: crate::logging::FORGED.into(),
+                    ..base.clone()
+                }),
+            ),
+            (
+                Some(base.clone()),
+                Some(crate::bes_events::StreamId {
+                    invocation_id: oversized.clone(),
+                    ..base.clone()
+                }),
+            ),
+            (
+                Some(base.clone()),
+                Some(crate::bes_events::StreamId {
+                    build_id: "build-b".into(),
+                    ..base.clone()
+                }),
+            ),
+            (
+                Some(base.clone()),
+                Some(crate::bes_events::StreamId {
+                    component: 2,
+                    ..base.clone()
+                }),
+            ),
+            (Some(base.clone()), None),
+            // Unresumable stream (empty invocation_id) must still reject field or presence mutations.
+            (
+                Some(unresumable.clone()),
+                Some(crate::bes_events::StreamId {
+                    build_id: "build-u2".into(),
+                    ..unresumable.clone()
+                }),
+            ),
+            (
+                Some(unresumable.clone()),
+                Some(crate::bes_events::StreamId {
+                    component: 2,
+                    ..unresumable.clone()
+                }),
+            ),
+            (
+                Some(unresumable.clone()),
+                Some(crate::bes_events::StreamId {
+                    invocation_id: "inv-late".into(),
+                    ..unresumable.clone()
+                }),
+            ),
+            (Some(unresumable.clone()), None),
+            (None, Some(unresumable)),
+            (None, Some(base)),
         ];
 
-        for bad_id in mismatches {
+        for (initial_id, bad_id) in mismatches {
             let capture = crate::logging::LogCapture::start();
             let check_forged = bad_id
                 .as_ref()
                 .is_some_and(|id| id.invocation_id == crate::logging::FORGED);
+            let check_oversized = bad_id
+                .as_ref()
+                .is_some_and(|id| id.invocation_id == oversized);
             let (sink, collector) = Sink::memory();
-            let sessions = Arc::new(
-                Sessions::new(
-                    move || {
-                        EventRouter::new()
-                            .with_trace_policy(crate::state::TracePolicy::new(
-                                crate::state::TraceProfile::Full,
-                                0,
-                                200,
-                            ))
-                            .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
-                    },
-                    no_stop(),
-                    DEFAULT_MAX_SESSIONS,
-                )
-                .with_resume_grace(Duration::from_secs(60)),
-            );
+            let sessions = Arc::new(Sessions::new(
+                move || {
+                    EventRouter::new()
+                        .with_trace_policy(crate::state::TracePolicy::new(
+                            crate::state::TraceProfile::Full,
+                            0,
+                            200,
+                        ))
+                        .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+                },
+                no_stop(),
+                DEFAULT_MAX_SESSIONS,
+            ));
             let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+            let started_bep = started_bep.unwrap();
             let configured_foreign = target_configured("//pkg:foreign");
             let configured_trailing = target_configured("//pkg:after_mismatch");
             let (_, bad_target, _) = target_completed(4, "//pkg:foreign");
+            let bad_target = bad_target.unwrap();
             let (_, trailing_target, _) = target_completed(5, "//pkg:after_mismatch");
+            let trailing_target = trailing_target.unwrap();
 
             let (ack_tx, mut ack_rx) = mpsc::channel(8);
             tokio::time::timeout(
                 Duration::from_secs(1),
                 handle_event_stream(
                     tokio_stream::iter([
-                        Ok(bazel_event_request(Some(base.clone()), 1, &started_bep)),
+                        Ok(bazel_event_request(initial_id.clone(), 1, &started_bep)),
                         Ok(bazel_event_request(
-                            Some(base.clone()),
+                            initial_id.clone(),
                             2,
                             &configured_foreign,
                         )),
                         Ok(bazel_event_request(
-                            Some(base.clone()),
+                            initial_id.clone(),
                             3,
                             &configured_trailing,
                         )),
                         Ok(bazel_event_request(bad_id, 4, &bad_target)),
-                        Ok(bazel_event_request(Some(base.clone()), 5, &trailing_target)),
+                        Ok(bazel_event_request(initial_id, 5, &trailing_target)),
                     ]),
                     ack_tx,
                     Arc::clone(&sessions),
@@ -1625,11 +1722,110 @@ mod tests {
             if check_forged {
                 capture.assert_escaped();
             }
+            let logs = capture.output();
             assert!(
-                capture.output().contains("Mismatched stream_id"),
+                logs.contains("Mismatched stream_id"),
                 "expected mismatch warning"
             );
+            if check_oversized {
+                assert!(logs.contains('…'), "oversized stream_id must be truncated");
+                assert!(
+                    !logs.contains(&oversized),
+                    "oversized stream_id must not be logged unbounded"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn interleaved_ignored_events_preserve_sequence_continuity() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+
+        let capture = crate::logging::LogCapture::start();
+        let (sink, collector) = Sink::memory();
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                EventRouter::new()
+                    .with_trace_policy(crate::state::TracePolicy::new(
+                        crate::state::TraceProfile::Full,
+                        0,
+                        200,
+                    ))
+                    .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-interleaved".into(),
+            invocation_id: "inv-interleaved".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let configured_a = target_configured("//pkg:a");
+        let configured_dup = target_configured("//pkg:dup");
+        let (_, target_a, _) = target_completed(5, "//pkg:a");
+        let target_a = target_a.unwrap();
+        let (_, target_dup, _) = target_completed(5, "//pkg:dup");
+        let target_dup = target_dup.unwrap();
+        let malformed = BesEvent::BazelEvent(crate::proto_types::Any {
+            type_url: "type.googleapis.com/build_event_stream.BuildEvent".into(),
+            value: vec![0xff, 0xff, 0xff, 0xff, 0xff],
+        });
+        let finish_bep = finished_event(true);
+
+        let requests = vec![
+            bazel_event_request(Some(stream_id.clone()), 1, &started_bep),
+            bazel_event_request(Some(stream_id.clone()), 2, &configured_a),
+            bazel_event_request(Some(stream_id.clone()), 3, &configured_dup),
+            bes_request(
+                Some(stream_id.clone()),
+                4,
+                BesEvent::ConsoleOutput(Default::default()),
+            ),
+            bazel_event_request(Some(stream_id.clone()), 5, &target_a),
+            bes_request(
+                Some(stream_id.clone()),
+                4,
+                BesEvent::ConsoleOutput(Default::default()),
+            ),
+            bazel_event_request(Some(stream_id.clone()), 5, &target_dup),
+            bes_request(Some(stream_id.clone()), 6, malformed),
+            bazel_event_request(Some(stream_id), 7, &finish_bep),
+        ];
+
+        let (ack_tx, mut ack_rx) = mpsc::channel(16);
+        handle_event_stream(
+            tokio_stream::iter(requests.into_iter().map(Ok)),
+            ack_tx,
+            Arc::clone(&sessions),
+        )
+        .await;
+
+        let mut acked = Vec::new();
+        while let Some(res) = ack_rx.recv().await {
+            acked.push(res.unwrap().sequence_number);
+        }
+        assert_eq!(acked, vec![1, 2, 3, 4, 5, 4, 5, 6, 7]);
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        let spans = collector.snapshot();
+        assert!(spans.iter().any(|s| s.name == "target //pkg:a"));
+        assert!(!spans.iter().any(|s| s.name == "target //pkg:dup"));
+
+        let logs = capture.output();
+        assert!(
+            !logs.contains("BES sequence gap detected"),
+            "interleaved ignored envelopes must not trigger false gap warnings:
+{logs}"
+        );
+        assert!(
+            !logs.contains("Out-of-order BES sequence regression"),
+            "retransmissions must not trigger out-of-order warnings:
+{logs}"
+        );
     }
 
     #[tokio::test]
@@ -1644,7 +1840,9 @@ mod tests {
         tx.send(started(0, "uuid-zero", "build")).await.unwrap();
         tx.send(target_completed(0, "//pkg:a")).await.unwrap();
         tx.send(target_completed(0, "//pkg:b")).await.unwrap();
-        tx.send((0, finished_event(true), None)).await.unwrap();
+        tx.send((0, Some(finished_event(true)), None))
+            .await
+            .unwrap();
         drop(tx);
 
         let router = worker.await.unwrap();
@@ -1673,7 +1871,9 @@ mod tests {
         tx.send(target_completed(2, "//pkg:second_dup"))
             .await
             .unwrap();
-        tx.send((4, finished_event(true), None)).await.unwrap();
+        tx.send((4, Some(finished_event(true)), None))
+            .await
+            .unwrap();
         drop(tx);
 
         let router = worker.await.unwrap();
