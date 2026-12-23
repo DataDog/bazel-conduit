@@ -360,17 +360,17 @@ def run_self_tests() -> None:
         )
 
     # MinGW repo presence must fail closed for Windows platforms and reject unexpected repos otherwise.
-    win_plat = "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm"
     assert not validate_toolchain_repos({"rustc"}, {"llvm-project"}, set(), None), (
         "expected non-Windows toolchain repos without MinGW to pass"
     )
-    assert not validate_toolchain_repos({"rustc"}, {"llvm-project"}, {"mingw"}, win_plat), (
-        "expected Windows toolchain repos with 1 MinGW repo to pass"
-    )
-    missing_mingw_errs = validate_toolchain_repos({"rustc"}, {"llvm-project"}, set(), win_plat)
-    assert any("expected 1 MinGW toolchain repo" in e for e in missing_mingw_errs), (
-        f"expected missing MinGW repo error on Windows platform, got: {missing_mingw_errs}"
-    )
+    for win_plat in ("//platforms:windows_x86_64", "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm"):
+        assert not validate_toolchain_repos({"rustc"}, {"llvm-project"}, {"mingw"}, win_plat), (
+            f"expected Windows toolchain repos with 1 MinGW repo to pass for {win_plat}"
+        )
+        missing_mingw_errs = validate_toolchain_repos({"rustc"}, {"llvm-project"}, set(), win_plat)
+        assert any("expected 1 MinGW toolchain repo" in e for e in missing_mingw_errs), (
+            f"expected missing MinGW repo error on {win_plat}, got: {missing_mingw_errs}"
+        )
     unexpected_mingw_errs = validate_toolchain_repos({"rustc"}, {"llvm-project"}, {"mingw"}, None)
     assert any("unexpected MinGW toolchain repo" in e for e in unexpected_mingw_errs), (
         f"expected unexpected MinGW repo error on non-Windows target, got: {unexpected_mingw_errs}"

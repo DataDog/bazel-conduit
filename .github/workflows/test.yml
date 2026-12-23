@@ -37,7 +37,7 @@ jobs:
       - name: cross-build windows
         run: |
           set -euo pipefail
-          bazel build --platforms=@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm //rust/conduit:conduit
+          bazel build --platforms=//platforms:windows_x86_64 //rust/conduit:conduit
           BIN="bazel-bin/rust/conduit/conduit.exe"
           info="$(file -L "$BIN")"
           echo "$info"
