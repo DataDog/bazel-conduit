@@ -13,6 +13,6 @@ pub mod redact {
     pub use conduit_otel_redact::*;
 }
 
-pub use export::{ExportConfig, Exporter, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE};
+pub use export::{DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE, ExportConfig, Exporter};
 pub use mapper::{ActionCompletedEvent, LogMode, OtelMapper, TestResultEvent};
-pub use redact::{Redactor, DEFAULT_REDACT_PATTERNS};
+pub use redact::{DEFAULT_REDACT_PATTERNS, Redactor};

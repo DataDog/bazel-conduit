@@ -1,10 +1,13 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
+use super::super::attributes::*;
+use super::{
+    ActionSpanInfo, ActionSpanKey, OtelMapper, nanos_to_system_time, shorten_label,
+    spawn_time_range,
+};
 use crate::logging::safe;
 use crate::otel::span::{KeyValue, SpanKind, Status};
-use super::super::attributes::*;
-use super::{nanos_to_system_time, shorten_label, spawn_time_range, ActionSpanInfo, ActionSpanKey, OtelMapper};
 use spawn_proto::tools::protos::SpawnExec;
 use std::time::Duration;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -102,9 +105,7 @@ fn finish_tailer_drain(
 /// `None` when no tailer ran, otherwise its outcome (`Err` carries the
 /// worker error).
 pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<(), String>> {
-    let Some(mut state) = mapper.exec_log_state.take() else {
-        return None;
-    };
+    let mut state = mapper.exec_log_state.take()?;
     state.handle.shutdown();
     let start = std::time::Instant::now();
     let hard_deadline = start + tailer_drain_max_timeout(mapper.shut_down);
@@ -147,9 +148,13 @@ pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<()
         std::thread::sleep(TAILER_SYNC_POLL_INTERVAL);
     }
     if state.handle.is_finished() {
-        drain_buffered_spawns(mapper, &mut state.handle.rx, &mut drained, &mut stop, || {
-            std::time::Instant::now() >= hard_deadline
-        });
+        drain_buffered_spawns(
+            mapper,
+            &mut state.handle.rx,
+            &mut drained,
+            &mut stop,
+            || std::time::Instant::now() >= hard_deadline,
+        );
     }
 
     Some(finish_tailer_drain(
@@ -168,9 +173,7 @@ pub(super) async fn drain_and_stop_tailer_async(
     mapper: &mut OtelMapper,
     mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Option<Result<(), String>> {
-    let Some(mut state) = mapper.exec_log_state.take() else {
-        return None;
-    };
+    let mut state = mapper.exec_log_state.take()?;
     state.handle.shutdown();
 
     let start = tokio::time::Instant::now();
@@ -282,8 +285,11 @@ pub(super) fn synthesise_orphan_actions(mapper: &mut OtelMapper, budget: usize) 
             .partition(|(_, spawns)| spawns.iter().any(|s| s.exit_code != 0));
         successes.sort_by(|(ka, a), (kb, b)| {
             group_duration(b).cmp(&group_duration(a)).then_with(|| {
-                (&ka.target_label, &ka.mnemonic, &ka.primary_output)
-                    .cmp(&(&kb.target_label, &kb.mnemonic, &kb.primary_output))
+                (&ka.target_label, &ka.mnemonic, &ka.primary_output).cmp(&(
+                    &kb.target_label,
+                    &kb.mnemonic,
+                    &kb.primary_output,
+                ))
             })
         });
         for (_, spawns) in successes.drain(budget.min(successes.len())..) {
@@ -343,7 +349,9 @@ fn group_duration(spawns: &[SpawnExec]) -> i64 {
 }
 
 pub(super) fn finalize_and_end_remaining_open_actions(mapper: &mut OtelMapper) {
-    let root_end = mapper.root_span_end_from_wall_nanos.or(mapper.finish_time_nanos);
+    let root_end = mapper
+        .root_span_end_from_wall_nanos
+        .or(mapper.finish_time_nanos);
     let keys: Vec<ActionSpanKey> = mapper
         .action_span_cache
         .iter()
@@ -365,7 +373,11 @@ pub(super) fn finalize_and_end_remaining_open_actions(mapper: &mut OtelMapper) {
     mapper.open_actions_by_target.clear();
 }
 
-fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spawns: Vec<SpawnExec>) {
+fn synthesise_one_orphan_action(
+    mapper: &mut OtelMapper,
+    key: ActionSpanKey,
+    spawns: Vec<SpawnExec>,
+) {
     let (raw_start, raw_end) = spawns_time_range(&spawns);
     let (clamped_start, clamped_end) = mapper.clamp_to_invocation(raw_start, raw_end);
 
@@ -431,8 +443,9 @@ fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spa
         ));
     }
 
-    let mut span = mapper.build_child_span(&parent, span_name, SpanKind::Internal, attrs, clamped_start);
-    let span_context = span.span_context().clone();
+    let mut span =
+        mapper.build_child_span(&parent, span_name, SpanKind::Internal, attrs, clamped_start);
+    let span_context = span.span_context();
     if let Some(first) = spawns.first() {
         crate::exec_log::apply_spawn_attrs_to_action(&mut span, first);
     }
@@ -450,7 +463,9 @@ fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spa
         crate::exec_log::emit_spawn_span(&mapper.tracer, &info, spawn, &mapper.redactor);
     }
     if !success {
-        span.set_status(Status::Error { description: "a spawn failed".into() });
+        span.set_status(Status::Error {
+            description: "a spawn failed".into(),
+        });
     }
 
     if let Some(nanos) = clamped_end {
@@ -459,4 +474,3 @@ fn synthesise_one_orphan_action(mapper: &mut OtelMapper, key: ActionSpanKey, spa
         span.end();
     }
 }
-
