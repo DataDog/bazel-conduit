@@ -60,19 +60,29 @@ const HEADER_FLAG_PREFIXES: &[&str] = &[
     "--bes_header=",
 ];
 
+/// Bazel JVM-option flags that can wrap a `-D<key>=<value>` property.
+const JVMOPT_FLAG_PREFIXES: &[&str] = &["--jvmopt=", "--host_jvmopt=", "--host_jvm_args="];
+
+/// Core terms matched across compound identifier boundaries in flag, JVM
+/// property, and URL query keys (e.g. `--dbpassword=...`, `keyStorePassword`).
+const COMPOUND_PATTERNS: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN"];
+
 /// HTTP auth schemes that precede the credential after a space
 /// (`Authorization=Bearer <token>`).
 const AUTH_SCHEMES: &[&str] = &["basic", "bearer", "digest", "negotiate", "oauth", "token"];
 
-/// Default case-insensitive substrings that mark an env-var name as sensitive.
+/// Default case-insensitive patterns that mark a key name as sensitive.
 ///
-/// The list is intentionally narrow to avoid false positives (`MONKEY` would
-/// match `KEY`). Use `--redact-name-pattern` to extend or replace it.
+/// Entries prefixed with `*` (e.g. `*_KEY`, `*_PAT`) match only as key
+/// suffixes after normalizing `-` and `.` to `_`, avoiding false positives
+/// like `MONKEY`, `key_format`, or `MY_PATH`. Use `--redact-name-pattern`
+/// to replace the list.
 pub const DEFAULT_REDACT_PATTERNS: &[&str] = &[
     "TOKEN",
     "SECRET",
     "PASSWORD",
     "PASSWD",
+    "PASSPHRASE",
     "CREDENTIAL",
     "COOKIE",
     "APIKEY",
@@ -80,6 +90,11 @@ pub const DEFAULT_REDACT_PATTERNS: &[&str] = &[
     "ACCESS_KEY",
     "PRIVATE_KEY",
     "AUTH",
+    "DSN",
+    "JWT",
+    "SESSION",
+    "*_KEY",
+    "*_PAT",
 ];
 
 /// Scrubs sensitive values out of Bazel command-line argument vectors.
@@ -114,7 +129,7 @@ impl Redactor {
     {
         let name_substrings = patterns
             .into_iter()
-            .map(|p| p.as_ref().to_uppercase())
+            .map(|p| normalize_key(p.as_ref()))
             .filter(|s| !s.is_empty())
             .collect();
         Self {
@@ -134,6 +149,7 @@ impl Redactor {
         }
         match scrub_header_flag(arg)
             .or_else(|| self.scrub_env_flag(arg))
+            .or_else(|| self.scrub_jvm_property(arg))
             .or_else(|| self.scrub_sensitive_flag(arg))
             .or_else(|| self.scrub_assignment(arg))
         {
@@ -163,38 +179,69 @@ impl Redactor {
         match flag {
             PendingFlag::Header => scrub_header_value(val),
             PendingFlag::Env => self.scrub_env_value(val),
+            PendingFlag::SensitiveValue => {
+                // Avoid eating a Bazel target label after a boolean-shaped flag.
+                if val.starts_with("//") {
+                    return None;
+                }
+                Some(REDACTED.to_string())
+            }
         }
     }
 
+    fn pending_flag(&self, arg: &str) -> Option<PendingFlag> {
+        if HEADER_FLAG_PREFIXES
+            .iter()
+            .any(|p| p.strip_suffix('=') == Some(arg))
+        {
+            Some(PendingFlag::Header)
+        } else if SCRUBBED_FLAG_PREFIXES
+            .iter()
+            .any(|p| p.strip_suffix('=') == Some(arg))
+        {
+            Some(PendingFlag::Env)
+        } else {
+            let name = arg.strip_prefix("--")?;
+            if !is_flag_name(name) {
+                return None;
+            }
+            let norm = normalize_key(name);
+            self.name_matches_segment(&norm)
+                .then_some(PendingFlag::SensitiveValue)
+        }
+    }
+
+    /// `-D<key>=<value>` JVM system property (standalone or wrapped in
+    /// `--jvmopt=` / `--host_jvmopt=` / `--host_jvm_args=`).
+    fn scrub_jvm_property(&self, arg: &str) -> Option<String> {
+        let (prefix, prop) = split_flag(arg, JVMOPT_FLAG_PREFIXES).unwrap_or(("", arg));
+        let rest = prop.strip_prefix("-D")?;
+        let (key, _) = rest.split_once('=')?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return None;
+        }
+        let norm = normalize_key(key);
+        self.name_matches_segment(&norm)
+            .then(|| format!("{prefix}-D{key}={REDACTED}"))
+    }
+
     /// `--<name>=<value>` flag whose normalized name matches a sensitive
-    /// pattern at `_` boundaries (e.g. `--password=secret`, `--api-key=x`),
-    /// avoiding substring false positives like `--author=y`.
+    /// pattern (e.g. `--password=secret`, `--dbpassword=x`, `--signing-key=y`),
+    /// avoiding false positives like `--author=y`.
     fn scrub_sensitive_flag(&self, arg: &str) -> Option<String> {
         if split_flag(arg, SCRUBBED_FLAG_PREFIXES).is_some() {
             return None;
         }
         let rest = arg.strip_prefix("--")?;
         let (name, _) = rest.split_once('=')?;
-        if !name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !is_flag_name(name) {
             return None;
         }
-        let norm: String = name
-            .bytes()
-            .map(|b| {
-                if b == b'-' {
-                    '_'
-                } else {
-                    (b as char).to_ascii_uppercase()
-                }
-            })
-            .collect();
+        let norm = normalize_key(name);
         self.name_matches_segment(&norm)
             .then(|| format!("--{name}={REDACTED}"))
     }
@@ -226,7 +273,7 @@ impl Redactor {
                 {
                     return redacted;
                 }
-                pending = pending_flag(a);
+                pending = self.pending_flag(a);
                 self.scrub_arg(a).into_owned()
             })
             .collect()
@@ -320,7 +367,8 @@ impl Redactor {
                             }
                             None => {
                                 out.push_str(token);
-                                state = pending_flag(inner)
+                                state = self
+                                    .pending_flag(inner)
                                     .map_or(TextState::Normal, TextState::Pending);
                             }
                         }
@@ -347,18 +395,25 @@ impl Redactor {
     }
 
     fn name_matches(&self, name: &str) -> bool {
-        let upper = name.to_uppercase();
-        self.name_substrings.iter().any(|s| upper.contains(s))
+        let norm = normalize_key(name);
+        self.name_substrings.iter().any(|pat| {
+            if let Some(suffix) = suffix_pattern(pat) {
+                norm.len() > suffix.len() && norm.ends_with(suffix)
+            } else {
+                norm.contains(pat.as_str())
+            }
+        })
     }
 
     fn name_matches_segment(&self, norm: &str) -> bool {
         self.name_substrings.iter().any(|pat| {
-            let pat = if pat.contains('-') {
-                Cow::Owned(pat.replace('-', "_"))
+            if let Some(suffix) = suffix_pattern(pat) {
+                norm.len() > suffix.len() && norm.ends_with(suffix)
+            } else if COMPOUND_PATTERNS.contains(&pat.as_str()) {
+                norm.contains(pat.as_str())
             } else {
-                Cow::Borrowed(pat.as_str())
-            };
-            matches_at_boundaries(norm, &pat)
+                matches_at_boundaries(norm, pat)
+            }
         })
     }
 }
@@ -367,6 +422,7 @@ impl Redactor {
 enum PendingFlag {
     Header,
     Env,
+    SensitiveValue,
 }
 
 #[derive(Clone, Copy)]
@@ -377,26 +433,33 @@ enum TextState {
     QuotedTail { quote: char, keep_closing: bool },
 }
 
+fn normalize_key(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '-' | '.' => '_',
+            _ => c.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+fn suffix_pattern(pat: &str) -> Option<&str> {
+    pat.strip_prefix('*')
+        .filter(|s| s.bytes().any(|b| b.is_ascii_alphanumeric()))
+}
+
+fn is_flag_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn split_flag<'a>(arg: &'a str, prefixes: &[&'static str]) -> Option<(&'static str, &'a str)> {
     prefixes
         .iter()
         .find_map(|p| arg.strip_prefix(p).map(|rest| (*p, rest)))
-}
-
-fn pending_flag(arg: &str) -> Option<PendingFlag> {
-    if HEADER_FLAG_PREFIXES
-        .iter()
-        .any(|p| p.strip_suffix('=') == Some(arg))
-    {
-        Some(PendingFlag::Header)
-    } else if SCRUBBED_FLAG_PREFIXES
-        .iter()
-        .any(|p| p.strip_suffix('=') == Some(arg))
-    {
-        Some(PendingFlag::Env)
-    } else {
-        None
-    }
 }
 
 fn scrub_header_value(val: &str) -> Option<String> {
@@ -806,7 +869,7 @@ mod tests {
         let r = Redactor::default_enabled();
         for arg in [
             "--author=y",
-            "-Dpassword=z",
+            "-Djava.version=21",
             "1TOKEN=x",
             "MY-TOKEN=x",
             "=TOKEN",
@@ -1032,5 +1095,198 @@ mod tests {
             r.scrub_text("'--client_env=PATH=/bin' --author=y"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn expanded_key_patterns_and_suffix_matching() {
+        let r = Redactor::default_enabled();
+        for (arg, expected) in [
+            (
+                "--client_env=SSH_PASSPHRASE=s3cr3t",
+                "--client_env=SSH_PASSPHRASE=***",
+            ),
+            (
+                "--client_env=SENTRY_DSN=https://host/1",
+                "--client_env=SENTRY_DSN=***",
+            ),
+            ("--client_env=AUTH_JWT=tok123", "--client_env=AUTH_JWT=***"),
+            (
+                "--client_env=USER_SESSION=sid1",
+                "--client_env=USER_SESSION=***",
+            ),
+            (
+                "--client_env=SIGNING_KEY=k1",
+                "--client_env=SIGNING_KEY=***",
+            ),
+            ("--client_env=SSH_KEY=k2", "--client_env=SSH_KEY=***"),
+            ("--client_env=GITHUB_PAT=p1", "--client_env=GITHUB_PAT=***"),
+            ("--define=signing-key=k3", "--define=signing-key=***"),
+            (
+                "--build_metadata=git.pat=p2",
+                "--build_metadata=git.pat=***",
+            ),
+            ("--signing-key=k4", "--signing-key=***"),
+            ("--github-pat=p3", "--github-pat=***"),
+            ("--database-dsn=pg://host/db", "--database-dsn=***"),
+            ("--jwt=j1", "--jwt=***"),
+            ("--session-id=s1", "--session-id=***"),
+            ("--passphrase=p4", "--passphrase=***"),
+        ] {
+            assert_eq!(r.scrub_arg(arg), expected, "arg: {arg}");
+        }
+        assert_eq!(r.scrub_value_by_name("SIGNING_KEY", "abc"), "***");
+        assert_eq!(r.scrub_value_by_name("GITHUB_PAT", "abc"), "***");
+        assert_eq!(r.scrub_value_by_name("KEY_FORMAT", "pem"), "pem");
+        assert_eq!(r.scrub_value_by_name("MY_PATH", "/bin"), "/bin");
+
+        // Benign keys and target labels must not be over-redacted.
+        for benign in [
+            "--define=key_format=pem",
+            "--client_env=MONKEY_BUSINESS=banana",
+            "--client_env=MY_PATH=/usr/bin",
+            "--client_env=FILE_PATTERN=*.rs",
+            "--key-format=pem",
+            "--search-pattern=foo",
+            "--author=alice",
+            "//pkg:token_parser",
+            "//pkg/secret:target",
+            "--target=//pkg:token_parser",
+        ] {
+            assert_eq!(r.scrub_arg(benign), benign, "benign: {benign}");
+        }
+    }
+
+    #[test]
+    fn compound_identifier_flag_and_jvm_matching() {
+        let r = Redactor::default_enabled();
+        for (arg, expected) in [
+            ("--dbpassword=hunter2", "--dbpassword=***"),
+            ("--mysecret=s3cr3t", "--mysecret=***"),
+            ("--authtoken=t0k", "--authtoken=***"),
+            ("--keypassphrase=pp", "--keypassphrase=***"),
+            ("--rootpasswd=pw", "--rootpasswd=***"),
+        ] {
+            assert_eq!(r.scrub_arg(arg), expected, "arg: {arg}");
+        }
+        // AUTH stays boundary-matched so --author is unaffected.
+        assert_eq!(r.scrub_arg("--author=alice"), "--author=alice");
+
+        // Custom patterns without PASSWORD do not match compound password flags.
+        let custom = Redactor::new(true, ["JIRA"]);
+        assert_eq!(
+            custom.scrub_arg("--dbpassword=hunter2"),
+            "--dbpassword=hunter2"
+        );
+        assert_eq!(custom.scrub_arg("--jira=abc"), "--jira=***");
+    }
+
+    #[test]
+    fn redacts_two_token_sensitive_flags() {
+        let r = Redactor::default_enabled();
+        let argv_cases: &[(&[&str], &[&str])] = &[
+            (
+                &["--password", "s3cr3t", "--keep_going"],
+                &["--password", "***", "--keep_going"],
+            ),
+            (
+                &["--dbpassword", "hunter2", "--signing-key", "k1"],
+                &["--dbpassword", "***", "--signing-key", "***"],
+            ),
+            (
+                &["--password", "--author=alice", "--token", "t1"],
+                &["--password", "--author=alice", "--token", "***"],
+            ),
+            (
+                &["--token", "//pkg:token_parser"],
+                &["--token", "//pkg:token_parser"],
+            ),
+            (&["build", "--password"], &["build", "--password"]),
+            (
+                &["--author", "alice", "--key-format", "pem"],
+                &["--author", "alice", "--key-format", "pem"],
+            ),
+        ];
+        for (input, expected) in argv_cases {
+            let args: Vec<String> = input.iter().map(|s| (*s).to_string()).collect();
+            let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(r.scrub_args(&args), want, "argv: {input:?}");
+        }
+
+        let text_cases: &[(&str, &str)] = &[
+            (
+                "--password s3cr3t --keep_going",
+                "--password *** --keep_going",
+            ),
+            ("--password 'a b' next", "--password '*** ***' next"),
+            ("--token Bearer s3cr3t next", "--token *** *** next"),
+            (
+                "--db-password \"my secret\" ok",
+                "--db-password \"*** ***\" ok",
+            ),
+            (
+                "--password //pkg:token_parser",
+                "--password //pkg:token_parser",
+            ),
+            ("--password\nINFO: next line", "--password\nINFO: next line"),
+            (
+                "--author alice --key-format pem",
+                "--author alice --key-format pem",
+            ),
+        ];
+        for (input, expected) in text_cases {
+            assert_eq!(r.scrub_text(input), *expected, "text: {input}");
+        }
+    }
+
+    #[test]
+    fn redacts_jvm_system_properties() {
+        let r = Redactor::default_enabled();
+        for (arg, expected) in [
+            ("-Dpassword=z", "-Dpassword=***"),
+            ("-Dfoo.password=hunter2", "-Dfoo.password=***"),
+            (
+                "-Djavax.net.ssl.keyStorePassword=changeit",
+                "-Djavax.net.ssl.keyStorePassword=***",
+            ),
+            ("-Dgit.pat=p1", "-Dgit.pat=***"),
+            ("-Dsigning.key=k1", "-Dsigning.key=***"),
+            ("-Dapp.session=s1", "-Dapp.session=***"),
+            (
+                "--jvmopt=-Ddb.password=hunter2",
+                "--jvmopt=-Ddb.password=***",
+            ),
+            (
+                "--host_jvmopt=-Dapi.token=xyz",
+                "--host_jvmopt=-Dapi.token=***",
+            ),
+            (
+                "--host_jvm_args=-Dsentry.dsn=https://h/1",
+                "--host_jvm_args=-Dsentry.dsn=***",
+            ),
+        ] {
+            assert_eq!(r.scrub_arg(arg), expected, "arg: {arg}");
+        }
+
+        for benign in [
+            "-Djava.version=21",
+            "-Dauthor=alice",
+            "-Dkey.format=pem",
+            "-DPASSWORD",
+            "-D=foo",
+            "--jvmopt=-Xmx4g",
+            "--host_jvmopt=-Djava.awt.headless=true",
+        ] {
+            assert_eq!(r.scrub_arg(benign), benign, "benign: {benign}");
+        }
+
+        // Two-token --jvmopt followed by -D property.
+        let args: Vec<String> = ["--jvmopt", "-Ddb.password=hunter2", "//pkg:token_parser"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            r.scrub_args(&args),
+            vec!["--jvmopt", "-Ddb.password=***", "//pkg:token_parser"]
+        );
     }
 }
