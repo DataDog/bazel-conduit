@@ -67,6 +67,9 @@ const HEADER_FLAG_PREFIXES: &[&str] = &[
 /// Bazel JVM-option flags that can wrap a `-D<key>=<value>` property.
 const JVMOPT_FLAG_PREFIXES: &[&str] = &["--jvmopt=", "--host_jvmopt=", "--host_jvm_args="];
 
+/// HTTP client header flags that wrap a `Header-Name: value` string.
+const CURL_HEADER_FLAG_PREFIXES: &[&str] = &["--header=", "-H="];
+
 /// Core terms matched across compound identifier boundaries in flag, JVM
 /// property, and URL query keys (e.g. `--dbpassword=...`, `keyStorePassword`).
 const COMPOUND_PATTERNS: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN"];
@@ -185,7 +188,7 @@ impl Redactor {
 
     fn sensitive_header_prefix<'a>(&self, s: &'a str) -> Option<(&'a str, HeaderKind)> {
         let colon = s.find(':')?;
-        if s[colon..].starts_with("://") {
+        if s[colon..].starts_with("://") || s[colon..].starts_with("::") {
             return None;
         }
         let name = &s[..colon];
@@ -198,20 +201,25 @@ impl Redactor {
         {
             return Some((prefix, HeaderKind::Auth));
         }
-        self.name_matches_segment(&normalize_key(name))
+        // Require Cookie / Set-Cookie or a hyphenated header name so single-word
+        // prose labels like `session: started` or `auth: failed` stay intact.
+        let is_cookie =
+            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie");
+        ((is_cookie || name.contains('-')) && self.name_matches_segment(&normalize_key(name)))
             .then_some((prefix, HeaderKind::Sensitive))
     }
 
     fn scrub_header_arg(&self, arg: &str) -> Option<String> {
-        let (header, kind) = self.sensitive_header_prefix(arg)?;
-        let rest = &arg[header.len()..];
+        let (flag_prefix, open_q, inner, close_q) = strip_curl_header_flag(arg);
+        let (header, kind) = self.sensitive_header_prefix(inner)?;
+        let rest = &inner[header.len()..];
         let ws_len = rest.len() - rest.trim_start().len();
         let val = &rest[ws_len..];
         if val.is_empty() {
             return None;
         }
-        let prefix = &arg[..header.len() + ws_len];
-        if kind == HeaderKind::Auth {
+        let prefix = &inner[..header.len() + ws_len];
+        let redacted = if kind == HeaderKind::Auth {
             if let Some(sp) = val.find(char::is_whitespace) {
                 let first = &val[..sp];
                 let after_first = &val[sp..];
@@ -220,17 +228,32 @@ impl Redactor {
                     if after_first[gap..].is_empty() {
                         return None;
                     }
-                    return Some(format!("{prefix}{first}{}{REDACTED}", &after_first[..gap]));
+                    format!("{prefix}{first}{}{REDACTED}", &after_first[..gap])
+                } else {
+                    format!("{prefix}{REDACTED}")
                 }
-                return Some(format!("{prefix}{REDACTED}"));
+            } else if AUTH_SCHEMES.iter().any(|s| val.eq_ignore_ascii_case(s)) {
+                // Leave bare scheme tokens (e.g. `Authorization:Bearer`) so `scrub_text`
+                // and `scrub_args` can transition into credential state for the next token.
+                return None;
+            } else {
+                format!("{prefix}{REDACTED}")
             }
-            // Leave bare scheme tokens (e.g. `Authorization:Bearer`) so `scrub_text`
-            // and `scrub_args` can transition into credential state for the next token.
-            if AUTH_SCHEMES.iter().any(|s| val.eq_ignore_ascii_case(s)) {
+        } else {
+            // Require whitespace after `:` and skip numeric values (e.g. host:port)
+            // so image tags like `my-token-image:latest` and `auth-proxy:8080` stay intact.
+            if ws_len == 0 || val.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
+            format!("{prefix}{REDACTED}")
+        };
+        if flag_prefix.is_empty() && open_q.is_none() && close_q.is_none() {
+            return Some(redacted);
         }
-        Some(format!("{prefix}{REDACTED}"))
+        let mut out = String::with_capacity(arg.len());
+        out.push_str(flag_prefix);
+        push_quoted(&mut out, open_q, &redacted, close_q);
+        Some(out)
     }
 
     fn scrub_env_value(&self, val: &str) -> Option<String> {
@@ -256,7 +279,7 @@ impl Redactor {
             PendingFlag::Env => self.scrub_env_value(val),
             PendingFlag::SensitiveValue => {
                 // Avoid eating a flag or Bazel target label after a boolean-shaped flag.
-                if val.starts_with(['-', ':', '@']) || val.starts_with("//") {
+                if is_flag_or_bazel_label(val) {
                     return None;
                 }
                 Some(REDACTED.to_string())
@@ -361,8 +384,9 @@ impl Redactor {
                 }
                 let scrubbed = self.scrub_arg(a);
                 if matches!(scrubbed, Cow::Borrowed(_)) {
-                    state = if let Some((header, kind)) = self.sensitive_header_prefix(a) {
-                        let rest = a[header.len()..].trim();
+                    let (_, _, hdr_inner, _) = strip_curl_header_flag(a);
+                    state = if let Some((header, kind)) = self.sensitive_header_prefix(hdr_inner) {
+                        let rest = hdr_inner[header.len()..].trim();
                         if rest.is_empty() {
                             match kind {
                                 HeaderKind::Auth => ArgState::AuthHeader,
@@ -511,42 +535,47 @@ impl Redactor {
                             state = TextState::Normal;
                         } else {
                             out.push_str(token);
-                            state =
-                                if let Some((header, kind)) = self.sensitive_header_prefix(inner) {
-                                    let rest = &inner[header.len()..];
-                                    let next_quote = scan_quote_state(None, token);
-                                    if rest.is_empty() {
-                                        match kind {
-                                            HeaderKind::Auth => {
-                                                TextState::AuthHeader { quote: next_quote }
-                                            }
-                                            HeaderKind::Sensitive => match next_quote {
-                                                Some(q) => TextState::QuotedTail {
-                                                    quote: q,
-                                                    keep_closing: open_q == Some(q),
-                                                },
-                                                None if close_q.is_none() => TextState::Credential,
-                                                None => TextState::Normal,
-                                            },
+                            let (_, hdr_open_q, hdr_inner, hdr_close_q) =
+                                strip_curl_header_flag(inner);
+                            let eff_open_q = open_q.or(hdr_open_q);
+                            let eff_close_q = close_q.or(hdr_close_q);
+                            state = if let Some((header, kind)) =
+                                self.sensitive_header_prefix(hdr_inner)
+                            {
+                                let rest = &hdr_inner[header.len()..];
+                                let next_quote = scan_quote_state(None, token);
+                                if rest.is_empty() {
+                                    match kind {
+                                        HeaderKind::Auth => {
+                                            TextState::AuthHeader { quote: next_quote }
                                         }
-                                    } else if kind == HeaderKind::Auth
-                                        && AUTH_SCHEMES.iter().any(|s| rest.eq_ignore_ascii_case(s))
-                                    {
-                                        match next_quote {
+                                        HeaderKind::Sensitive => match next_quote {
                                             Some(q) => TextState::QuotedTail {
                                                 quote: q,
-                                                keep_closing: open_q == Some(q),
+                                                keep_closing: eff_open_q == Some(q),
                                             },
-                                            None if close_q.is_none() => TextState::Credential,
+                                            None if eff_close_q.is_none() => TextState::Credential,
                                             None => TextState::Normal,
-                                        }
-                                    } else {
-                                        TextState::Normal
+                                        },
+                                    }
+                                } else if kind == HeaderKind::Auth
+                                    && AUTH_SCHEMES.iter().any(|s| rest.eq_ignore_ascii_case(s))
+                                {
+                                    match next_quote {
+                                        Some(q) => TextState::QuotedTail {
+                                            quote: q,
+                                            keep_closing: eff_open_q == Some(q),
+                                        },
+                                        None if eff_close_q.is_none() => TextState::Credential,
+                                        None => TextState::Normal,
                                     }
                                 } else {
-                                    self.pending_flag(inner)
-                                        .map_or(TextState::Normal, TextState::Pending)
-                                };
+                                    TextState::Normal
+                                }
+                            } else {
+                                self.pending_flag(inner)
+                                    .map_or(TextState::Normal, TextState::Pending)
+                            };
                         }
                     }
                 }
@@ -557,7 +586,7 @@ impl Redactor {
             }
             if ws_start < i {
                 let ws = &text[ws_start..i];
-                if ws.contains('\n') {
+                if ws.contains('\n') && !matches!(state, TextState::QuotedTail { .. }) {
                     state = TextState::Normal;
                 }
                 out.push_str(ws);
@@ -654,9 +683,22 @@ fn pattern_matches_segment(norm: &str, pat: &str) -> bool {
 
 fn is_http_header_name(name: &str) -> bool {
     name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn strip_curl_header_flag(arg: &str) -> (&str, Option<char>, &str, Option<char>) {
+    let Some((flag_prefix, rest)) = split_flag(arg, CURL_HEADER_FLAG_PREFIXES) else {
+        return ("", None, arg, None);
+    };
+    let (open_q, inner, close_q) = strip_token_quotes(rest);
+    (flag_prefix, open_q, inner, close_q)
+}
+
+fn is_flag_or_bazel_label(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    val.starts_with("//")
+        || (val.starts_with('@') && val.contains("//"))
+        || (bytes.len() == 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic())
 }
 
 fn is_param_key(key: &str) -> bool {
@@ -721,18 +763,10 @@ fn scrub_header_flag(arg: &str) -> Option<String> {
 
 fn matches_at_boundaries(norm: &str, pat: &str) -> bool {
     let bytes = norm.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = norm[offset..].find(pat) {
-        let start = offset + rel;
+    norm.match_indices(pat).any(|(start, _)| {
         let end = start + pat.len();
-        let start_ok = start == 0 || bytes[start - 1] == b'_';
-        let end_ok = end == bytes.len() || bytes[end] == b'_';
-        if start_ok && end_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
+        (start == 0 || bytes[start - 1] == b'_') && (end == bytes.len() || bytes[end] == b'_')
+    })
 }
 
 /// Advance shell quote state across `s`; unquoted and double-quoted segments treat `\x` as escaped.
@@ -851,40 +885,85 @@ fn percent_decode(s: &str) -> Cow<'_, str> {
 }
 
 fn starts_with_url_scheme(s: &str) -> bool {
-    let Some(pos) = s.find("://") else {
+    let bytes = s.as_bytes();
+    if !bytes.first().is_some_and(|b| b.is_ascii_alphabetic()) {
         return false;
-    };
-    let mut bytes = s[..pos].bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    }
+    let mut pos = 1;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'+' | b'-' | b'.'))
+    {
+        pos += 1;
+    }
+    bytes[pos..].starts_with(b"://")
 }
 
 fn find_url_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut in_query_or_frag = false;
     for (idx, c) in s.char_indices() {
         if c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>') {
             return idx;
         }
-        if c == ',' && starts_with_url_scheme(&s[idx + 1..]) {
+        if c == '?' || c == '#' {
+            in_query_or_frag = true;
+        } else if !in_query_or_frag && c == ':' && bytes[idx..].starts_with(b"://") {
+            // Stop before an embedded `://` in the path so the outer loop handles it in O(N).
+            return idx;
+        } else if c == ',' && starts_with_url_scheme(&s[idx + 1..]) {
             return idx;
         }
     }
     s.len()
 }
 
-fn push_scrubbed_nested(
-    segment: &str,
+/// Flat O(N) scan for nested `scheme://` URLs inside a single `&`-delimited
+/// query or fragment parameter (avoids recursion and O(N²) rescanning).
+fn scrub_nested_url_in_pair(
+    pair: &str,
     out: &mut String,
     changed: &mut bool,
     key_matches: &mut dyn FnMut(&str) -> bool,
 ) {
-    if segment.contains("://")
-        && let Cow::Owned(nested) = scrub_url_with(segment, |norm| key_matches(norm))
-    {
-        *changed = true;
-        out.push_str(&nested);
-        return;
+    let mut rest = pair;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let after_auth = match tail[..authority_end].rfind('@') {
+            Some(at) if at > 0 => {
+                *changed = true;
+                &tail[at + 1..]
+            }
+            _ => tail,
+        };
+        let seg_end = after_auth.find("://").unwrap_or(after_auth.len());
+        let seg = &after_auth[..seg_end];
+        if let Some(q) = seg.find('?') {
+            out.push_str(&seg[..q + 1]);
+            let single_param = &seg[q + 1..];
+            if let Some((k, _)) = single_param.split_once('=')
+                && !k.is_empty()
+            {
+                let decoded = percent_decode(k);
+                if key_matches(&normalize_key(&decoded)) {
+                    *changed = true;
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(REDACTED);
+                    // Everything remaining in `pair` is this parameter's value.
+                    return;
+                }
+            }
+            out.push_str(single_param);
+        } else {
+            out.push_str(seg);
+        }
+        rest = &after_auth[seg_end..];
     }
-    out.push_str(segment);
+    out.push_str(rest);
 }
 
 fn scrub_url_params(
@@ -911,7 +990,11 @@ fn scrub_url_params(
                 continue;
             }
         }
-        push_scrubbed_nested(pair, out, changed, key_matches);
+        if pair.contains("://") {
+            scrub_nested_url_in_pair(pair, out, changed, key_matches);
+        } else {
+            out.push_str(pair);
+        }
     }
 }
 
@@ -943,8 +1026,7 @@ where
         let frag_start = url.find('#').unwrap_or(url.len());
         let before_frag = &url[..frag_start];
         if let Some(q) = before_frag.find('?') {
-            push_scrubbed_nested(&url[..q], &mut out, &mut changed, &mut key_matches);
-            out.push('?');
+            out.push_str(&url[..q + 1]);
             scrub_url_params(
                 &before_frag[q + 1..],
                 false,
@@ -953,7 +1035,7 @@ where
                 &mut key_matches,
             );
         } else {
-            push_scrubbed_nested(before_frag, &mut out, &mut changed, &mut key_matches);
+            out.push_str(before_frag);
         }
         if frag_start < url.len() {
             out.push('#');
@@ -2174,7 +2256,7 @@ mod tests {
             assert_eq!(r.scrub_arg(benign), benign, "benign: {benign}");
         }
 
-        // Two-token Starlark flags and value-eating guards ('-', '//', ':', '@').
+        // Two-token Starlark flags and narrowed value-eating guards.
         let argv_cases: &[(&[&str], &[&str])] = &[
             (
                 &[
@@ -2186,12 +2268,26 @@ mod tests {
                 &["--//pkg:db_password", "***", "--@repo//:api_token", "***"],
             ),
             (
-                &["--password", "-v", "--token", ":local_target"],
-                &["--password", "-v", "--token", ":local_target"],
+                &["--password", "@mysecret", "--token", "-AbC123xyz"],
+                &["--password", "***", "--token", "***"],
             ),
             (
-                &["--token", "@repo//pkg:target", "--password", "//pkg:target"],
-                &["--token", "@repo//pkg:target", "--password", "//pkg:target"],
+                &["--token", "-c", "--password", "--other=1"],
+                &["--token", "-c", "--password", "--other=1"],
+            ),
+            (
+                &[
+                    "--token",
+                    "@repo//pkg:target",
+                    "--password",
+                    "//pkg:token_parser",
+                ],
+                &[
+                    "--token",
+                    "@repo//pkg:target",
+                    "--password",
+                    "//pkg:token_parser",
+                ],
             ),
         ];
         for (input, expected) in argv_cases {
@@ -2199,5 +2295,89 @@ mod tests {
             let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(r.scrub_args(&args), want, "argv: {input:?}");
         }
+    }
+
+    #[test]
+    fn header_false_positives_curl_flags_multiline_quotes_dos_and_unicode() {
+        let r = Redactor::default_enabled();
+
+        // Non-header colon tokens and single-word prose labels stay unredacted.
+        for benign in [
+            "token_parser:all",
+            "auth::login",
+            "token::Parser::new",
+            "my-token-image:latest",
+            "auth-proxy:8080",
+            "INFO: session: started",
+            "ERROR: auth: failed",
+        ] {
+            assert_eq!(r.scrub_arg(benign), benign, "arg: {benign}");
+            assert_eq!(r.scrub_text(benign), benign, "text: {benign}");
+        }
+
+        // --header= and -H= curl/wget header flags in both argv and free text.
+        for (input, expected) in [
+            (
+                "--header=Authorization: Bearer s3cr3t",
+                "--header=Authorization: Bearer ***",
+            ),
+            (
+                "--header=\"Authorization: Bearer s3cr3t\"",
+                "--header=\"Authorization: Bearer ***\"",
+            ),
+            ("-H=X-Api-Key: k123", "-H=X-Api-Key: ***"),
+            (
+                "--header=Accept: application/json",
+                "--header=Accept: application/json",
+            ),
+        ] {
+            assert_eq!(r.scrub_arg(input), expected, "arg: {input}");
+            assert_eq!(r.scrub_text(input), expected, "text: {input}");
+        }
+        assert_eq!(
+            r.scrub_text(
+                "curl --header=\"Authorization: Bearer s3cr3t\" -H=\"X-Api-Key: k1\" https://x"
+            ),
+            "curl --header=\"Authorization: Bearer ***\" -H=\"X-Api-Key: ***\" https://x"
+        );
+        let split_hdr: Vec<String> = ["curl", "--header=Authorization:", "Bearer", "s3cr3t"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            r.scrub_args(&split_hdr),
+            vec!["curl", "--header=Authorization:", "Bearer", "***"]
+        );
+
+        // QuotedTail persists across newlines until the closing quote.
+        assert_eq!(
+            r.scrub_text("--password 'first\nsecond' next"),
+            "--password '***\n***' next"
+        );
+        assert_eq!(
+            r.scrub_text("--password \"first\nsecond\" next"),
+            "--password \"***\n***\" next"
+        );
+
+        // Pathological repeated `://` completes in linear time without stack overflow.
+        let repeated = "a://".repeat(10_000);
+        assert!(matches!(strip_url_credentials(&repeated), Cow::Borrowed(_)));
+        let repeated_query = format!("https://x/?u={repeated}");
+        assert!(matches!(
+            strip_url_credentials(&repeated_query),
+            Cow::Borrowed(_)
+        ));
+
+        // Non-ASCII custom pattern in matches_at_boundaries does not panic.
+        let unicode = Redactor::new(true, ["CLÉ"]);
+        assert_eq!(unicode.scrub_arg("--ma-clé=s3cr3t"), "--ma-clé=s3cr3t");
+        assert_eq!(
+            unicode.scrub_arg("--client_env=MA_CLÉ=s3cr3t"),
+            "--client_env=MA_CLÉ=***"
+        );
+        let unicode_ascii_flag = Redactor::new(true, ["É"]);
+        assert_eq!(unicode_ascii_flag.scrub_arg("--foo=bar"), "--foo=bar");
+        assert!(matches_at_boundaries("XÉ_É", "É"));
+        assert!(!matches_at_boundaries("XÉ", "É"));
     }
 }
