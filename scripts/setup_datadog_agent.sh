@@ -87,8 +87,10 @@ done
 if [[ -n "${CONDUIT_WORKSPACE_ROOT}" ]]; then
   [[ -d "${CONDUIT_WORKSPACE_ROOT}" ]] \
     || err "--workspace-root is not a directory: ${CONDUIT_WORKSPACE_ROOT}"
-  # Resolve relative paths against the caller's cwd before cd'ing into REPO_ROOT.
-  CONDUIT_WORKSPACE_ROOT="$(CDPATH='' cd -- "${CONDUIT_WORKSPACE_ROOT}" >/dev/null && pwd)"
+  # Anchor relative paths to the caller's cwd before cd'ing into REPO_ROOT; conduit canonicalizes.
+  if [[ "${CONDUIT_WORKSPACE_ROOT}" != /* ]]; then
+    CONDUIT_WORKSPACE_ROOT="${PWD%/}/${CONDUIT_WORKSPACE_ROOT}"
+  fi
 fi
 
 if [[ -n "${CONDUIT_EXEC_LOG}" ]]; then
