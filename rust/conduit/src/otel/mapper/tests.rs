@@ -3470,10 +3470,26 @@ fn test_result_and_action_extreme_timestamps_do_not_panic_or_wrap() {
         });
     }
 
-    // Extreme start/end in lightweight action budgeting must not panic in end - start.
-    mapper.on_action_completed(ActionCompletedEvent {
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    for s in &spans {
+        assert!(
+            s.start_time <= s.end_time,
+            "span {} has inverted window: {:?} > {:?}",
+            s.name,
+            s.start_time,
+            s.end_time
+        );
+    }
+
+    // Lightweight action budgeting must saturate (not panic or wrap) in end - start.
+    let (mut lw_mapper, lw_collector) = mapper_with_collector();
+    lw_mapper.set_trace_policy(TracePolicy::new(TraceProfile::Lightweight, 500, 1));
+    lw_mapper.on_build_finished(Some(0), Some(5_000_000_000), Some("SUCCESS"));
+    let make_action = |out: &str, start: i64, end: i64| ActionCompletedEvent {
         label: Some("//pkg:t".into()),
-        primary_output: Some("out".into()),
+        primary_output: Some(out.into()),
         configuration: None,
         success: true,
         mnemonic: Some("Genrule".into()),
@@ -3482,16 +3498,25 @@ fn test_result_and_action_extreme_timestamps_do_not_panic_or_wrap() {
         command_line: vec![],
         stdout_path: None,
         stderr_path: None,
-        start_time_nanos: Some(i64::MIN),
-        end_time_nanos: Some(i64::MAX),
+        start_time_nanos: Some(start),
+        end_time_nanos: Some(end),
         event_time_nanos: Some(2_000_000_000),
         cached: Some(false),
         runner: None,
-    });
-    mapper.finish();
+    };
+    lw_mapper.on_action_completed(make_action("short", 1_000_000_000, 2_000_000_000));
+    lw_mapper.on_action_completed(make_action("extreme", i64::MIN, i64::MAX));
+    lw_mapper.finish();
 
-    let spans = collector.snapshot();
-    for s in &spans {
+    let lw_spans = lw_collector.snapshot();
+    let kept = find_span(&lw_spans, |s| s.name.starts_with("action Genrule"))
+        .expect("budgeted action span");
+    assert_eq!(
+        attr_value(&kept, BAZEL_ACTION_PRIMARY_OUTPUT),
+        Some("extreme".to_string()),
+        "saturating duration must win the budget instead of wrapping to 0"
+    );
+    for s in &lw_spans {
         assert!(
             s.start_time <= s.end_time,
             "span {} has inverted window: {:?} > {:?}",

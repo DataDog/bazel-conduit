@@ -474,3 +474,32 @@ fn synthesise_one_orphan_action(
         span.end();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spawn_proto::duration_proto::google::protobuf::Duration as ProtoDuration;
+    use spawn_proto::timestamp_proto::google::protobuf::Timestamp as ProtoTimestamp;
+    use spawn_proto::tools::protos::SpawnMetrics;
+
+    #[test]
+    fn group_duration_saturates_across_extreme_spawn_bounds() {
+        let spawn_at = |seconds: i64, nanos: i32| SpawnExec {
+            metrics: Some(SpawnMetrics {
+                start_time: Some(ProtoTimestamp { seconds, nanos }),
+                total_time: Some(ProtoDuration {
+                    seconds: 0,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spawns = [
+            spawn_at(-9_223_372_037, 145_224_192), // i64::MIN
+            spawn_at(9_223_372_036, 854_775_807),  // i64::MAX
+        ];
+        assert_eq!(spawns_time_range(&spawns), (Some(i64::MIN), Some(i64::MAX)));
+        assert_eq!(group_duration(&spawns), i64::MAX);
+    }
+}
