@@ -393,10 +393,15 @@ impl Redactor {
             .map(|a| {
                 match state {
                     ArgState::Credential => {
-                        state = ArgState::Normal;
                         if !a.starts_with("--") {
+                            state = if a.ends_with(',') || a.ends_with(';') {
+                                ArgState::Credential
+                            } else {
+                                ArgState::Normal
+                            };
                             return REDACTED.to_string();
                         }
+                        state = ArgState::Normal;
                     }
                     ArgState::AuthHeader => {
                         if !a.starts_with("--") {
@@ -404,7 +409,11 @@ impl Redactor {
                                 state = ArgState::Credential;
                                 return a.clone();
                             }
-                            state = ArgState::Normal;
+                            state = if a.ends_with(',') || a.ends_with(';') {
+                                ArgState::Credential
+                            } else {
+                                ArgState::Normal
+                            };
                             return REDACTED.to_string();
                         }
                         state = ArgState::Normal;
@@ -489,7 +498,10 @@ impl Redactor {
                             | TextState::HeaderContinuation
                             | TextState::AuthHeader { quote: None }
                     ))
-                    || (matches!(state, TextState::HeaderContinuation) && !is_header_param(token))
+                    || (matches!(state, TextState::HeaderContinuation)
+                        && (!is_header_param(token)
+                            || (!(token.ends_with(',') || token.ends_with(';'))
+                                && self.scrub_structured_arg(token).is_some())))
                 {
                     state = TextState::Normal;
                 }
@@ -867,7 +879,7 @@ fn next_header_state(token: &str, open_q: Option<char>) -> TextState {
     } else if token.ends_with(',') || token.ends_with(';') {
         TextState::HeaderValue
     } else {
-        TextState::HeaderContinuation
+        TextState::Normal
     }
 }
 
@@ -2580,6 +2592,26 @@ mod tests {
         assert_eq!(
             r.scrub_text("curl -H Authorization: Bearer s3cr3t -o out https://example.com"),
             "curl -H Authorization: Bearer *** -o out https://example.com"
+        );
+        assert_eq!(
+            r.scrub_text("Authorization: Bearer s3cr3t FOO=bar"),
+            "Authorization: Bearer *** FOO=bar"
+        );
+        assert_eq!(
+            r.scrub_text("Cookie: sid=abc FOO=bar"),
+            "Cookie: *** FOO=bar"
+        );
+        assert_eq!(
+            r.scrub_text("Authorization: rawtoken API_TOKEN=hunter2"),
+            "Authorization: *** API_TOKEN=***"
+        );
+        let cookie_argv: Vec<String> = ["-H", "Cookie:", "a=1;", "session=secret", "--verbose"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            r.scrub_args(&cookie_argv),
+            vec!["-H", "Cookie:", "***", "***", "--verbose"]
         );
 
         // Well-known compact HTTP headers redact without post-colon whitespace,
