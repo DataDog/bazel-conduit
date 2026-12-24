@@ -1647,4 +1647,24 @@ mod tests {
         *lock.lock().unwrap() = true;
         cvar.notify_all();
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_held_telemetry_does_not_drop_into_tight_queue() {
+        let exporter =
+            Exporter::start_stdout_with_writer_and_batch_size(std::io::sink(), 4, 2).unwrap();
+
+        let tracer = exporter.tracer();
+        tracer.hold_telemetry(64);
+        for i in 0..32 {
+            tracer
+                .build_with_context(tracer.span_builder(format!("held-{i}")), &Context::new())
+                .end();
+        }
+        // Release all 32 buffered spans at once into a 2-slot primary queue.
+        tracer.release_held_telemetry();
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(counts.exported_spans, 32);
+        assert_eq!(counts.dropped_spans, 0);
+    }
 }

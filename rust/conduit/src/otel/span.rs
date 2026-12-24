@@ -611,9 +611,11 @@ impl Tracer {
                 apply_shared_attrs(item.attributes_mut(), &shared);
             }
         }
-        let finalizing = self.scope.finalizing.load(Ordering::Relaxed);
-        for (sink, item, overflow) in drained {
-            send_item(&sink, item, overflow || finalizing);
+        // Route the bounded release burst through `send_overflow` (which tries
+        // the primary queue first and spills excess to overflow) so releasing up
+        // to `cap` held items never drops telemetry against a tight queue.
+        for (sink, item, _overflow) in drained {
+            sink.send_overflow(item);
         }
     }
 

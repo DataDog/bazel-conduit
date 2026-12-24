@@ -66,17 +66,43 @@ pub async fn replay_async<R: Read + Send + 'static>(
     replay_async_with_timeout(reader, router, exporter, REPLAY_PACING_IDLE_TIMEOUT).await
 }
 
-/// Open `path` and replay its binary BEP events off Tokio worker threads.
+/// Open `path` and replay its binary BEP events on a detached OS thread so a
+/// stalled filesystem or FIFO neither blocks Tokio workers nor hangs
+/// `Runtime::drop`.
 pub async fn replay_file(
     path: impl AsRef<Path>,
     router: &mut EventRouter,
     exporter: Option<&Exporter>,
 ) -> anyhow::Result<usize> {
     let path = path.as_ref().to_path_buf();
-    let file = tokio::task::spawn_blocking(move || File::open(path))
-        .await
-        .map_err(|e| anyhow::anyhow!("replay file open task failed: {e}"))??;
-    replay_async(file, router, exporter).await
+    let (rx, done_rx) = spawn_replay_reader(move |tx| match File::open(&path) {
+        Ok(file) => read_events(file, tx),
+        Err(err) => {
+            let _ = tx.blocking_send(Err(anyhow::Error::from(err)));
+        }
+    })?;
+    replay_from_channel(rx, done_rx, router, exporter, REPLAY_PACING_IDLE_TIMEOUT).await
+}
+
+fn spawn_replay_reader<F>(
+    work: F,
+) -> anyhow::Result<(
+    mpsc::Receiver<anyhow::Result<BuildEvent>>,
+    tokio::sync::oneshot::Receiver<()>,
+)>
+where
+    F: FnOnce(&mpsc::Sender<anyhow::Result<BuildEvent>>) + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(REPLAY_CHANNEL_CAPACITY);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("conduit-replay-reader".into())
+        .spawn(move || {
+            work(&tx);
+            let _ = done_tx.send(());
+        })
+        .map_err(|e| anyhow::anyhow!("failed to spawn replay reader thread: {e}"))?;
+    Ok((rx, done_rx))
 }
 
 fn read_events<R: Read>(reader: R, tx: &mpsc::Sender<anyhow::Result<BuildEvent>>) {
@@ -101,9 +127,17 @@ async fn replay_async_with_timeout<R: Read + Send + 'static>(
     exporter: Option<&Exporter>,
     pacing_idle_timeout: Duration,
 ) -> anyhow::Result<usize> {
-    let (tx, mut rx) = mpsc::channel(REPLAY_CHANNEL_CAPACITY);
-    let reader_task = tokio::task::spawn_blocking(move || read_events(reader, &tx));
+    let (rx, done_rx) = spawn_replay_reader(move |tx| read_events(reader, tx))?;
+    replay_from_channel(rx, done_rx, router, exporter, pacing_idle_timeout).await
+}
 
+async fn replay_from_channel(
+    mut rx: mpsc::Receiver<anyhow::Result<BuildEvent>>,
+    done_rx: tokio::sync::oneshot::Receiver<()>,
+    router: &mut EventRouter,
+    exporter: Option<&Exporter>,
+    pacing_idle_timeout: Duration,
+) -> anyhow::Result<usize> {
     let mut count = 0usize;
     let mut stalled_at: Option<u64> = None;
     let mut read_err = None;
@@ -140,11 +174,11 @@ async fn replay_async_with_timeout<R: Read + Send + 'static>(
         }
     }
     drop(rx);
-    let join_res = reader_task.await;
+    let done = done_rx.await;
     if let Some(err) = read_err {
         return Err(err);
     }
-    join_res.map_err(|e| anyhow::anyhow!("replay reader task failed: {e}"))?;
+    done.map_err(|_| anyhow::anyhow!("replay reader thread exited unexpectedly"))?;
     Ok(count)
 }
 
@@ -718,5 +752,69 @@ mod tests {
                 span.name
             );
         }
+    }
+
+    #[test]
+    fn dropping_replay_async_on_blocked_reader_does_not_hang_runtime_shutdown() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        struct BlockingReader {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+
+                let (lock, cv) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                Ok(0)
+            }
+        }
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader = BlockingReader {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut router = EventRouter::new();
+            let res = tokio::time::timeout(
+                Duration::from_millis(25),
+                replay_async(reader, &mut router, None),
+            )
+            .await;
+            assert!(res.is_err(), "blocked reader must time out");
+        });
+
+        let (lock, cv) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cv.wait(started).unwrap();
+        }
+        drop(started);
+
+        let drop_start = std::time::Instant::now();
+        drop(rt);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "Tokio runtime shutdown must not wait on a blocked replay reader thread"
+        );
+
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
     }
 }
