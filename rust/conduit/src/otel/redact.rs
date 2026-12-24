@@ -203,9 +203,12 @@ impl Redactor {
         }
         // Require Cookie / Set-Cookie or a hyphenated header name so single-word
         // prose labels like `session: started` or `auth: failed` stay intact.
-        let is_cookie =
-            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie");
-        ((is_cookie || name.contains('-')) && self.name_matches_segment(&normalize_key(name)))
+        if (name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie"))
+            && self.name_matches_segment(&normalize_key(name))
+        {
+            return Some((prefix, HeaderKind::Cookie));
+        }
+        (name.contains('-') && self.name_matches_segment(&normalize_key(name)))
             .then_some((prefix, HeaderKind::Sensitive))
     }
 
@@ -371,15 +374,20 @@ impl Redactor {
                 match state {
                     ArgState::Credential => {
                         state = ArgState::Normal;
-                        return REDACTED.to_string();
+                        if !a.starts_with("--") {
+                            return REDACTED.to_string();
+                        }
                     }
                     ArgState::AuthHeader => {
-                        if AUTH_SCHEMES.iter().any(|s| a.eq_ignore_ascii_case(s)) {
-                            state = ArgState::Credential;
-                            return a.clone();
+                        if !a.starts_with("--") {
+                            if AUTH_SCHEMES.iter().any(|s| a.eq_ignore_ascii_case(s)) {
+                                state = ArgState::Credential;
+                                return a.clone();
+                            }
+                            state = ArgState::Normal;
+                            return REDACTED.to_string();
                         }
                         state = ArgState::Normal;
-                        return REDACTED.to_string();
                     }
                     ArgState::Pending(flag) => {
                         state = ArgState::Normal;
@@ -397,7 +405,7 @@ impl Redactor {
                         if rest.is_empty() {
                             match kind {
                                 HeaderKind::Auth => ArgState::AuthHeader,
-                                HeaderKind::Sensitive => ArgState::Credential,
+                                HeaderKind::Cookie | HeaderKind::Sensitive => ArgState::Credential,
                             }
                         } else if kind == HeaderKind::Auth
                             && AUTH_SCHEMES.iter().any(|s| rest.eq_ignore_ascii_case(s))
@@ -453,6 +461,16 @@ impl Redactor {
             }
             if tok_start < i {
                 let token = &text[tok_start..i];
+                if token.starts_with("--")
+                    && matches!(
+                        state,
+                        TextState::Credential
+                            | TextState::HeaderLine
+                            | TextState::AuthHeader { quote: None }
+                    )
+                {
+                    state = TextState::Normal;
+                }
                 match state {
                     TextState::Credential => {
                         let (open_q, _, close_q) = strip_token_quotes(token);
@@ -465,6 +483,11 @@ impl Redactor {
                             },
                             None => TextState::Normal,
                         };
+                    }
+                    TextState::HeaderLine => {
+                        let (open_q, _, close_q) = strip_token_quotes(token);
+                        push_quoted(&mut out, open_q, REDACTED, close_q);
+                        any_change = true;
                     }
                     TextState::AuthHeader { quote } => {
                         let next_quote = scan_quote_state(quote, token);
@@ -488,7 +511,7 @@ impl Redactor {
                                     keep_closing,
                                 },
                                 None if quote.is_some() => TextState::Normal,
-                                None => TextState::Credential,
+                                None => TextState::HeaderLine,
                             };
                         } else {
                             push_quoted(&mut out, open_q, REDACTED, close_q);
@@ -498,7 +521,8 @@ impl Redactor {
                                     quote: nq,
                                     keep_closing,
                                 },
-                                None => TextState::Normal,
+                                None if quote.is_some() => TextState::Normal,
+                                None => TextState::HeaderLine,
                             };
                         }
                     }
@@ -553,9 +577,21 @@ impl Redactor {
                                 let next_quote = scan_quote_state(None, token);
                                 if rest.is_empty() {
                                     match kind {
-                                        HeaderKind::Auth => {
-                                            TextState::AuthHeader { quote: next_quote }
-                                        }
+                                        HeaderKind::Auth => match next_quote {
+                                            Some(q) => TextState::AuthHeader { quote: Some(q) },
+                                            None if eff_close_q.is_none() => {
+                                                TextState::AuthHeader { quote: None }
+                                            }
+                                            None => TextState::Normal,
+                                        },
+                                        HeaderKind::Cookie => match next_quote {
+                                            Some(q) => TextState::QuotedTail {
+                                                quote: q,
+                                                keep_closing: eff_open_q == Some(q),
+                                            },
+                                            None if eff_close_q.is_none() => TextState::HeaderLine,
+                                            None => TextState::Normal,
+                                        },
                                         HeaderKind::Sensitive => match next_quote {
                                             Some(q) => TextState::QuotedTail {
                                                 quote: q,
@@ -573,7 +609,7 @@ impl Redactor {
                                             quote: q,
                                             keep_closing: eff_open_q == Some(q),
                                         },
-                                        None if eff_close_q.is_none() => TextState::Credential,
+                                        None if eff_close_q.is_none() => TextState::HeaderLine,
                                         None => TextState::Normal,
                                     }
                                 } else {
@@ -640,6 +676,7 @@ enum PendingFlag {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeaderKind {
     Auth,
+    Cookie,
     Sensitive,
 }
 
@@ -655,6 +692,7 @@ enum ArgState {
 enum TextState {
     Normal,
     Credential,
+    HeaderLine,
     AuthHeader { quote: Option<char> },
     Pending(PendingFlag),
     QuotedTail { quote: char, keep_closing: bool },
@@ -671,12 +709,19 @@ fn push_quoted(out: &mut String, open_q: Option<char>, s: &str, close_q: Option<
 }
 
 fn normalize_key(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '-' | '.' => '_',
-            _ => c.to_ascii_uppercase(),
-        })
-        .collect()
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '-' | '.' => out.push('_'),
+            _ if c.is_ascii() => out.push(c.to_ascii_uppercase()),
+            _ => {
+                for u in c.to_uppercase() {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn suffix_pattern(pat: &str) -> Option<&str> {
@@ -782,19 +827,27 @@ fn matches_at_boundaries(norm: &str, pat: &str) -> bool {
     })
 }
 
-/// Advance shell quote state across `s`; unquoted and double-quoted segments treat `\x` as escaped.
+/// Advance shell quote state across `s`; unquoted and double-quoted segments
+/// treat `\x` as escaped, and mid-word apostrophes (e.g. `can't`) do not open
+/// a single-quoted shell string.
 fn scan_quote_state(mut quote: Option<char>, s: &str) -> Option<char> {
+    let mut prev: Option<char> = None;
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match quote {
             None | Some('"') if c == '\\' => {
-                chars.next();
+                prev = chars.next();
+                continue;
             }
-            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '"' => quote = Some('"'),
+            None if c == '\'' && !prev.is_some_and(|p| p.is_ascii_alphanumeric()) => {
+                quote = Some('\'')
+            }
             Some('\'') if c == '\'' => quote = None,
             Some('"') if c == '"' => quote = None,
             _ => {}
         }
+        prev = Some(c);
     }
     quote
 }
@@ -1052,13 +1105,21 @@ where
         }
         if frag_start < url.len() {
             out.push('#');
-            scrub_url_params(
-                &url[frag_start + 1..],
-                true,
-                &mut out,
-                &mut changed,
-                &mut key_matches,
-            );
+            let frag = &url[frag_start + 1..];
+            if (frag.starts_with('/') || frag.starts_with("!/"))
+                && let Some(q) = frag.find('?')
+            {
+                out.push_str(&frag[..q + 1]);
+                scrub_url_params(
+                    &frag[q + 1..],
+                    false,
+                    &mut out,
+                    &mut changed,
+                    &mut key_matches,
+                );
+            } else {
+                scrub_url_params(frag, true, &mut out, &mut changed, &mut key_matches);
+            }
         }
         rest = &after_auth[url_end..];
     }
@@ -1126,7 +1187,10 @@ fn scan_jwt(bytes: &[u8], start: usize) -> Option<usize> {
         while pos < bytes.len() && is_jwt_char(bytes[pos]) {
             pos += 1;
         }
-        if pos - seg_start < 8 {
+        let seg_len = pos - seg_start;
+        // Signed JWTs carry a >= 8-char signature; unsigned `alg: none` JWTs
+        // end with a trailing `.` and an empty 3rd segment.
+        if seg_len < 8 && !(seg_idx == 2 && seg_len == 0) {
             return None;
         }
         if seg_idx < 2 {
@@ -1966,8 +2030,8 @@ mod tests {
                 "Authorization: Bearer ***\nHost: example.com",
             ),
             (
-                "proxy-authorization: Basic dXNlcjpwYXNz ok",
-                "proxy-authorization: Basic *** ok",
+                "proxy-authorization: Basic dXNlcjpwYXNz\nok",
+                "proxy-authorization: Basic ***\nok",
             ),
             (
                 "curl -H \"Authorization: Bearer s3cr3t\" https://api.example.com",
@@ -1977,19 +2041,19 @@ mod tests {
                 "curl -H 'Authorization: Bearer tok1 tok2' next",
                 "curl -H 'Authorization: Bearer *** ***' next",
             ),
-            ("Authorization: rawtoken next", "Authorization: *** next"),
+            ("Authorization: rawtoken next", "Authorization: *** ***"),
             (
                 "curl -H \"Authorization: rawtoken\" next",
                 "curl -H \"Authorization: ***\" next",
             ),
             (
-                "Authorization:Bearer s3cr3t next",
-                "Authorization:Bearer *** next",
+                "Authorization:Bearer s3cr3t\nnext",
+                "Authorization:Bearer ***\nnext",
             ),
             ("Authorization:rawtoken next", "Authorization:*** next"),
             (
-                "Authorization: Bearer \"s3cr3t\" next",
-                "Authorization: Bearer \"***\" next",
+                "Authorization: Bearer \"s3cr3t\" --next",
+                "Authorization: Bearer \"***\" --next",
             ),
             (
                 "curl -H \"Authorization: Bearer\" next",
@@ -2410,9 +2474,13 @@ mod tests {
             Cow::Borrowed(_)
         ));
 
-        // Non-ASCII custom pattern in matches_at_boundaries does not panic.
+        // Non-ASCII custom pattern matches case-insensitively and does not panic.
         let unicode = Redactor::new(true, ["CLÉ"]);
-        assert_eq!(unicode.scrub_arg("--ma-clé=s3cr3t"), "--ma-clé=s3cr3t");
+        assert_eq!(unicode.scrub_value_by_name("clé", "secret"), "***");
+        assert_eq!(
+            unicode.scrub_arg("--client_env=clé=secret"),
+            "--client_env=clé=***"
+        );
         assert_eq!(
             unicode.scrub_arg("--client_env=MA_CLÉ=s3cr3t"),
             "--client_env=MA_CLÉ=***"
@@ -2421,5 +2489,81 @@ mod tests {
         assert_eq!(unicode_ascii_flag.scrub_arg("--foo=bar"), "--foo=bar");
         assert!(matches_at_boundaries("XÉ_É", "É"));
         assert!(!matches_at_boundaries("XÉ", "É"));
+    }
+
+    #[test]
+    fn empty_headers_multi_value_header_lines_hash_routes_apostrophes_and_unsigned_jwts() {
+        let r = Redactor::default_enabled();
+
+        // Empty header followed by a flag preserves the flag and scrubs its value.
+        let empty_hdr: Vec<String> = ["-H", "Authorization:", "--password", "hunter2"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            r.scrub_args(&empty_hdr),
+            vec!["-H", "Authorization:", "--password", "***"]
+        );
+        assert_eq!(
+            r.scrub_text("curl -H 'Authorization:' --password hunter2"),
+            "curl -H 'Authorization:' --password ***"
+        );
+        assert_eq!(
+            r.scrub_text("curl -H Authorization: --password hunter2"),
+            "curl -H Authorization: --password ***"
+        );
+
+        // Unquoted multi-value Cookie and Authorization lines scrub until newline or '--'.
+        assert_eq!(
+            r.scrub_text("> Cookie: _ga=1; sid=abc\n> Host: example.com"),
+            "> Cookie: *** ***\n> Host: example.com"
+        );
+        assert_eq!(
+            r.scrub_text("Authorization: Digest username=\"u\", response=\"abc\"\nok"),
+            "Authorization: Digest *** ***\nok"
+        );
+        assert_eq!(
+            r.scrub_text("Authorization: AWS4-HMAC-SHA256 Credential=a, Signature=b"),
+            "Authorization: *** *** ***"
+        );
+        assert_eq!(
+            r.scrub_text("curl -H Authorization: Bearer s3cr3t --verbose"),
+            "curl -H Authorization: Bearer *** --verbose"
+        );
+
+        // SPA hash-route OAuth fragments scrub query params while preserving plain anchors.
+        for (input, expected) in [
+            (
+                "https://app/#/callback?token=abc&page=1",
+                "https://app/#/callback?token=***&page=1",
+            ),
+            (
+                "https://app/#!/login?access_token=xyz",
+                "https://app/#!/login?access_token=***",
+            ),
+        ] {
+            assert_eq!(r.scrub_arg(input), expected, "arg: {input}");
+            assert_eq!(strip_url_credentials(input), expected, "strip: {input}");
+        }
+        assert!(matches!(
+            r.scrub_arg("https://example.com/p#section?token=not-a-query"),
+            Cow::Borrowed(_)
+        ));
+
+        // Mid-word apostrophe does not start a multiline QuotedTail.
+        assert_eq!(
+            r.scrub_text("auth-service: can't connect\nINFO: next line"),
+            "auth-service: *** connect\nINFO: next line"
+        );
+
+        // Unsigned (alg: none) JWTs with trailing '.' are scrubbed.
+        assert_eq!(
+            r.scrub_arg("eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0."),
+            "***"
+        );
+        assert_eq!(
+            r.scrub_text("tok=eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0., ok"),
+            "tok=***, ok"
+        );
     }
 }
