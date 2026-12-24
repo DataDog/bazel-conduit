@@ -323,31 +323,44 @@ of it. Conduit applies pattern-based scrubbing rules to these surfaces before th
 span or log record (`rust/conduit/src/otel/redact.rs`):
 
 - **Argv tokens**: the explicit command line, action command lines, and spawn command lines.
-  Supports both `--flag=NAME=VALUE` and space-separated two-token (`--flag NAME=VALUE`) forms:
-  env/define/`--build_metadata` flags replace `VALUE` with `***` when `NAME` matches, and
-  HTTP header flags (`--remote_header`, `--remote_cache_header`, `--remote_exec_header`,
-  `--remote_downloader_header`, `--bes_header`) always replace `VALUE` regardless of header
-  name. Boundary-matched `--<name>=<value>` flags (e.g. `--api-key=...`) and bare
-  `NAME=VALUE` assignments are also scrubbed.
+  Supports both `--flag=NAME=VALUE` and space-separated two-token (`--flag NAME=VALUE` and
+  `--<sensitive-flag> <value>`) forms: env/define/`--build_metadata` flags replace `VALUE`
+  with `***` when `NAME` matches, and HTTP header flags (`--remote_header`,
+  `--remote_cache_header`, `--remote_exec_header`, `--remote_downloader_header`,
+  `--bes_header`) always replace `VALUE` regardless of header name. Sensitive
+  `--<name>=<value>` flags (including compound names such as `--dbpassword=...`),
+  `-D<key>=<value>` JVM properties (standalone or via `--jvmopt=` / `--host_jvmopt=` /
+  `--host_jvm_args=`), `Authorization:` / `Proxy-Authorization:` headers, bare
+  `NAME=VALUE` assignments, and standard token prefixes are also scrubbed.
 - **Name/value pairs**: workspace status entries and non-VCS `--build_metadata` root-span
-  attributes (`bazel.metadata.<KEY>`), scrubbed by key name and stripped of URL credentials.
-- **URLs**: `user:pass@` userinfo is stripped from `scheme://` URLs in repository URLs
-  (`REPO_URL` build metadata or `.git`), workspace status values, `bazel.metadata.*` values,
-  action stderr paths (`bazel.action.stderr`), command-line and log tokens, and conduit's
-  startup log for `--otlp-endpoint`.
+  attributes (`bazel.metadata.<KEY>`), scrubbed by key name, scanned for standard token
+  prefixes, and stripped of URL credentials and sensitive query parameters.
+- **URLs**: `user:pass@` userinfo is stripped and sensitive query-string parameters are
+  replaced with `***` in `scheme://` URLs across repository URLs (`REPO_URL` build metadata
+  or `.git`), workspace status values, `bazel.metadata.*` values, action stderr paths
+  (`bazel.action.stderr`), command-line and log tokens, and conduit's startup log for
+  `--otlp-endpoint`.
 - **Free text**: console output in log records, token by token, including space-separated
-  two-token flags, HTTP auth-scheme credentials (`Bearer`, `Basic`, etc.), URLs, and
-  single- or double-quoted tokens (including multi-token quoted values).
+  two-token flags, `Authorization:` / `Proxy-Authorization:` headers and HTTP auth-scheme
+  credentials (`Bearer`, `Basic`, etc.), `-D` JVM properties, URLs, standard token
+  prefixes (GitHub `gh*_` / `github_pat_`, GitLab `glpat-` / `glrt-` / `gldt-`, Slack
+  `xox*-` / `xapp-`, AWS `AKIA` / `ASIA`, and JWT `eyJ...`), and single- or double-quoted
+  tokens (including multi-token quoted values).
 
-The pass-through form `--client_env=NAME` (no value on the wire) is left alone.
+The pass-through form `--client_env=NAME` (no value on the wire) and benign keys/labels such
+as `--define=key_format=pem`, `--author=...`, `MONKEY_BUSINESS`, `MY_PATH`, and Bazel target
+labels containing `token` (e.g. `//pkg:token_parser`) are left alone.
 
-Default sensitive-name substrings: `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
-`COOKIE`, `APIKEY`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `AUTH`. Plain `KEY` is excluded
-because it would match `MONKEY`. `--redact-name-pattern` (repeatable) replaces the list;
-`--no-redact` disables the configurable redactor (separate URL-userinfo stripping at call
-sites such as workspace status, `bazel.metadata.*`, action stderr paths, repository URLs, and
-`--otlp-endpoint` startup logging still runs), which is only safe when the backend is fully
-trusted.
+Default sensitive-name patterns: `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE`,
+`CREDENTIAL`, `COOKIE`, `APIKEY`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `AUTH`,
+`DSN`, `JWT`, `SESSION`, `*_KEY`, `*_PAT`. `*`-prefixed entries match only as normalized
+key suffixes (so plain `KEY` and `PAT` substrings do not match `MONKEY`, `key_format`, or
+`MY_PATH`), while core terms (`PASSWORD`, `PASSWD`, `PASSPHRASE`, `SECRET`, `TOKEN`)
+also match across compound flag/JVM/query identifiers. `--redact-name-pattern` (repeatable)
+replaces the list; `--no-redact` disables the configurable redactor (separate URL credential
+and query-parameter scrubbing at call sites such as workspace status, `bazel.metadata.*`,
+action stderr paths, repository URLs, and `--otlp-endpoint` startup logging still runs),
+which is only safe when the backend is fully trusted.
 
 For defense in depth, also scrub on the Agent with `apm_config.replace_tags`:
 
