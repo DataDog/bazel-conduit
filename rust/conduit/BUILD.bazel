@@ -64,6 +64,7 @@ rust_library(
         "src/grpc/server.rs",
         "src/lib.rs",
         "src/logging.rs",
+        "src/otel/config.rs",
         "src/otel/export.rs",
         "src/otel/mapper.rs",
         "src/otel/mapper/action_attrs.rs",

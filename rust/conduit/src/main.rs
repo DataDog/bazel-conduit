@@ -7,7 +7,7 @@ use conduit_lib::grpc::{DEFAULT_MAX_SESSIONS, run_server};
 use conduit_lib::logging::safe;
 use conduit_lib::otel::{
     DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE, DEFAULT_REDACT_PATTERNS, ExportConfig, Exporter, LogMode,
-    Redactor,
+    OtlpConfig, Redactor, ResourceConfig,
 };
 use conduit_lib::state::{
     DEFAULT_MAX_ACTION_SPANS, DEFAULT_TRACE_MIN_DURATION_MS, TracePolicy, TraceProfile,
@@ -69,9 +69,16 @@ struct Common {
     #[arg(long, default_value = "none")]
     export: String,
 
-    /// OTLP endpoint (used when --export=otlp)
-    #[arg(long, default_value = "http://localhost:4317")]
-    otlp_endpoint: String,
+    /// OpenTelemetry `service.name` resource attribute (overrides
+    /// `OTEL_SERVICE_NAME` and `service.name` in `OTEL_RESOURCE_ATTRIBUTES`;
+    /// defaults to `bazel`).
+    #[arg(long, value_name = "NAME")]
+    service_name: Option<String>,
+
+    /// OTLP gRPC endpoint used when `--export=otlp` (overrides
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`; defaults to `http://localhost:4317`).
+    #[arg(long, value_name = "URL")]
+    otlp_endpoint: Option<String>,
 
     /// Max spans per OTLP export RPC. Keep below the receiver's gRPC
     /// `max_recv_msg_size` (4 MiB default) to avoid RESOURCE_EXHAUSTED.
@@ -152,6 +159,35 @@ struct Common {
 }
 
 impl Common {
+    fn resolve_export_config(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<ExportConfig> {
+        if let Some(raw) = self.service_name.as_deref() {
+            anyhow::ensure!(!raw.trim().is_empty(), "--service-name must not be empty");
+        }
+        if let Some(raw) = self.otlp_endpoint.as_deref() {
+            anyhow::ensure!(!raw.trim().is_empty(), "--otlp-endpoint must not be empty");
+        }
+        match self.export.as_str() {
+            "none" => Ok(ExportConfig::None),
+            "stdout" => Ok(ExportConfig::Stdout {
+                resource: ResourceConfig::resolve(self.service_name.as_deref(), env)?,
+            }),
+            "otlp" => {
+                let resource = ResourceConfig::resolve(self.service_name.as_deref(), &env)?;
+                let otlp = OtlpConfig::resolve(
+                    self.otlp_endpoint.as_deref(),
+                    self.otlp_max_export_batch_size.get(),
+                    &env,
+                )?;
+                otlp.validate_endpoint()?;
+                Ok(ExportConfig::Otlp { otlp, resource })
+            }
+            other => anyhow::bail!("invalid --export '{other}' (expected none, stdout or otlp)"),
+        }
+    }
+
     fn build_redactor(&self) -> Redactor {
         if self.no_redact {
             return Redactor::disabled();
@@ -191,15 +227,7 @@ async fn main() -> anyhow::Result<()> {
     info!("Conduit - BEP to OpenTelemetry converter");
     info!("Log level: {}", args.log_level);
 
-    let export_config = match args.export.as_str() {
-        "none" => ExportConfig::None,
-        "stdout" => ExportConfig::Stdout,
-        "otlp" => ExportConfig::Otlp {
-            endpoint: args.otlp_endpoint.clone(),
-            max_export_batch_size: args.otlp_max_export_batch_size.get(),
-        },
-        other => anyhow::bail!("invalid --export '{other}' (expected none, stdout or otlp)"),
-    };
+    let export_config = args.resolve_export_config(|key| std::env::var(key).ok())?;
     info!(mode = %safe(&format_export_config(&export_config)), "Export mode configured");
 
     let redactor = args.build_redactor();
@@ -349,16 +377,25 @@ async fn serve(
 }
 
 fn format_export_config(config: &ExportConfig) -> String {
+    fn service_name(resource: &ResourceConfig) -> &str {
+        resource
+            .log_service_name()
+            .unwrap_or("<from OTEL_RESOURCE_ATTRIBUTES>")
+    }
     match config {
         ExportConfig::None => "None".to_string(),
-        ExportConfig::Stdout => "Stdout".to_string(),
-        ExportConfig::Otlp {
-            endpoint,
-            max_export_batch_size,
-        } => format!(
-            "Otlp {{ endpoint: {:?}, max_export_batch_size: {} }}",
-            conduit_lib::otel::redact::strip_url_credentials(endpoint).as_ref(),
-            max_export_batch_size,
+        ExportConfig::Stdout { resource } => format!(
+            "Stdout {{ service_name: {:?}, resource_attributes: {} }}",
+            service_name(resource),
+            resource.attributes.len(),
+        ),
+        ExportConfig::Otlp { otlp, resource } => format!(
+            "Otlp {{ endpoint: {:?}, timeout_ms: {}, max_export_batch_size: {}, service_name: {:?}, resource_attributes: {} }}",
+            otlp.redacted_endpoint(),
+            otlp.timeout.as_millis(),
+            otlp.max_export_batch_size,
+            service_name(resource),
+            resource.attributes.len(),
         ),
     }
 }
@@ -366,22 +403,179 @@ fn format_export_config(config: &ExportConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    fn parse_common(args: &[&str]) -> Common {
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve { common, .. } | Command::Replay { common, .. } => common,
+        }
+    }
 
     #[test]
     fn startup_export_config_log_strips_otlp_endpoint_credentials() {
+        let resource = ResourceConfig::resolve(
+            Some("bazel-ci"),
+            env_map(&[("OTEL_RESOURCE_ATTRIBUTES", "secret.tag=s3cr3t_attr")]),
+        )
+        .unwrap();
         let otlp = ExportConfig::Otlp {
-            endpoint: "https://user:s3cr3t@otlp.example.com:4317/v1".to_string(),
-            max_export_batch_size: 512,
+            otlp: OtlpConfig {
+                endpoint: "http://myuser:s3cr3t@otlp.example.com:4317/v1".to_string(),
+                timeout: Duration::from_millis(3500),
+                max_export_batch_size: 512,
+            },
+            resource: resource.clone(),
         };
         let rendered = format_export_config(&otlp);
         assert!(!rendered.contains("s3cr3t"), "{rendered}");
-        assert!(!rendered.contains("user:"), "{rendered}");
+        assert!(!rendered.contains("myuser"), "{rendered}");
+        assert!(!rendered.contains("secret.tag"), "{rendered}");
         assert_eq!(
             rendered,
-            "Otlp { endpoint: \"https://otlp.example.com:4317/v1\", max_export_batch_size: 512 }"
+            "Otlp { endpoint: \"http://otlp.example.com:4317\", timeout_ms: 3500, max_export_batch_size: 512, service_name: \"bazel-ci\", resource_attributes: 1 }"
         );
         assert_eq!(format_export_config(&ExportConfig::None), "None");
-        assert_eq!(format_export_config(&ExportConfig::Stdout), "Stdout");
+        assert_eq!(
+            format_export_config(&ExportConfig::Stdout { resource }),
+            "Stdout { service_name: \"bazel-ci\", resource_attributes: 1 }"
+        );
+
+        let with_query = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "http://127.0.0.1:4317/v1?api_key=review-marker#frag".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let rendered = format_export_config(&with_query);
+        assert!(!rendered.contains("api_key"), "{rendered}");
+        assert!(!rendered.contains("review-marker"), "{rendered}");
+        assert!(!rendered.contains("frag"), "{rendered}");
+        assert!(
+            rendered.contains("endpoint: \"http://127.0.0.1:4317\""),
+            "{rendered}"
+        );
+
+        for rejected_unix in [
+            "unix:///tmp/otlp.sock",
+            "unix://review-user:review-password@collector/conduit.sock",
+            "unix:///tmp/otlp.sock?api_key=review-marker#frag",
+        ] {
+            let cfg = ExportConfig::Otlp {
+                otlp: OtlpConfig {
+                    endpoint: rejected_unix.to_string(),
+                    ..OtlpConfig::default()
+                },
+                resource: ResourceConfig::default(),
+            };
+            let rendered = format_export_config(&cfg);
+            assert!(!rendered.contains("review-user"), "{rendered}");
+            assert!(!rendered.contains("review-password"), "{rendered}");
+            assert!(!rendered.contains("api_key"), "{rendered}");
+            assert!(!rendered.contains("review-marker"), "{rendered}");
+            assert!(rendered.contains("endpoint: \"<invalid>\""), "{rendered}");
+        }
+
+        let schemeless = ExportConfig::Otlp {
+            otlp: OtlpConfig {
+                endpoint: "myuser:s3cr3t@otlp.example.com:4317".to_string(),
+                ..OtlpConfig::default()
+            },
+            resource: ResourceConfig::default(),
+        };
+        let rendered = format_export_config(&schemeless);
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("myuser"), "{rendered}");
+        assert!(rendered.contains("endpoint: \"<invalid>\""), "{rendered}");
+    }
+
+    #[test]
+    fn resource_attribute_derived_service_name_is_exported_but_omitted_from_startup_log() {
+        let env = env_map(&[(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "service.name=s3cr3t-from-attrs,env=ci",
+        )]);
+        let cfg = parse_common(&["conduit", "serve", "--export=stdout"])
+            .resolve_export_config(&env)
+            .unwrap();
+        let ExportConfig::Stdout { ref resource } = cfg else {
+            panic!("expected Stdout, got {cfg:?}");
+        };
+        assert_eq!(resource.service_name, "s3cr3t-from-attrs");
+        assert!(
+            resource
+                .to_key_values()
+                .iter()
+                .any(|kv| kv.key == "service.name" && kv.value.to_string() == "s3cr3t-from-attrs")
+        );
+        let rendered = format_export_config(&cfg);
+        assert!(!rendered.contains("s3cr3t-from-attrs"), "{rendered}");
+        assert!(
+            rendered.contains("<from OTEL_RESOURCE_ATTRIBUTES>"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn cli_flags_override_otel_env_vars() {
+        let env = env_map(&[
+            ("OTEL_SERVICE_NAME", "env-svc"),
+            ("OTEL_RESOURCE_ATTRIBUTES", "service.name=attr-svc,env=ci"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://env-host:4317"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "4500"),
+        ]);
+
+        let from_env = parse_common(&["conduit", "serve", "--export=otlp"])
+            .resolve_export_config(&env)
+            .unwrap();
+        match from_env {
+            ExportConfig::Otlp { otlp, resource } => {
+                assert_eq!(otlp.endpoint, "http://env-host:4317");
+                assert_eq!(otlp.timeout, Duration::from_millis(4500));
+                assert_eq!(resource.service_name, "env-svc");
+                assert_eq!(resource.attributes, vec![("env".into(), "ci".into())]);
+            }
+            other => panic!("expected Otlp, got {other:?}"),
+        }
+
+        let explicit_defaults = parse_common(&[
+            "conduit",
+            "replay",
+            "bep.bin",
+            "--export=otlp",
+            "--service-name=bazel",
+            "--otlp-endpoint=http://localhost:4317",
+        ])
+        .resolve_export_config(&env)
+        .unwrap();
+        match explicit_defaults {
+            ExportConfig::Otlp { otlp, resource } => {
+                assert_eq!(otlp.endpoint, "http://localhost:4317");
+                assert_eq!(resource.service_name, "bazel");
+                assert_eq!(resource.attributes, vec![("env".into(), "ci".into())]);
+            }
+            other => panic!("expected Otlp, got {other:?}"),
+        }
+
+        assert!(
+            parse_common(&["conduit", "serve", "--service-name", "   "])
+                .resolve_export_config(&env)
+                .is_err()
+        );
+        assert!(
+            parse_common(&["conduit", "serve", "--export=otlp", "--otlp-endpoint", ""])
+                .resolve_export_config(&env)
+                .is_err()
+        );
     }
 
     #[test]
