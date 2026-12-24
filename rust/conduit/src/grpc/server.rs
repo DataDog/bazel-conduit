@@ -451,6 +451,7 @@ async fn handle_event_stream<S>(
     S: Stream<Item = Result<PublishBuildToolEventStreamRequest, Status>> + Unpin,
 {
     let mut event_count: u64 = 0;
+    let mut saw_terminal_ack = false;
     let mut session: Option<(Option<crate::bes_events::StreamId>, bool, AttachedSession)> = None;
     let end = loop {
         match stream.next().await {
@@ -539,18 +540,19 @@ async fn handle_event_stream<S>(
                     break StreamEnd::Broken;
                 }
                 if is_terminal {
-                    attached.finished.send_replace(true);
+                    saw_terminal_ack = true;
                 }
             }
             None => {
                 info!("gRPC stream completed ({event_count} events received)");
-                break if session
-                    .as_ref()
-                    .is_some_and(|(_, _, attached)| *attached.finished.borrow())
-                {
-                    StreamEnd::Finalize
-                } else {
-                    StreamEnd::CleanEof
+                break match session.as_ref() {
+                    // Publish completion only on clean EOF so broken streams cannot poison retries.
+                    Some((_, _, attached)) if saw_terminal_ack => {
+                        attached.finished.send_replace(true);
+                        StreamEnd::Finalize
+                    }
+                    Some((_, _, attached)) if *attached.finished.borrow() => StreamEnd::Finalize,
+                    _ => StreamEnd::CleanEof,
                 };
             }
             Some(Err(e)) => {
@@ -562,6 +564,11 @@ async fn handle_event_stream<S>(
             }
         }
     };
+    // Mark resume notifications from while this stream was active as seen before closing
+    // ack_tx so a retry triggered by ACK EOF still wakes the grace wait.
+    if let Some((_, true, attached)) = session.as_mut() {
+        attached.resumed.borrow_and_update();
+    }
     // Close the response stream before waiting so clients do not block on grace.
     drop(ack_tx);
     // Hold resumable sessions open until a retry attaches, shutdown starts, or grace expires
@@ -2084,10 +2091,10 @@ mod tests {
         assert!(tracker.ahead.is_empty());
 
         // Adversarial alternating gaps stay bounded without advancing contiguous over unseen gaps,
-        // and gap/regression warnings are power-of-two rate-limited.
+        // and gap/regression/eviction warnings are power-of-two rate-limited.
         let capture = crate::logging::LogCapture::start();
         let mut sparse = SequenceTracker::default();
-        for i in 1..=(MAX_OUT_OF_ORDER_INTERVALS as i64 + 1) {
+        for i in 1..=(MAX_OUT_OF_ORDER_INTERVALS as i64 + 5) {
             assert!(sparse.accept(i * 2));
             assert!(sparse.ahead.len() <= MAX_OUT_OF_ORDER_INTERVALS);
         }
@@ -2100,11 +2107,13 @@ mod tests {
         assert_eq!(sparse.contiguous, 10);
 
         let logs = capture.output();
-        assert!(
-            logs.contains("Out-of-order BES sequence window full"),
-            "expected eviction warning"
+        // 5 evictions -> powers of two 1, 2, 4 = 3 warnings.
+        assert_eq!(
+            logs.matches("Out-of-order BES sequence window full")
+                .count(),
+            3
         );
-        // 1025 gaps -> powers of two 1, 2, 4, ..., 1024 = 11 warnings.
+        // 1029 gaps -> powers of two 1, 2, 4, ..., 1024 = 11 warnings.
         assert_eq!(logs.matches("BES sequence gap detected").count(), 11);
         // 5 regressions -> powers of two 1, 2, 4 = 3 warnings.
         assert_eq!(
@@ -2645,6 +2654,243 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), stream2)
             .await
             .expect("stream2 must wake when stream3 attaches")
+            .unwrap();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert!(
+            collector.snapshot().iter().any(|s| s.name == "bazel build"),
+            "root span must be finalized"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_resume_notification_before_grace_does_not_skip_grace() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sink, collector) = Sink::memory();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new()
+                    .with_trace_policy(crate::state::TracePolicy::new(
+                        crate::state::TraceProfile::Full,
+                        0,
+                        200,
+                    ))
+                    .with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-stale-resume".into(),
+            invocation_id: "inv-stale-resume".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let configured_bep = target_configured("//pkg:rejoined_after_stale");
+
+        let (req_tx1, req_rx1) = mpsc::channel(8);
+        let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
+        let rpc1 = tokio::spawn(handle_event_stream(
+            ReceiverStream::new(req_rx1),
+            ack_tx1,
+            Arc::clone(&sessions),
+        ));
+        req_tx1
+            .send(Ok(bazel_event_request(
+                Some(stream_id.clone()),
+                1,
+                &started_bep,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx1.recv().await.unwrap().unwrap().sequence_number, 1);
+
+        // RPC 2 attaches while RPC 1 is active (bumping resumed) and exits immediately on an
+        // invalid follow-up message, leaving RPC 1 as the only holder of the session channel.
+        let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
+        handle_event_stream(
+            tokio_stream::iter([
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    2,
+                    &configured_bep,
+                )),
+                Ok(PublishBuildToolEventStreamRequest {
+                    ordered_build_event: None,
+                    ..Default::default()
+                }),
+            ]),
+            ack_tx2,
+            Arc::clone(&sessions),
+        )
+        .await;
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 2);
+        assert_eq!(
+            ack_rx2.recv().await.unwrap().unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert!(ack_rx2.recv().await.is_none());
+
+        // RPC 1 now closes cleanly without a terminal event and must still enter grace rather
+        // than waking immediately on RPC 2's stale resumed notification.
+        drop(req_tx1);
+        assert!(ack_rx1.recv().await.is_none());
+        tokio::task::yield_now().await;
+        assert!(
+            !rpc1.is_finished(),
+            "stale resumed notification from earlier overlapping RPC must not skip grace"
+        );
+        assert!(
+            collector.snapshot().is_empty(),
+            "worker must remain live during grace for RPC 3"
+        );
+
+        let (_, target_bep, _) = target_completed(3, "//pkg:rejoined_after_stale");
+        let target_bep = target_bep.unwrap();
+        let finish_bep = finished_event(true);
+        let (ack_tx3, mut ack_rx3) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_event_stream(
+                tokio_stream::iter([
+                    Ok(bazel_event_request(Some(stream_id.clone()), 3, &target_bep)),
+                    Ok(bazel_event_request(Some(stream_id), 4, &finish_bep)),
+                ]),
+                ack_tx3,
+                Arc::clone(&sessions),
+            ),
+        )
+        .await
+        .expect("RPC 3 ending with last_message = true must finalize promptly");
+        assert_eq!(ack_rx3.recv().await.unwrap().unwrap().sequence_number, 3);
+        assert_eq!(ack_rx3.recv().await.unwrap().unwrap().sequence_number, 4);
+        assert!(ack_rx3.recv().await.is_none());
+
+        tokio::time::timeout(Duration::from_secs(1), rpc1)
+            .await
+            .expect("RPC 1 must wake when RPC 3 attaches")
+            .unwrap();
+        sessions.drain(Duration::from_secs(1)).await.unwrap();
+
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        let spans = collector.snapshot();
+        assert!(spans.iter().any(|s| s.name == "bazel build"));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.name == "target //pkg:rejoined_after_stale")
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_stream_after_terminal_ack_does_not_mark_session_finished() {
+        use crate::otel::OtelMapper;
+        use crate::otel::span::{Sink, Tracer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sink, collector) = Sink::memory();
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&spawned);
+        let sessions = Arc::new(Sessions::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                EventRouter::new().with_mapper(OtelMapper::new(Tracer::new(sink.clone()), None))
+            },
+            no_stop(),
+            DEFAULT_MAX_SESSIONS,
+        ));
+        let stream_id = crate::bes_events::StreamId {
+            build_id: "build-broken-term".into(),
+            invocation_id: "inv-broken-term".into(),
+            component: 3,
+        };
+        let (_, started_bep, _) = started(1, "11111111-1111-1111-1111-111111111111", "build");
+        let started_bep = started_bep.unwrap();
+        let finish_bep = finished_event(true);
+
+        // RPC 1 enqueues a terminal ACK and then breaks with a stream error.
+        let (ack_tx1, mut ack_rx1) = mpsc::channel(8);
+        let rpc1 = tokio::spawn(handle_event_stream(
+            tokio_stream::iter([
+                Ok(bazel_event_request(
+                    Some(stream_id.clone()),
+                    1,
+                    &started_bep,
+                )),
+                Ok(bazel_event_request(Some(stream_id.clone()), 2, &finish_bep)),
+                Err(Status::unavailable("connection reset")),
+            ]),
+            ack_tx1,
+            Arc::clone(&sessions),
+        ));
+        assert_eq!(ack_rx1.recv().await.unwrap().unwrap().sequence_number, 1);
+        assert_eq!(ack_rx1.recv().await.unwrap().unwrap().sequence_number, 2);
+        assert_eq!(
+            ack_rx1.recv().await.unwrap().unwrap_err().code(),
+            tonic::Code::Internal
+        );
+        assert!(ack_rx1.recv().await.is_none());
+        tokio::task::yield_now().await;
+        assert!(!rpc1.is_finished(), "broken RPC 1 must hold resume grace");
+
+        // RPC 2 attaches (releasing RPC 1), sends a non-terminal event, and closes cleanly:
+        // because RPC 1 broke, session.finished must remain false so RPC 2 still holds grace.
+        let (ack_tx2, mut ack_rx2) = mpsc::channel(8);
+        let rpc2 = tokio::spawn(handle_event_stream(
+            tokio_stream::iter([Ok(bes_request(
+                Some(stream_id.clone()),
+                3,
+                BesEvent::ConsoleOutput(Default::default()),
+            ))]),
+            ack_tx2,
+            Arc::clone(&sessions),
+        ));
+        assert_eq!(ack_rx2.recv().await.unwrap().unwrap().sequence_number, 3);
+        assert!(ack_rx2.recv().await.is_none());
+        tokio::time::timeout(Duration::from_secs(1), rpc1)
+            .await
+            .expect("RPC 1 must wake when RPC 2 attaches")
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !rpc2.is_finished(),
+            "RPC 2 must still enter grace because RPC 1 broke instead of completing cleanly"
+        );
+        assert!(
+            collector.snapshot().is_empty(),
+            "worker must stay open for RPC 3"
+        );
+
+        // RPC 3 delivers ComponentStreamFinished cleanly and finalizes the session.
+        let (ack_tx3, mut ack_rx3) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_event_stream(
+                tokio_stream::iter([Ok(bes_request(
+                    Some(stream_id),
+                    4,
+                    BesEvent::ComponentStreamFinished(Default::default()),
+                ))]),
+                ack_tx3,
+                Arc::clone(&sessions),
+            ),
+        )
+        .await
+        .expect("RPC 3 ending with ComponentStreamFinished must finalize promptly");
+        assert_eq!(ack_rx3.recv().await.unwrap().unwrap().sequence_number, 4);
+        assert!(ack_rx3.recv().await.is_none());
+
+        tokio::time::timeout(Duration::from_secs(1), rpc2)
+            .await
+            .expect("RPC 2 must wake when RPC 3 attaches")
             .unwrap();
         sessions.drain(Duration::from_secs(1)).await.unwrap();
 
