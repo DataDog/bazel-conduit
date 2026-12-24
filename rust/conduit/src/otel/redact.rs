@@ -225,6 +225,16 @@ impl Redactor {
             .then_some((prefix, HeaderKind::Sensitive))
     }
 
+    fn continues_cookie_header(&self, raw: &str) -> bool {
+        let (_, _, hdr_inner, hdr_close_q) = strip_curl_header_flag(raw);
+        hdr_close_q.is_none()
+            && (hdr_inner.ends_with(';') || hdr_inner.ends_with(','))
+            && matches!(
+                self.sensitive_header_prefix(hdr_inner),
+                Some((_, HeaderKind::Cookie))
+            )
+    }
+
     fn scrub_header_arg(&self, arg: &str, explicit_header: bool) -> Option<String> {
         let (flag_prefix, open_q, inner, close_q) = strip_curl_header_flag(arg);
         let is_explicit = explicit_header || !flag_prefix.is_empty();
@@ -421,6 +431,9 @@ impl Redactor {
                     ArgState::Pending(flag) => {
                         state = ArgState::Normal;
                         if let Some(redacted) = self.scrub_flag_value(flag, a) {
+                            if self.continues_cookie_header(a) {
+                                state = ArgState::Credential;
+                            }
                             return redacted;
                         }
                     }
@@ -447,6 +460,8 @@ impl Redactor {
                         self.pending_flag(a)
                             .map_or(ArgState::Normal, ArgState::Pending)
                     };
+                } else if self.continues_cookie_header(a) {
+                    state = ArgState::Credential;
                 }
                 scrubbed.into_owned()
             })
@@ -598,6 +613,12 @@ impl Redactor {
                             push_quoted(&mut out, open_q, &s, close_q);
                             any_change = true;
                             state = next_state_after_redaction(token, inner, &s, open_q, close_q);
+                            if matches!(state, TextState::Normal)
+                                && close_q.is_none()
+                                && self.continues_cookie_header(inner)
+                            {
+                                state = TextState::HeaderValue;
+                            }
                         } else if let Cow::Owned(s) = self.scrub_inline_arg(inner) {
                             push_quoted(&mut out, open_q, &s, close_q);
                             any_change = true;
@@ -2612,6 +2633,22 @@ mod tests {
         assert_eq!(
             r.scrub_args(&cookie_argv),
             vec!["-H", "Cookie:", "***", "***", "--verbose"]
+        );
+        assert_eq!(
+            r.scrub_text("Cookie:sid=abc; sessionid=secret FOO=bar"),
+            "Cookie:*** *** FOO=bar"
+        );
+        assert_eq!(
+            r.scrub_text("Set-Cookie:sid=abc; HttpOnly; Path=/\nnext"),
+            "Set-Cookie:*** *** ***\nnext"
+        );
+        let compact_cookie_argv: Vec<String> = ["Cookie:sid=abc;", "sessionid=secret", "--verbose"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            r.scrub_args(&compact_cookie_argv),
+            vec!["Cookie:***", "***", "--verbose"]
         );
 
         // Well-known compact HTTP headers redact without post-colon whitespace,
