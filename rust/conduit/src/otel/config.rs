@@ -149,6 +149,16 @@ impl OtlpConfig {
                 .unwrap_or_else(|| DEFAULT_OTLP_ENDPOINT.to_string()),
         };
 
+        if let Some(raw_protocol) = env("OTEL_EXPORTER_OTLP_PROTOCOL") {
+            let protocol = raw_protocol.trim();
+            if !protocol.is_empty() && !protocol.eq_ignore_ascii_case("grpc") {
+                warn!(
+                    protocol = %safe(protocol),
+                    "Ignoring OTEL_EXPORTER_OTLP_PROTOCOL; only OTLP/gRPC (grpc) is supported"
+                );
+            }
+        }
+
         let timeout = env("OTEL_EXPORTER_OTLP_TIMEOUT")
             .as_deref()
             .map(parse_timeout_ms)
@@ -622,6 +632,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.timeout, DEFAULT_OTLP_EXPORT_TIMEOUT);
+        capture.assert_escaped();
+    }
+
+    #[test]
+    fn otlp_protocol_warns_only_on_non_grpc_values() {
+        for silent in [None, Some(""), Some("   "), Some("grpc"), Some(" GRPC ")] {
+            let capture = LogCapture::start();
+            let cfg = match silent {
+                Some(v) => {
+                    OtlpConfig::resolve(None, 512, env_map(&[("OTEL_EXPORTER_OTLP_PROTOCOL", v)]))
+                        .unwrap()
+                }
+                None => OtlpConfig::resolve(None, 512, env_map(&[])).unwrap(),
+            };
+            assert_eq!(cfg.endpoint, DEFAULT_OTLP_ENDPOINT);
+            assert!(
+                capture.output().is_empty(),
+                "unexpected warning for {silent:?}: {}",
+                capture.output()
+            );
+        }
+
+        let capture = LogCapture::start();
+        let cfg = OtlpConfig::resolve(
+            None,
+            512,
+            env_map(&[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317"),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(cfg.endpoint, "http://collector:4317");
+        let output = capture.output();
+        assert!(output.contains("OTEL_EXPORTER_OTLP_PROTOCOL"), "{output}");
+        assert!(output.contains("http/protobuf"), "{output}");
+
+        let capture = LogCapture::start();
+        let _ = OtlpConfig::resolve(
+            None,
+            512,
+            env_map(&[("OTEL_EXPORTER_OTLP_PROTOCOL", FORGED)]),
+        )
+        .unwrap();
         capture.assert_escaped();
     }
 

@@ -239,6 +239,8 @@ environment values are treated as unset.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP gRPC endpoint fallback when `--otlp-endpoint` is omitted (`--export=otlp`). Must be an `http://` URI with a host; `https://` is rejected because TLS is not supported. | `http://localhost:4317` |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | Connect and per-attempt RPC timeout in positive integer milliseconds (`--export=otlp`, capped at 24 h; bounded by shutdown/replay drain limits). Invalid values warn and fall back to the default. | `2000` (2 s) |
 
+Conduit exports over OTLP/gRPC only; setting `OTEL_EXPORTER_OTLP_PROTOCOL` to a non-`grpc` value logs a warning and is ignored.
+
 ## Trace profiles
 
 A large build runs tens of thousands of actions, almost all fast cache hits. The profile
