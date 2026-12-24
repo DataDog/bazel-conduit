@@ -154,12 +154,15 @@ impl Redactor {
         if let Some(redacted) = self.scrub_structured_arg(arg) {
             return Cow::Owned(redacted);
         }
+        if arg.bytes().any(|b| b.is_ascii_whitespace()) {
+            return self.scrub_text(arg);
+        }
         self.scrub_inline_arg(arg)
     }
 
     fn scrub_structured_arg(&self, arg: &str) -> Option<String> {
         scrub_header_flag(arg)
-            .or_else(|| scrub_auth_header_arg(arg))
+            .or_else(|| self.scrub_header_arg(arg))
             .or_else(|| self.scrub_env_flag(arg))
             .or_else(|| self.scrub_jvm_property(arg))
             .or_else(|| self.scrub_sensitive_flag(arg))
@@ -167,17 +170,67 @@ impl Redactor {
     }
 
     fn scrub_inline_arg<'a>(&self, arg: &'a str) -> Cow<'a, str> {
-        match self.scrub_url(arg) {
-            Cow::Borrowed(s) => scrub_token_prefixes(s),
-            Cow::Owned(s) => match scrub_token_prefixes(&s) {
-                Cow::Borrowed(_) => Cow::Owned(s),
-                Cow::Owned(t) => Cow::Owned(t),
-            },
+        let url_scrubbed = self.scrub_url(arg);
+        match scrub_token_prefixes(&url_scrubbed) {
+            Cow::Borrowed(_) => url_scrubbed,
+            Cow::Owned(s) => Cow::Owned(s),
         }
     }
 
     fn scrub_url<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        scrub_url_with(text, |norm| self.name_matches_segment(norm))
+        scrub_url_with(text, |norm| {
+            self.name_matches_segment(norm) || is_url_secret_key(norm)
+        })
+    }
+
+    fn sensitive_header_prefix<'a>(&self, s: &'a str) -> Option<(&'a str, HeaderKind)> {
+        let colon = s.find(':')?;
+        if s[colon..].starts_with("://") {
+            return None;
+        }
+        let name = &s[..colon];
+        if !is_http_header_name(name) {
+            return None;
+        }
+        let prefix = &s[..=colon];
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            return Some((prefix, HeaderKind::Auth));
+        }
+        self.name_matches_segment(&normalize_key(name))
+            .then_some((prefix, HeaderKind::Sensitive))
+    }
+
+    fn scrub_header_arg(&self, arg: &str) -> Option<String> {
+        let (header, kind) = self.sensitive_header_prefix(arg)?;
+        let rest = &arg[header.len()..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        let val = &rest[ws_len..];
+        if val.is_empty() {
+            return None;
+        }
+        let prefix = &arg[..header.len() + ws_len];
+        if kind == HeaderKind::Auth {
+            if let Some(sp) = val.find(char::is_whitespace) {
+                let first = &val[..sp];
+                let after_first = &val[sp..];
+                let gap = after_first.len() - after_first.trim_start().len();
+                if AUTH_SCHEMES.iter().any(|s| first.eq_ignore_ascii_case(s)) {
+                    if after_first[gap..].is_empty() {
+                        return None;
+                    }
+                    return Some(format!("{prefix}{first}{}{REDACTED}", &after_first[..gap]));
+                }
+                return Some(format!("{prefix}{REDACTED}"));
+            }
+            // Leave bare scheme tokens (e.g. `Authorization:Bearer`) so `scrub_text`
+            // and `scrub_args` can transition into credential state for the next token.
+            if AUTH_SCHEMES.iter().any(|s| val.eq_ignore_ascii_case(s)) {
+                return None;
+            }
+        }
+        Some(format!("{prefix}{REDACTED}"))
     }
 
     fn scrub_env_value(&self, val: &str) -> Option<String> {
@@ -202,8 +255,8 @@ impl Redactor {
             PendingFlag::Header => scrub_header_value(val),
             PendingFlag::Env => self.scrub_env_value(val),
             PendingFlag::SensitiveValue => {
-                // Avoid eating a Bazel target label after a boolean-shaped flag.
-                if val.starts_with("//") {
+                // Avoid eating a flag or Bazel target label after a boolean-shaped flag.
+                if val.starts_with(['-', ':', '@']) || val.starts_with("//") {
                     return None;
                 }
                 Some(REDACTED.to_string())
@@ -224,11 +277,8 @@ impl Redactor {
             Some(PendingFlag::Env)
         } else {
             let name = arg.strip_prefix("--")?;
-            if !is_flag_name(name) {
-                return None;
-            }
-            let norm = normalize_key(name);
-            self.name_matches_segment(&norm)
+            let key = extract_flag_key(name)?;
+            self.name_matches_segment(&normalize_key(key))
                 .then_some(PendingFlag::SensitiveValue)
         }
     }
@@ -237,13 +287,15 @@ impl Redactor {
     /// `--jvmopt=` / `--host_jvmopt=` / `--host_jvm_args=`).
     fn scrub_jvm_property(&self, arg: &str) -> Option<String> {
         let (prefix, prop) = split_flag(arg, JVMOPT_FLAG_PREFIXES).unwrap_or(("", arg));
+        if !prefix.is_empty() && prop.bytes().any(|b| b.is_ascii_whitespace()) {
+            return match self.scrub_text(prop) {
+                Cow::Owned(s) => Some(format!("{prefix}{s}")),
+                Cow::Borrowed(_) => None,
+            };
+        }
         let rest = prop.strip_prefix("-D")?;
         let (key, _) = rest.split_once('=')?;
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        {
+        if !is_param_key(key) {
             return None;
         }
         let norm = normalize_key(key);
@@ -251,20 +303,17 @@ impl Redactor {
             .then(|| format!("{prefix}-D{key}={REDACTED}"))
     }
 
-    /// `--<name>=<value>` flag whose normalized name matches a sensitive
-    /// pattern (e.g. `--password=secret`, `--dbpassword=x`, `--signing-key=y`),
-    /// avoiding false positives like `--author=y`.
+    /// `--<name>=<value>` flag (including Starlark build settings like
+    /// `--//pkg:db_password=x` and `--@repo//:api_token=x`) whose key matches
+    /// a sensitive pattern, avoiding false positives like `--author=y`.
     fn scrub_sensitive_flag(&self, arg: &str) -> Option<String> {
         if split_flag(arg, SCRUBBED_FLAG_PREFIXES).is_some() {
             return None;
         }
         let rest = arg.strip_prefix("--")?;
         let (name, _) = rest.split_once('=')?;
-        if !is_flag_name(name) {
-            return None;
-        }
-        let norm = normalize_key(name);
-        self.name_matches_segment(&norm)
+        let key = extract_flag_key(name)?;
+        self.name_matches_segment(&normalize_key(key))
             .then(|| format!("--{name}={REDACTED}"))
     }
 
@@ -281,22 +330,57 @@ impl Redactor {
     }
 
     /// Scrub a slice of args, including space-separated two-token sensitive
-    /// flags (e.g. `--remote_header` followed by `X-Api-Key=secret`).
+    /// flags and HTTP headers split across argv tokens.
     pub fn scrub_args(&self, args: &[String]) -> Vec<String> {
         if !self.is_enabled() {
             return args.to_vec();
         }
-        let mut pending = None;
+        let mut state = ArgState::Normal;
         args.iter()
             .map(|a| {
-                if let Some(redacted) = pending
-                    .take()
-                    .and_then(|flag| self.scrub_flag_value(flag, a))
-                {
-                    return redacted;
+                match state {
+                    ArgState::Credential => {
+                        state = ArgState::Normal;
+                        return REDACTED.to_string();
+                    }
+                    ArgState::AuthHeader => {
+                        if AUTH_SCHEMES.iter().any(|s| a.eq_ignore_ascii_case(s)) {
+                            state = ArgState::Credential;
+                            return a.clone();
+                        }
+                        state = ArgState::Normal;
+                        return REDACTED.to_string();
+                    }
+                    ArgState::Pending(flag) => {
+                        state = ArgState::Normal;
+                        if let Some(redacted) = self.scrub_flag_value(flag, a) {
+                            return redacted;
+                        }
+                    }
+                    ArgState::Normal => {}
                 }
-                pending = self.pending_flag(a);
-                self.scrub_arg(a).into_owned()
+                let scrubbed = self.scrub_arg(a);
+                if matches!(scrubbed, Cow::Borrowed(_)) {
+                    state = if let Some((header, kind)) = self.sensitive_header_prefix(a) {
+                        let rest = a[header.len()..].trim();
+                        if rest.is_empty() {
+                            match kind {
+                                HeaderKind::Auth => ArgState::AuthHeader,
+                                HeaderKind::Sensitive => ArgState::Credential,
+                            }
+                        } else if kind == HeaderKind::Auth
+                            && AUTH_SCHEMES.iter().any(|s| rest.eq_ignore_ascii_case(s))
+                        {
+                            ArgState::Credential
+                        } else {
+                            ArgState::Normal
+                        }
+                    } else {
+                        self.pending_flag(a)
+                            .map_or(ArgState::Normal, ArgState::Pending)
+                    };
+                }
+                scrubbed.into_owned()
             })
             .collect()
     }
@@ -341,13 +425,7 @@ impl Redactor {
                 match state {
                     TextState::Credential => {
                         let (open_q, _, close_q) = strip_token_quotes(token);
-                        if let Some(q) = open_q {
-                            out.push(q);
-                        }
-                        out.push_str(REDACTED);
-                        if let Some(q) = close_q {
-                            out.push(q);
-                        }
+                        push_quoted(&mut out, open_q, REDACTED, close_q);
                         any_change = true;
                         state = match scan_quote_state(None, token) {
                             Some(q) => TextState::QuotedTail {
@@ -359,65 +437,38 @@ impl Redactor {
                     }
                     TextState::AuthHeader { quote } => {
                         let next_quote = scan_quote_state(quote, token);
-                        if let Some(q) = quote {
-                            let inner = if next_quote.is_none() {
-                                token.strip_suffix(q).unwrap_or(token)
-                            } else {
-                                token
+                        let (open_q, inner, close_q) = match quote {
+                            Some(q) => {
+                                let closed = next_quote.is_none() && token.ends_with(q);
+                                (
+                                    None,
+                                    token.strip_suffix(q).filter(|_| closed).unwrap_or(token),
+                                    closed.then_some(q),
+                                )
+                            }
+                            None => strip_token_quotes(token),
+                        };
+                        let keep_closing = next_quote.is_some() && quote.or(open_q) == next_quote;
+                        if AUTH_SCHEMES.iter().any(|s| inner.eq_ignore_ascii_case(s)) {
+                            out.push_str(token);
+                            state = match next_quote {
+                                Some(nq) => TextState::QuotedTail {
+                                    quote: nq,
+                                    keep_closing,
+                                },
+                                None if quote.is_some() => TextState::Normal,
+                                None => TextState::Credential,
                             };
-                            if AUTH_SCHEMES.iter().any(|s| inner.eq_ignore_ascii_case(s)) {
-                                out.push_str(token);
-                                state = match next_quote {
-                                    Some(nq) => TextState::QuotedTail {
-                                        quote: nq,
-                                        keep_closing: nq == q,
-                                    },
-                                    None => TextState::Normal,
-                                };
-                            } else {
-                                out.push_str(REDACTED);
-                                any_change = true;
-                                state = match next_quote {
-                                    Some(nq) => TextState::QuotedTail {
-                                        quote: nq,
-                                        keep_closing: nq == q,
-                                    },
-                                    None => {
-                                        if token.ends_with(q) {
-                                            out.push(q);
-                                        }
-                                        TextState::Normal
-                                    }
-                                };
-                            }
                         } else {
-                            let (open_q, inner, close_q) = strip_token_quotes(token);
-                            if AUTH_SCHEMES.iter().any(|s| inner.eq_ignore_ascii_case(s)) {
-                                out.push_str(token);
-                                state = match next_quote {
-                                    Some(nq) => TextState::QuotedTail {
-                                        quote: nq,
-                                        keep_closing: open_q == Some(nq),
-                                    },
-                                    None => TextState::Credential,
-                                };
-                            } else {
-                                if let Some(q) = open_q {
-                                    out.push(q);
-                                }
-                                out.push_str(REDACTED);
-                                if let Some(q) = close_q {
-                                    out.push(q);
-                                }
-                                any_change = true;
-                                state = match next_quote {
-                                    Some(nq) => TextState::QuotedTail {
-                                        quote: nq,
-                                        keep_closing: open_q == Some(nq),
-                                    },
-                                    None => TextState::Normal,
-                                };
-                            }
+                            push_quoted(&mut out, open_q, REDACTED, close_q);
+                            any_change = true;
+                            state = match next_quote {
+                                Some(nq) => TextState::QuotedTail {
+                                    quote: nq,
+                                    keep_closing,
+                                },
+                                None => TextState::Normal,
+                            };
                         }
                     }
                     TextState::QuotedTail {
@@ -451,49 +502,51 @@ impl Redactor {
                             .and_then(|flag| self.scrub_flag_value(flag, inner))
                             .or_else(|| self.scrub_structured_arg(inner));
                         if let Some(s) = structured {
-                            if let Some(q) = open_q {
-                                out.push(q);
-                            }
-                            out.push_str(&s);
-                            if let Some(q) = close_q {
-                                out.push(q);
-                            }
+                            push_quoted(&mut out, open_q, &s, close_q);
                             any_change = true;
                             state = next_state_after_redaction(token, inner, &s, open_q, close_q);
                         } else if let Cow::Owned(s) = self.scrub_inline_arg(inner) {
-                            if let Some(q) = open_q {
-                                out.push(q);
-                            }
-                            out.push_str(&s);
-                            if let Some(q) = close_q {
-                                out.push(q);
-                            }
+                            push_quoted(&mut out, open_q, &s, close_q);
                             any_change = true;
                             state = TextState::Normal;
                         } else {
                             out.push_str(token);
-                            state = if let Some(header) = auth_header_prefix(inner) {
-                                let rest = &inner[header.len()..];
-                                let next_quote = scan_quote_state(None, token);
-                                if rest.is_empty() {
-                                    TextState::AuthHeader { quote: next_quote }
-                                } else if AUTH_SCHEMES.iter().any(|s| rest.eq_ignore_ascii_case(s))
-                                {
-                                    match next_quote {
-                                        Some(q) => TextState::QuotedTail {
-                                            quote: q,
-                                            keep_closing: open_q == Some(q),
-                                        },
-                                        None if close_q.is_none() => TextState::Credential,
-                                        None => TextState::Normal,
+                            state =
+                                if let Some((header, kind)) = self.sensitive_header_prefix(inner) {
+                                    let rest = &inner[header.len()..];
+                                    let next_quote = scan_quote_state(None, token);
+                                    if rest.is_empty() {
+                                        match kind {
+                                            HeaderKind::Auth => {
+                                                TextState::AuthHeader { quote: next_quote }
+                                            }
+                                            HeaderKind::Sensitive => match next_quote {
+                                                Some(q) => TextState::QuotedTail {
+                                                    quote: q,
+                                                    keep_closing: open_q == Some(q),
+                                                },
+                                                None if close_q.is_none() => TextState::Credential,
+                                                None => TextState::Normal,
+                                            },
+                                        }
+                                    } else if kind == HeaderKind::Auth
+                                        && AUTH_SCHEMES.iter().any(|s| rest.eq_ignore_ascii_case(s))
+                                    {
+                                        match next_quote {
+                                            Some(q) => TextState::QuotedTail {
+                                                quote: q,
+                                                keep_closing: open_q == Some(q),
+                                            },
+                                            None if close_q.is_none() => TextState::Credential,
+                                            None => TextState::Normal,
+                                        }
+                                    } else {
+                                        TextState::Normal
                                     }
                                 } else {
-                                    TextState::Normal
-                                }
-                            } else {
-                                self.pending_flag(inner)
-                                    .map_or(TextState::Normal, TextState::Pending)
-                            };
+                                    self.pending_flag(inner)
+                                        .map_or(TextState::Normal, TextState::Pending)
+                                };
                         }
                     }
                 }
@@ -542,6 +595,20 @@ enum PendingFlag {
     SensitiveValue,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    Auth,
+    Sensitive,
+}
+
+#[derive(Clone, Copy)]
+enum ArgState {
+    Normal,
+    Pending(PendingFlag),
+    AuthHeader,
+    Credential,
+}
+
 #[derive(Clone, Copy)]
 enum TextState {
     Normal,
@@ -549,6 +616,16 @@ enum TextState {
     AuthHeader { quote: Option<char> },
     Pending(PendingFlag),
     QuotedTail { quote: char, keep_closing: bool },
+}
+
+fn push_quoted(out: &mut String, open_q: Option<char>, s: &str, close_q: Option<char>) {
+    if let Some(q) = open_q {
+        out.push(q);
+    }
+    out.push_str(s);
+    if let Some(q) = close_q {
+        out.push(q);
+    }
 }
 
 fn normalize_key(name: &str) -> String {
@@ -575,41 +652,18 @@ fn pattern_matches_segment(norm: &str, pat: &str) -> bool {
     }
 }
 
-fn auth_header_prefix(s: &str) -> Option<&str> {
-    const HEADERS: &[&str] = &["authorization:", "proxy-authorization:"];
-    HEADERS.iter().find_map(|h| {
-        s.get(..h.len())
-            .filter(|prefix| prefix.eq_ignore_ascii_case(h))
-    })
+fn is_http_header_name(name: &str) -> bool {
+    name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn scrub_auth_header_arg(arg: &str) -> Option<String> {
-    let header = auth_header_prefix(arg)?;
-    let rest = &arg[header.len()..];
-    let ws_len = rest.len() - rest.trim_start().len();
-    let val = &rest[ws_len..];
-    if val.is_empty() {
-        return None;
-    }
-    let prefix = &arg[..header.len() + ws_len];
-    if let Some(sp) = val.find(char::is_whitespace) {
-        let first = &val[..sp];
-        let after_first = &val[sp..];
-        let gap = after_first.len() - after_first.trim_start().len();
-        if AUTH_SCHEMES.iter().any(|s| first.eq_ignore_ascii_case(s)) {
-            if after_first[gap..].is_empty() {
-                return None;
-            }
-            return Some(format!("{prefix}{first}{}{REDACTED}", &after_first[..gap]));
-        }
-        return Some(format!("{prefix}{REDACTED}"));
-    }
-    // Leave bare scheme tokens (e.g. `Authorization:Bearer`) so `scrub_text`
-    // can transition into `TextState::Credential` for the following token.
-    if AUTH_SCHEMES.iter().any(|s| val.eq_ignore_ascii_case(s)) {
-        return None;
-    }
-    Some(format!("{prefix}{REDACTED}"))
+fn is_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn is_flag_name(name: &str) -> bool {
@@ -619,6 +673,34 @@ fn is_flag_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Extract the sensitive-key portion of a `--<name>` flag: either a standard
+/// flag name or the target name after `:` in a Starlark build-setting label
+/// (e.g. `//pkg:db_password`, `@repo//:api_token`).
+fn extract_flag_key(name: &str) -> Option<&str> {
+    if is_flag_name(name) {
+        return Some(name);
+    }
+    let after_slashes = if let Some(rest) = name.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = name.strip_prefix('@') {
+        let (repo, pkg_and_target) = rest.split_once("//")?;
+        if !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'_' | b'-' | b'.' | b'+'))
+        {
+            return None;
+        }
+        pkg_and_target
+    } else {
+        return None;
+    };
+    let (pkg, target) = after_slashes.rsplit_once(':')?;
+    if pkg.bytes().any(|b| b.is_ascii_whitespace() || b == b'=') || !is_param_key(target) {
+        return None;
+    }
+    Some(target)
 }
 
 fn split_flag<'a>(arg: &'a str, prefixes: &[&'static str]) -> Option<(&'static str, &'a str)> {
@@ -726,7 +808,46 @@ pub fn strip_url_credentials(text: &str) -> Cow<'_, str> {
         DEFAULT_REDACT_PATTERNS
             .iter()
             .any(|pat| pattern_matches_segment(norm, pat))
+            || is_url_secret_key(norm)
     })
+}
+
+/// Signed-URL query/fragment parameter names (e.g. GCS/S3/Azure SAS `sig`,
+/// `Signature`, `X-Amz-Signature`, Google API `?key=...`), scoped to URLs so
+/// benign CLI flags like `--define=key_format=pem` are unaffected.
+fn is_url_secret_key(norm: &str) -> bool {
+    norm == "KEY" || matches_at_boundaries(norm, "SIG") || matches_at_boundaries(norm, "SIGNATURE")
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn starts_with_url_scheme(s: &str) -> bool {
@@ -748,6 +869,50 @@ fn find_url_end(s: &str) -> usize {
         }
     }
     s.len()
+}
+
+fn push_scrubbed_nested(
+    segment: &str,
+    out: &mut String,
+    changed: &mut bool,
+    key_matches: &mut dyn FnMut(&str) -> bool,
+) {
+    if segment.contains("://")
+        && let Cow::Owned(nested) = scrub_url_with(segment, |norm| key_matches(norm))
+    {
+        *changed = true;
+        out.push_str(&nested);
+        return;
+    }
+    out.push_str(segment);
+}
+
+fn scrub_url_params(
+    params: &str,
+    require_param_key: bool,
+    out: &mut String,
+    changed: &mut bool,
+    key_matches: &mut dyn FnMut(&str) -> bool,
+) {
+    for (idx, pair) in params.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((k, _)) = pair.split_once('=')
+            && !k.is_empty()
+        {
+            let decoded = percent_decode(k);
+            let key_ok = !require_param_key || is_param_key(&decoded);
+            if key_ok && key_matches(&normalize_key(&decoded)) {
+                *changed = true;
+                out.push_str(k);
+                out.push('=');
+                out.push_str(REDACTED);
+                continue;
+            }
+        }
+        push_scrubbed_nested(pair, out, changed, key_matches);
+    }
 }
 
 fn scrub_url_with<'a, F>(text: &'a str, mut key_matches: F) -> Cow<'a, str>
@@ -778,27 +943,27 @@ where
         let frag_start = url.find('#').unwrap_or(url.len());
         let before_frag = &url[..frag_start];
         if let Some(q) = before_frag.find('?') {
-            out.push_str(&url[..q + 1]);
-            let query = &before_frag[q + 1..];
-            for (idx, pair) in query.split('&').enumerate() {
-                if idx > 0 {
-                    out.push('&');
-                }
-                if let Some((k, _)) = pair.split_once('=')
-                    && !k.is_empty()
-                    && key_matches(&normalize_key(k))
-                {
-                    changed = true;
-                    out.push_str(k);
-                    out.push('=');
-                    out.push_str(REDACTED);
-                } else {
-                    out.push_str(pair);
-                }
-            }
-            out.push_str(&url[frag_start..]);
+            push_scrubbed_nested(&url[..q], &mut out, &mut changed, &mut key_matches);
+            out.push('?');
+            scrub_url_params(
+                &before_frag[q + 1..],
+                false,
+                &mut out,
+                &mut changed,
+                &mut key_matches,
+            );
         } else {
-            out.push_str(url);
+            push_scrubbed_nested(before_frag, &mut out, &mut changed, &mut key_matches);
+        }
+        if frag_start < url.len() {
+            out.push('#');
+            scrub_url_params(
+                &url[frag_start + 1..],
+                true,
+                &mut out,
+                &mut changed,
+                &mut key_matches,
+            );
         }
         rest = &after_auth[url_end..];
     }
@@ -1828,6 +1993,211 @@ mod tests {
             "//npm_pkg:pypi-helper",
         ] {
             assert!(matches!(r.scrub_arg(benign), Cow::Borrowed(_)), "{benign}");
+        }
+    }
+
+    #[test]
+    fn scrubs_nested_urls_percent_encoded_signed_params_and_oauth_fragments() {
+        let r = Redactor::default_enabled();
+        for (input, expected) in [
+            // Nested URLs inside query values and paths.
+            (
+                "https://proxy.example/?url=https://user:pass@host/path",
+                "https://proxy.example/?url=https://host/path",
+            ),
+            (
+                "https://proxy.example/?url=https://u:p@host/path?token=abc&page=1",
+                "https://proxy.example/?url=https://host/path?token=***&page=1",
+            ),
+            (
+                "https://proxy.example/fetch/https://u:p@host/path",
+                "https://proxy.example/fetch/https://host/path",
+            ),
+            // Percent-encoded query parameter names preserve original spelling.
+            (
+                "https://api.example.com/v1?access%5Ftoken=s3cr3t&page=1",
+                "https://api.example.com/v1?access%5Ftoken=***&page=1",
+            ),
+            (
+                "https://api.example.com/v1?api%2Dkey=k1&%70assword=pw",
+                "https://api.example.com/v1?api%2Dkey=***&%70assword=***",
+            ),
+            // Signed download URLs (GCS/S3/Azure SAS/CloudFront/Google API key).
+            (
+                "https://storage.googleapis.com/b/o?X-Goog-Signature=deadbeef&X-Goog-Expires=60",
+                "https://storage.googleapis.com/b/o?X-Goog-Signature=***&X-Goog-Expires=60",
+            ),
+            (
+                "https://s3.amazonaws.com/b/o?X-Amz-Signature=abc123&sig=s1&Signature=s2&key=gkey",
+                "https://s3.amazonaws.com/b/o?X-Amz-Signature=***&sig=***&Signature=***&key=***",
+            ),
+            // OAuth redirect fragments.
+            (
+                "https://app.example.com/cb#access_token=s3cr3t&token_type=bearer&state=ok",
+                "https://app.example.com/cb#access_token=***&token_type=***&state=ok",
+            ),
+            (
+                "https://app.example.com/cb#access%5Ftoken=s3cr3t&id_token=j1",
+                "https://app.example.com/cb#access%5Ftoken=***&id_token=***",
+            ),
+        ] {
+            assert_eq!(r.scrub_arg(input), expected, "arg: {input}");
+            assert_eq!(strip_url_credentials(input), expected, "strip: {input}");
+        }
+
+        // Non-sensitive lookalike query params stay unredacted.
+        for benign in [
+            "https://example.com/p?signal=1&design=2&key_format=pem#heading",
+            "https://example.com/p#section?token=not-a-query",
+        ] {
+            assert!(matches!(r.scrub_arg(benign), Cow::Borrowed(_)), "{benign}");
+        }
+        assert_eq!(
+            r.scrub_arg("--define=key_format=pem"),
+            "--define=key_format=pem"
+        );
+    }
+
+    #[test]
+    fn scrubs_multi_token_argv_headers_other_sensitive_headers_and_whitespace_args() {
+        let r = Redactor::default_enabled();
+
+        // Authorization and other sensitive headers split across separate argv tokens.
+        let argv_cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "-H",
+                    "Authorization:",
+                    "Bearer",
+                    "s3cr3t",
+                    "https://example.com",
+                ],
+                &[
+                    "-H",
+                    "Authorization:",
+                    "Bearer",
+                    "***",
+                    "https://example.com",
+                ],
+            ),
+            (
+                &["Authorization:", "rawtoken", "--verbose"],
+                &["Authorization:", "***", "--verbose"],
+            ),
+            (
+                &["Authorization:Bearer", "s3cr3t"],
+                &["Authorization:Bearer", "***"],
+            ),
+            (
+                &["-H", "Authorization: Bearer", "s3cr3t"],
+                &["-H", "Authorization: Bearer", "***"],
+            ),
+            (
+                &[
+                    "-H",
+                    "PRIVATE-TOKEN:",
+                    "glpat-abc",
+                    "-H",
+                    "X-Api-Key:",
+                    "k1",
+                ],
+                &["-H", "PRIVATE-TOKEN:", "***", "-H", "X-Api-Key:", "***"],
+            ),
+            (&["-H", "Cookie:", "sid=123"], &["-H", "Cookie:", "***"]),
+            // Shell script / whitespace-containing argv elements.
+            (
+                &[
+                    "/bin/bash",
+                    "-c",
+                    "curl -H 'Authorization: Bearer abc' -H 'X-Api-Key: k1' --token=zzz API_TOKEN=qqq",
+                ],
+                &[
+                    "/bin/bash",
+                    "-c",
+                    "curl -H 'Authorization: Bearer ***' -H 'X-Api-Key: ***' --token=*** API_TOKEN=***",
+                ],
+            ),
+            // Multi-option --jvmopt containing whitespace.
+            (
+                &[
+                    "--jvmopt=-Xmx1g -Dpassword=hunter2",
+                    "--host_jvmopt=-Dapi.token=xyz -Xms512m",
+                    "--jvmopt=-Xmx1g -Xms512m",
+                ],
+                &[
+                    "--jvmopt=-Xmx1g -Dpassword=***",
+                    "--host_jvmopt=-Dapi.token=*** -Xms512m",
+                    "--jvmopt=-Xmx1g -Xms512m",
+                ],
+            ),
+        ];
+        for (input, expected) in argv_cases {
+            let args: Vec<String> = input.iter().map(|s| (*s).to_string()).collect();
+            let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(r.scrub_args(&args), want, "argv: {input:?}");
+        }
+
+        // Single-arg and free-text forms of other sensitive HTTP headers.
+        assert_eq!(r.scrub_arg("PRIVATE-TOKEN: s3cr3t"), "PRIVATE-TOKEN: ***");
+        assert_eq!(r.scrub_arg("X-Api-Key: k123"), "X-Api-Key: ***");
+        assert_eq!(r.scrub_arg("Cookie: sid=abc; a=b"), "Cookie: ***");
+        assert_eq!(r.scrub_arg("Author: alice"), "Author: alice");
+        assert_eq!(r.scrub_arg("Key-Format: pem"), "Key-Format: pem");
+        assert_eq!(
+            r.scrub_text(
+                "PRIVATE-TOKEN: s3cr3t\nX-Api-Key: k1\ncurl -H \"Cookie: a=1; b=2\" https://x\nAuthor: alice"
+            ),
+            "PRIVATE-TOKEN: ***\nX-Api-Key: ***\ncurl -H \"Cookie: *** ***\" https://x\nAuthor: alice"
+        );
+    }
+
+    #[test]
+    fn scrubs_starlark_build_setting_flags_and_guards_two_token_values() {
+        let r = Redactor::default_enabled();
+        for (arg, expected) in [
+            ("--//pkg:db_password=hunter2", "--//pkg:db_password=***"),
+            ("--@repo//:api_token=t1", "--@repo//:api_token=***"),
+            (
+                "--@@bzlmod//a/b:signing_key=k1",
+                "--@@bzlmod//a/b:signing_key=***",
+            ),
+        ] {
+            assert_eq!(r.scrub_arg(arg), expected, "arg: {arg}");
+        }
+        for benign in [
+            "--//pkg:key_format=pem",
+            "--//pkg:author=alice",
+            "--//pkg/secret:target=foo",
+            "//pkg:token_parser",
+            "@repo//pkg:token_parser",
+        ] {
+            assert_eq!(r.scrub_arg(benign), benign, "benign: {benign}");
+        }
+
+        // Two-token Starlark flags and value-eating guards ('-', '//', ':', '@').
+        let argv_cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "--//pkg:db_password",
+                    "hunter2",
+                    "--@repo//:api_token",
+                    "t1",
+                ],
+                &["--//pkg:db_password", "***", "--@repo//:api_token", "***"],
+            ),
+            (
+                &["--password", "-v", "--token", ":local_target"],
+                &["--password", "-v", "--token", ":local_target"],
+            ),
+            (
+                &["--token", "@repo//pkg:target", "--password", "//pkg:target"],
+                &["--token", "@repo//pkg:target", "--password", "//pkg:target"],
+            ),
+        ];
+        for (input, expected) in argv_cases {
+            let args: Vec<String> = input.iter().map(|s| (*s).to_string()).collect();
+            let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(r.scrub_args(&args), want, "argv: {input:?}");
         }
     }
 }

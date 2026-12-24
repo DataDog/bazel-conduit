@@ -328,20 +328,25 @@ span or log record (`rust/conduit/src/otel/redact.rs`):
   with `***` when `NAME` matches, and HTTP header flags (`--remote_header`,
   `--remote_cache_header`, `--remote_exec_header`, `--remote_downloader_header`,
   `--bes_header`) always replace `VALUE` regardless of header name. Sensitive
-  `--<name>=<value>` flags (including compound names such as `--dbpassword=...`),
-  `-D<key>=<value>` JVM properties (standalone or via `--jvmopt=` / `--host_jvmopt=` /
-  `--host_jvm_args=`), `Authorization:` / `Proxy-Authorization:` headers, bare
-  `NAME=VALUE` assignments, and standard token prefixes are also scrubbed.
+  `--<name>=<value>` flags (including compound names such as `--dbpassword=...` and Starlark
+  build settings such as `--//pkg:db_password=...`), `-D<key>=<value>` JVM properties
+  (standalone or via `--jvmopt=` / `--host_jvmopt=` / `--host_jvm_args=`, including
+  multi-option values), sensitive HTTP headers (`Authorization:`, `Proxy-Authorization:`,
+  `PRIVATE-TOKEN:`, `X-Api-Key:`, `Cookie:`, etc., single- or multi-token), bare
+  `NAME=VALUE` assignments, whitespace-containing command strings (such as `sh -c ...`),
+  and standard token prefixes are also scrubbed.
 - **Name/value pairs**: workspace status entries and non-VCS `--build_metadata` root-span
   attributes (`bazel.metadata.<KEY>`), scrubbed by key name, scanned for standard token
-  prefixes, and stripped of URL credentials and sensitive query parameters.
-- **URLs**: `user:pass@` userinfo is stripped and sensitive query-string parameters are
-  replaced with `***` in `scheme://` URLs across repository URLs (`REPO_URL` build metadata
-  or `.git`), workspace status values, `bazel.metadata.*` values, action stderr paths
-  (`bazel.action.stderr`), command-line and log tokens, and conduit's startup log for
-  `--otlp-endpoint`.
+  prefixes, and stripped of URL credentials and sensitive query/fragment parameters.
+- **URLs**: `user:pass@` userinfo is stripped and sensitive query-string and OAuth fragment
+  parameters (including percent-encoded names, nested URLs, and signed-URL `sig` /
+  `Signature` / `key` parameters) are replaced with `***` in `scheme://` URLs across
+  repository URLs (`REPO_URL` build metadata or `.git`), workspace status values,
+  `bazel.metadata.*` values, action stderr paths (`bazel.action.stderr`), command-line and
+  log tokens, and conduit's startup log for `--otlp-endpoint`.
 - **Free text**: console output in log records, token by token, including space-separated
-  two-token flags, `Authorization:` / `Proxy-Authorization:` headers and HTTP auth-scheme
+  two-token flags, sensitive HTTP headers (`Authorization:`, `Proxy-Authorization:`,
+  `PRIVATE-TOKEN:`, `X-Api-Key:`, `Cookie:`, etc.) and HTTP auth-scheme
   credentials (`Bearer`, `Basic`, etc.), `-D` JVM properties, URLs, standard token
   prefixes (GitHub `gh*_` / `github_pat_`, GitLab `glpat-` / `glrt-` / `gldt-`, Slack
   `xox*-` / `xapp-`, AWS `AKIA` / `ASIA`, and JWT `eyJ...`), and single- or double-quoted
