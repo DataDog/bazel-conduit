@@ -75,7 +75,7 @@ Captured on `DataDog/datadog-agent` (`e32cf892a4f`, Bazel 9.3.3):
 
 ### Live BES Streaming (`conduit serve`)
 
-Measured with `conduit serve --listen-addr 127.0.0.1 --port <port> --exec-log --trace-profile full --logs all --export otlp --otlp-endpoint http://127.0.0.1:<sink_port>` and `bazel build --bes_backend=grpc://127.0.0.1:<port> --build_event_publish_all_actions --execution_log_compact_file=./exec.log.zst` (keeping the exec log inside the Bazel workspace root so `conduit` trusts it; pass `--workspace-root <dir>` if placing the exec log outside the workspace):
+Measured with `conduit serve --listen-addr 127.0.0.1 --port <port> --workspace-root <workspace_dir> --exec-log --trace-profile full --logs all --export otlp --otlp-endpoint http://127.0.0.1:<sink_port>` and `bazel build --bes_backend=grpc://127.0.0.1:<port> --build_event_publish_all_actions --execution_log_compact_file=./exec.log.zst` (pass `--workspace-root <dir>` covering both the Bazel workspace and the exec log so `conduit` can read them):
 
 - `//cmd/agent:agent //comp/core/...` (330s Bazel build, 8,421 actions, 7,284 spawns): streamed 18,581 BEP events and exported **19,912 spans** (43.9 MiB OTLP) + **256 logs** with zero drops.
 - `//pkg/collector/corechecks/system/...` (7.2s Bazel build, 32 targets, 156 actions, 95 spawns): `conduit serve` used **0.105s user + 0.048s sys = 0.153s CPU** (**2.13% process-lifetime CPU normalized by the 7.2s build wall time**; **1.64% avg CPU** over the 9.3s `conduit serve` process lifetime including startup/drain) and **24.9 MiB peak RSS**, exporting 290 spans + 10 logs with zero drops.

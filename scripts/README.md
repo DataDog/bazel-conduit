@@ -79,7 +79,7 @@ build --build_event_publish_all_actions
 # common --execution_log_compact_file=%workspace%/conduit-exec.log
 ```
 
-`bes_backend` points at the conduit gRPC server (default port `8080`). For per-spawn detail (commands, cache hits, timing breakdown), also set `execution_log_compact_file` and start conduit with `--exec-log` (`CONDUIT_EXEC_LOG=conduit-exec.log` does both in `setup_datadog_agent.sh`). The log must live inside the workspace unless conduit runs with a wider `--workspace-root`.
+`bes_backend` points at the conduit gRPC server (default port `8080`). For per-spawn detail (commands, cache hits, timing breakdown), also set `execution_log_compact_file` and start conduit with `--exec-log` and `--workspace-root <DIR>` (`CONDUIT_EXEC_LOG=conduit-exec.log CONDUIT_WORKSPACE_ROOT=/path/to/repos` or `--workspace-root /path/to/repos` does this in `setup_datadog_agent.sh`). Both the workspace and the log must resolve beneath `--workspace-root`.
 
 Bazel builds emit tens of thousands of spans, mostly fast cache hits. By default conduit emits a `lightweight` trace: failed actions plus the 200 slowest successful ones, and only failing, cache-missed, or slow (>= 500 ms) spawns. Use `--trace-profile full` for everything, and tune `--max-action-spans` and `--trace-min-duration-ms`. See the [Trace Profiles](../README.md#trace-profiles) section for the ingestion-reduction rollout (including agent-side sampling and retention filters).
 
@@ -95,7 +95,7 @@ bazel run //rust/conduit:conduit -c opt -- \
   --export otlp --otlp-endpoint http://localhost:4317
 ```
 
-(Replace `4317` with whatever you put in `datadog.yaml`. Default Datadog Agent OTLP port is `4317`; corp/IT installs sometimes use `14317` to avoid collisions.)
+(Replace `4317` with whatever you put in `datadog.yaml`. Default Datadog Agent OTLP port is `4317`; corp/IT installs sometimes use `14317` to avoid collisions. Add `--workspace-root <DIR>` to enable local `.git`, `MODULE.bazel`, and `--exec-log` reads beneath `<DIR>`; without it, conduit exports spans from in-band BEP fields only.)
 
 Leave it running and trigger a build in another terminal:
 
@@ -114,5 +114,5 @@ Traces should appear in your Datadog org under **APM → Services → bazel** wi
 | `datadog-agent restart-service` "unknown command"                | That subcommand is Linux-only.                                                                     | macOS: `sudo launchctl kickstart -k system/com.datadoghq.agent` (or `gui/$(id -u)/…` for a per-user install). |
 | `OTLP receiver: disabled` in `datadog-agent status`              | `otlp_config:` block missing or malformed in `datadog.yaml`.                                       | Re-check step 1; YAML indentation matters.                                                           |
 | Bazel build hangs at `--bes_backend=grpc://127.0.0.1:8080`       | conduit isn't running on that port.                                                                | Start conduit (step 4) or remove the `bes_backend` line from `bazelrc`.                              |
-| Traces show up but spawn child spans don't                       | conduit not started with `--exec-log`, `--execution_log_compact_file=` not set, or conduit and Bazel are on different hosts. | Start conduit with `--exec-log` and add the flag to `bazelrc`. Conduit reads the file locally — it must run on the same host as Bazel. |
+| Traces show up but spawn child spans don't                       | conduit not started with `--exec-log` and `--workspace-root <DIR>`, `--execution_log_compact_file=` not set, or conduit and Bazel are on different hosts. | Start conduit with `--exec-log --workspace-root <DIR>` covering the workspace and log, and add the flag to `bazelrc`. Conduit reads the file locally — it must run on the same host as Bazel. |
 | Agent reports the API key invalid, or traces land in the wrong org | `api_key` / `site` in `datadog.yaml` are wrong or the key lacks ingest permission.                 | Fix the key and `site` in `datadog.yaml` yourself (the script doesn't touch them) and restart the agent. |

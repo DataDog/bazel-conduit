@@ -29,9 +29,10 @@ NO_CONDUIT=0
 DRY_RUN=0
 CONDUIT_BES_PORT="${CONDUIT_BES_PORT:-8080}"
 CONDUIT_EXEC_LOG="${CONDUIT_EXEC_LOG:-}"
+CONDUIT_WORKSPACE_ROOT="${CONDUIT_WORKSPACE_ROOT:-}"
 CONDUIT_TARGET="${CONDUIT_TARGET:-//rust/conduit:conduit}"
 PORT_CANDIDATES=(4317 14317 24317 34317 44317 54317)
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 
 # ---------- helpers ----------------------------------------------------------
 err()  { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -42,25 +43,39 @@ usage() {
   sed -n '5,22p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
-Usage: setup_datadog_agent.sh [--no-restart] [--no-conduit] [--dry-run]
+Usage: setup_datadog_agent.sh [--workspace-root <DIR>] [--no-restart] [--no-conduit] [--dry-run]
 
-  --no-restart      Skip restarting the agent
-  --no-conduit      Don't exec into `bazel run` for conduit at the end
-  --dry-run         Print actions without modifying files, restarting, or running conduit
-  -h, --help        Show this help
+  --workspace-root <DIR>  Trusted root enabling local .git, MODULE.bazel, and
+                          --exec-log reads beneath <DIR> (default: unset, off)
+  --no-restart            Skip restarting the agent
+  --no-conduit            Don't exec into `bazel run` for conduit at the end
+  --dry-run               Print actions without modifying files, restarting, or running conduit
+  -h, --help              Show this help
 
 Env overrides:
-  DD_YAML                Path to datadog.yaml                   (default: OS standard path)
-  CONDUIT_BES_PORT       Port conduit listens on for BES        (default: 8080)
-  CONDUIT_EXEC_LOG       Opt into per-spawn detail: workspace-relative path for
-                         --execution_log_compact_file=%workspace%/<path> and run
-                         conduit with --exec-log (default: unset, off)
-  CONDUIT_TARGET         Bazel target for the conduit binary    (default: //rust/conduit:conduit)
+  DD_YAML                 Path to datadog.yaml                   (default: OS standard path)
+  CONDUIT_BES_PORT        Port conduit listens on for BES        (default: 8080)
+  CONDUIT_WORKSPACE_ROOT  Same as --workspace-root <DIR>         (default: unset, off)
+  CONDUIT_EXEC_LOG        Opt into per-spawn detail: workspace-relative path for
+                          --execution_log_compact_file=%workspace%/<path> and run
+                          conduit with --exec-log; requires --workspace-root /
+                          CONDUIT_WORKSPACE_ROOT (default: unset, off)
+  CONDUIT_TARGET          Bazel target for the conduit binary    (default: //rust/conduit:conduit)
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --workspace-root)
+      [[ $# -ge 2 && -n "$2" ]] || err "--workspace-root requires a directory argument"
+      CONDUIT_WORKSPACE_ROOT="$2"
+      shift 2
+      ;;
+    --workspace-root=*)
+      CONDUIT_WORKSPACE_ROOT="${1#*=}"
+      [[ -n "$CONDUIT_WORKSPACE_ROOT" ]] || err "--workspace-root requires a directory argument"
+      shift
+      ;;
     --no-restart)    NO_RESTART=1; shift ;;
     --no-conduit)    NO_CONDUIT=1; shift ;;
     --dry-run)       DRY_RUN=1; shift ;;
@@ -69,9 +84,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# conduit only reads exec logs inside the build's workspace.
-if [[ "${CONDUIT_EXEC_LOG}" == /* || "/${CONDUIT_EXEC_LOG}/" == */../* ]]; then
-  err "CONDUIT_EXEC_LOG must be a workspace-relative path, e.g. conduit-exec.log"
+if [[ -n "${CONDUIT_WORKSPACE_ROOT}" ]]; then
+  [[ -d "${CONDUIT_WORKSPACE_ROOT}" ]] \
+    || err "--workspace-root is not a directory: ${CONDUIT_WORKSPACE_ROOT}"
+  # Anchor relative paths to the caller's cwd before cd'ing into REPO_ROOT; conduit canonicalizes.
+  if [[ "${CONDUIT_WORKSPACE_ROOT}" != /* ]]; then
+    CONDUIT_WORKSPACE_ROOT="${PWD%/}/${CONDUIT_WORKSPACE_ROOT}"
+  fi
+fi
+
+if [[ -n "${CONDUIT_EXEC_LOG}" ]]; then
+  if [[ "${CONDUIT_EXEC_LOG}" == /* || "/${CONDUIT_EXEC_LOG}/" == */../* ]]; then
+    err "CONDUIT_EXEC_LOG must be a workspace-relative path, e.g. conduit-exec.log"
+  fi
+  if [[ -z "${CONDUIT_WORKSPACE_ROOT}" ]]; then
+    err "CONDUIT_EXEC_LOG requires --workspace-root <DIR> (or CONDUIT_WORKSPACE_ROOT)"
+  fi
 fi
 
 # ---------- platform detection ----------------------------------------------
@@ -278,15 +306,21 @@ EOF
 # ---------- step 5: launch conduit -------------------------------------------
 CONDUIT_ARGS=(serve --port "${CONDUIT_BES_PORT}"
               --export otlp --otlp-endpoint "http://localhost:${OTLP_GRPC_PORT}")
+if [[ -n "${CONDUIT_WORKSPACE_ROOT}" ]]; then
+  CONDUIT_ARGS+=(--workspace-root "${CONDUIT_WORKSPACE_ROOT}")
+fi
 if [[ -n "${CONDUIT_EXEC_LOG}" ]]; then
   CONDUIT_ARGS+=(--exec-log)
 fi
+
+printf -v CONDUIT_ARGS_DISPLAY '%q ' "${CONDUIT_ARGS[@]}"
+CONDUIT_ARGS_DISPLAY="${CONDUIT_ARGS_DISPLAY% }"
 
 if (( NO_CONDUIT )) || (( DRY_RUN )); then
   cat <<EOF
 
 To launch conduit yourself, run:
-  cd ${REPO_ROOT} && bazel run ${CONDUIT_TARGET} -c opt -- ${CONDUIT_ARGS[*]}
+  cd ${REPO_ROOT} && bazel run ${CONDUIT_TARGET} -c opt -- ${CONDUIT_ARGS_DISPLAY}
 EOF
   exit 0
 fi
@@ -294,7 +328,7 @@ fi
 command -v bazel >/dev/null \
   || err "bazel not found in PATH; install bazelisk or rerun with --no-conduit"
 
-log "launching conduit: bazel run ${CONDUIT_TARGET} -c opt -- ${CONDUIT_ARGS[*]}"
+log "launching conduit: bazel run ${CONDUIT_TARGET} -c opt -- ${CONDUIT_ARGS_DISPLAY}"
 note "press Ctrl-C to stop"
 cd "$REPO_ROOT"
 exec bazel run "$CONDUIT_TARGET" -c opt -- "${CONDUIT_ARGS[@]}"
