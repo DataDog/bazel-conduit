@@ -1,7 +1,9 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
-use super::utils::GitInfo;
+use super::utils::{
+    GIT_CONFIG_LIMIT, GIT_HEAD_LIMIT, GIT_POINTER_LIMIT, GitInfo, MODULE_BAZEL_LIMIT,
+};
 use super::*;
 use crate::state::{TracePolicy, TraceProfile};
 
@@ -200,6 +202,97 @@ fn read_git_info_detached_missing_and_hostile() {
             "FIFO is not opened"
         );
     }
+}
+
+#[test]
+fn metadata_reads_enforce_per_file_byte_limits() {
+    let ws = tempfile::tempdir().unwrap();
+    let git = ws.path().join(".git");
+    write(
+        &git.join("HEAD"),
+        &format!(
+            "ref: refs/heads/main\n{}",
+            " ".repeat(GIT_HEAD_LIMIT as usize)
+        ),
+    );
+    write(&git.join("refs/heads/main"), &format!("{SHA_A}\n"));
+    write(
+        &git.join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+    assert_eq!(
+        read_git_info(ws.path(), ws.path()),
+        GitInfo {
+            url: Some("https://github.com/DataDog/bazel-conduit.git".into()),
+            commit: None,
+            branch: None,
+        },
+        "oversized HEAD is rejected instead of truncated"
+    );
+
+    write(&git.join("HEAD"), "ref: refs/heads/main\n");
+    write(
+        &git.join("refs/heads/main"),
+        &format!("{SHA_A}\n{}", " ".repeat(GIT_HEAD_LIMIT as usize)),
+    );
+    assert_eq!(read_git_info(ws.path(), ws.path()).commit, None);
+
+    // .git/config URL before cap succeeds; URL straddling or after cap is ignored.
+    let mut config_before =
+        String::from("[remote \"origin\"]\n\turl = https://github.com/DataDog/before-cap.git\n");
+    config_before.push_str(&"#".repeat(GIT_CONFIG_LIMIT as usize));
+    write(&git.join("config"), &config_before);
+    assert_eq!(
+        read_git_info(ws.path(), ws.path()).url.as_deref(),
+        Some("https://github.com/DataDog/before-cap.git"),
+    );
+
+    // Place `url = https://github.com/` across the cap so a truncated line would parse if accepted.
+    let prefix_len = GIT_CONFIG_LIMIT as usize - 44;
+    let mut config_straddling = format!("#{}\n", "a".repeat(prefix_len - 2));
+    config_straddling
+        .push_str("[remote \"origin\"]\n\turl = https://github.com/DataDog/partial.git\n");
+    write(&git.join("config"), &config_straddling);
+    assert_eq!(read_git_info(ws.path(), ws.path()).url, None);
+
+    // Oversized gitdir pointer and non-directory gitdir targets are rejected.
+    let wt = tempfile::tempdir().unwrap();
+    write(
+        &wt.path().join(".git"),
+        &format!("gitdir: {}\n", "a".repeat(GIT_POINTER_LIMIT as usize)),
+    );
+    assert_eq!(read_git_info(wt.path(), wt.path()), GitInfo::default());
+
+    let not_a_dir = wt.path().join("regular_file");
+    write(&not_a_dir, "not a git dir");
+    write(
+        &wt.path().join(".git"),
+        &format!("gitdir: {}\n", not_a_dir.display()),
+    );
+    assert_eq!(read_git_info(wt.path(), wt.path()), GitInfo::default());
+
+    // MODULE.bazel keeps prefix reads for large files and ignores declarations past the cap.
+    let large_ws = tempfile::tempdir().unwrap();
+    let header = "module(name = \"monorepo\")\n";
+    let mut large_module = String::from(header);
+    large_module.push_str(&"#".repeat(MODULE_BAZEL_LIMIT as usize - header.len() - 1));
+    large_module.push('€');
+    large_module.push_str("trailing\n");
+    write(&large_ws.path().join("MODULE.bazel"), &large_module);
+    assert_eq!(
+        detect_workspace_name(large_ws.path(), large_ws.path()).as_deref(),
+        Some("monorepo"),
+    );
+
+    let late_ws = tempfile::tempdir().unwrap();
+    let late_dir = late_ws.path().join("fallback_name");
+    let mut late_module = format!("#{}\n", "x".repeat(MODULE_BAZEL_LIMIT as usize));
+    late_module.push_str("module(name = \"too_late\")\n");
+    write(&late_dir.join("MODULE.bazel"), &late_module);
+    assert_eq!(
+        detect_workspace_name(&late_dir, late_ws.path()).as_deref(),
+        Some("fallback_name"),
+    );
 }
 
 #[test]

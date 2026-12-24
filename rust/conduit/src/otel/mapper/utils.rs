@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -295,26 +295,37 @@ pub(super) struct GitInfo {
     pub branch: Option<String>,
 }
 
-/// Bounds every `.git` read; `packed-refs` is scanned line by line and runs
-/// to ~10 MiB in datadog-agent.
-const GIT_FILE_LIMIT: u64 = 64 << 20;
+pub(super) const GIT_HEAD_LIMIT: u64 = 4 * 1024;
+pub(super) const GIT_POINTER_LIMIT: u64 = 8 * 1024;
+pub(super) const GIT_CONFIG_LIMIT: u64 = 256 * 1024;
+pub(super) const MODULE_BAZEL_LIMIT: u64 = 256 * 1024;
+// packed-refs is scanned line by line and runs to ~10 MiB in large repos.
+const GIT_PACKED_REFS_LIMIT: u64 = 64 << 20;
 
 /// Read [`GitInfo`] from `<workspace_dir>/.git` without running git. Handles
 /// linked worktrees, where `.git` is a `gitdir:` file and config and branch
 /// refs live in the main repository's `commondir`.
 pub(super) fn read_git_info(workspace_dir: &Path, trusted_root: &Path) -> GitInfo {
-    let Some(git_dir) = resolve_git_dir(workspace_dir, trusted_root) else {
+    let Ok(root) = crate::filesystem::TrustedRoot::new(trusted_root) else {
         return GitInfo::default();
     };
-    let common_dir = read_bounded(&git_dir.join("commondir"), trusted_root)
+    let Some(git_dir) = resolve_git_dir(workspace_dir, trusted_root, &root) else {
+        return GitInfo::default();
+    };
+    let common_dir = root
+        .read_to_string_limited(&git_dir.join("commondir"), GIT_POINTER_LIMIT)
+        .ok()
         .and_then(|p| resolve_existing_under(trusted_root, &git_dir.join(p.trim())))
+        .filter(|p| p.is_dir())
         .unwrap_or_else(|| git_dir.clone());
-    let head = read_bounded(&git_dir.join("HEAD"), trusted_root).unwrap_or_default();
+    let head = root
+        .read_to_string_limited(&git_dir.join("HEAD"), GIT_HEAD_LIMIT)
+        .unwrap_or_default();
     let head = head.trim();
     let (commit, branch) = match head.strip_prefix("ref: ") {
         Some(refname) if refname.starts_with("refs/") && !refname.split('/').any(|c| c == "..") => {
             (
-                resolve_ref(&common_dir, refname, trusted_root),
+                resolve_ref(&common_dir, refname, &root),
                 refname.strip_prefix("refs/heads/").map(str::to_string),
             )
         }
@@ -322,42 +333,75 @@ pub(super) fn read_git_info(workspace_dir: &Path, trusted_root: &Path) -> GitInf
         None => (is_object_id(head).then(|| head.to_string()), None),
     };
     GitInfo {
-        url: origin_url(&common_dir, trusted_root),
+        url: origin_url(&common_dir, &root),
         commit,
         branch,
     }
 }
 
-fn resolve_git_dir(workspace_dir: &Path, trusted_root: &Path) -> Option<PathBuf> {
+fn resolve_git_dir(
+    workspace_dir: &Path,
+    trusted_root: &Path,
+    root: &crate::filesystem::TrustedRoot,
+) -> Option<PathBuf> {
     let dot_git = workspace_dir.join(".git");
     if dot_git.is_dir() {
-        return resolve_existing_under(trusted_root, &dot_git);
+        return resolve_existing_under(trusted_root, &dot_git).filter(|p| p.is_dir());
     }
-    let gitdir = read_bounded(&dot_git, trusted_root)?;
+    let gitdir = root
+        .read_to_string_limited(&dot_git, GIT_POINTER_LIMIT)
+        .ok()?;
     resolve_existing_under(
         trusted_root,
         &workspace_dir.join(gitdir.trim().strip_prefix("gitdir:")?.trim()),
     )
+    .filter(|p| p.is_dir())
 }
 
-fn resolve_ref(common_dir: &Path, refname: &str, trusted_root: &Path) -> Option<String> {
-    if let Some(sha) = read_bounded(&common_dir.join(refname), trusted_root) {
+fn resolve_ref(
+    common_dir: &Path,
+    refname: &str,
+    root: &crate::filesystem::TrustedRoot,
+) -> Option<String> {
+    if let Ok(sha) = root.read_to_string_limited(&common_dir.join(refname), GIT_HEAD_LIMIT) {
         let sha = sha.trim();
         if is_object_id(sha) {
             return Some(sha.to_string());
         }
     }
-    let packed = BufReader::new(open_bounded(&common_dir.join("packed-refs"), trusted_root)?);
+    let packed = BufReader::new(
+        root.open_read_bounded(&common_dir.join("packed-refs"), GIT_PACKED_REFS_LIMIT)
+            .ok()?,
+    );
     packed.lines().map_while(Result::ok).find_map(|line| {
         let (sha, name) = line.split_once(' ')?;
         (name == refname && is_object_id(sha)).then(|| sha.to_string())
     })
 }
 
-fn origin_url(common_dir: &Path, trusted_root: &Path) -> Option<String> {
-    let config = read_bounded(&common_dir.join("config"), trusted_root)?;
+fn origin_url(common_dir: &Path, root: &crate::filesystem::TrustedRoot) -> Option<String> {
+    let mut reader = BufReader::new(
+        root.open_read_bounded(&common_dir.join("config"), GIT_CONFIG_LIMIT + 1)
+            .ok()?,
+    );
     let mut in_origin = false;
-    for line in config.lines().map(str::trim) {
+    let mut bytes_read = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        // Stop before parsing a line that crossed the byte cap so a truncated URL is never used.
+        if bytes_read > GIT_CONFIG_LIMIT {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let line = line.trim();
         if line.starts_with('[') {
             in_origin = line == r#"[remote "origin"]"#;
         } else if let Some((key, value)) = line.split_once('=').filter(|_| in_origin)
@@ -372,24 +416,6 @@ fn origin_url(common_dir: &Path, trusted_root: &Path) -> Option<String> {
 /// SHA-1 or SHA-256 object name.
 fn is_object_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Regular files only: the path comes from the BES client, and opening a
-/// FIFO would block the stream.
-fn open_bounded(path: &Path, trusted_root: &Path) -> Option<std::io::Take<std::fs::File>> {
-    Some(
-        crate::filesystem::open_read_beneath(trusted_root, path)
-            .ok()?
-            .take(GIT_FILE_LIMIT),
-    )
-}
-
-fn read_bounded(path: &Path, trusted_root: &Path) -> Option<String> {
-    let mut content = String::new();
-    open_bounded(path, trusted_root)?
-        .read_to_string(&mut content)
-        .ok()?;
-    Some(content)
 }
 
 fn strip_starlark_comments(input: &str) -> Cow<'_, str> {
@@ -433,7 +459,10 @@ fn strip_starlark_comments(input: &str) -> Cow<'_, str> {
 /// every real-world MODULE.bazel I've seen; degenerate inputs fall
 /// through to the basename in `detect_workspace_name`.
 pub(super) fn read_starlark_name(path: &Path, func: &str, trusted_root: &Path) -> Option<String> {
-    let raw = read_bounded(path, trusted_root)?;
+    let raw = crate::filesystem::TrustedRoot::new(trusted_root)
+        .ok()?
+        .read_prefix_to_string_bounded(path, MODULE_BAZEL_LIMIT)
+        .ok()?;
     let content = strip_starlark_comments(&raw);
     let needle = format!("{func}(");
     let start = content.find(&needle)?;

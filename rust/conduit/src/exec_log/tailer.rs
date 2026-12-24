@@ -676,4 +676,27 @@ mod tests {
         );
         assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fifo_fails_fast_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("exec.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut handle = spawn_with_defaults(fifo);
+        let got = tokio::time::timeout(Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("tailer must not block opening a FIFO");
+        assert!(got.is_none());
+        tokio::time::timeout(Duration::from_secs(2), handle.wait())
+            .await
+            .expect("tailer worker must exit promptly")
+            .unwrap();
+        assert!(handle.take_error().is_some());
+    }
 }

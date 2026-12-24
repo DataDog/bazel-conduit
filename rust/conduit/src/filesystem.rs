@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
@@ -34,7 +34,9 @@ impl TrustedRoot {
         {
             let mut options = OpenOptions::new();
             options.read(true);
-            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            options.custom_flags(
+                libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            );
             let directory = options.open(&path)?;
             if !directory.metadata()?.is_dir() {
                 return Err(io::Error::new(
@@ -151,6 +153,52 @@ impl TrustedRoot {
         }
     }
 
+    pub(crate) fn open_read_bounded(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+    ) -> io::Result<io::Take<File>> {
+        Ok(self.open_read(path)?.take(max_bytes))
+    }
+
+    pub(crate) fn read_to_string_limited(&self, path: &Path, max_bytes: u64) -> io::Result<String> {
+        let mut buf = Vec::new();
+        self.open_read_bounded(path, max_bytes.saturating_add(1))?
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file exceeds byte limit",
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    pub(crate) fn read_prefix_to_string_bounded(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+    ) -> io::Result<String> {
+        let mut buf = Vec::new();
+        self.open_read_bounded(path, max_bytes)?
+            .read_to_end(&mut buf)?;
+        match String::from_utf8(buf) {
+            Ok(s) => Ok(s),
+            Err(err) => {
+                let utf8_err = err.utf8_error();
+                let mut bytes = err.into_bytes();
+                // A bounded prefix read may split a trailing multi-byte UTF-8 sequence.
+                if bytes.len() as u64 == max_bytes && utf8_err.error_len().is_none() {
+                    bytes.truncate(utf8_err.valid_up_to());
+                    String::from_utf8(bytes)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                } else {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, utf8_err))
+                }
+            }
+        }
+    }
+
     #[cfg(any(not(unix), test))]
     fn open_read_canonical(&self, components: &[&OsStr]) -> io::Result<File> {
         let mut candidate = self.path.clone();
@@ -229,14 +277,9 @@ fn final_path_for_handle(file: &File) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn open_read_beneath(root: &Path, path: &Path) -> io::Result<File> {
-    TrustedRoot::new(root)?.open_read(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     #[test]
     fn new_rejects_regular_file() {
@@ -338,7 +381,12 @@ mod tests {
         let link = root.path().join("metadata");
         std::os::unix::fs::symlink(outside.path(), &link).unwrap();
 
-        assert!(open_read_beneath(root.path(), &link).is_err());
+        assert!(
+            TrustedRoot::new(root.path())
+                .unwrap()
+                .open_read(&link)
+                .is_err()
+        );
     }
 
     #[test]
@@ -373,6 +421,115 @@ mod tests {
         assert!(
             matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
             "expected ELOOP/ENOTDIR from openat(O_NOFOLLOW), got {err:?}",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_rejects_fifo_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(trusted.open_read(Path::new("pipe")).map(|_| ()));
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("opening a FIFO must fail fast without blocking")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_rejects_unix_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let sock_path = root.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        let err = trusted.open_read(Path::new("sock")).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_rejects_device_node() {
+        let trusted = TrustedRoot::new(Path::new("/dev")).unwrap();
+        let err = trusted.open_read(Path::new("null")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_to_string_limited_enforces_strict_cap() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("exact.txt"), "abcd").unwrap();
+        std::fs::write(root.path().join("over.txt"), "abcde").unwrap();
+        std::fs::write(root.path().join("utf8_over.txt"), "ab€").unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        assert_eq!(
+            trusted
+                .read_to_string_limited(Path::new("exact.txt"), 4)
+                .unwrap(),
+            "abcd"
+        );
+        assert_eq!(
+            trusted
+                .read_to_string_limited(Path::new("over.txt"), 4)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            trusted
+                .read_to_string_limited(Path::new("utf8_over.txt"), 3)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn read_prefix_to_string_bounded_trims_incomplete_trailing_utf8() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("multi.txt"), "ab€cd").unwrap();
+        std::fs::write(root.path().join("bad.txt"), b"ab\xffcd").unwrap();
+        std::fs::write(root.path().join("short_bad.txt"), [b'a', 0xe2, 0x82]).unwrap();
+
+        let trusted = TrustedRoot::new(root.path()).unwrap();
+        assert_eq!(
+            trusted
+                .read_prefix_to_string_bounded(Path::new("multi.txt"), 4)
+                .unwrap(),
+            "ab"
+        );
+        assert_eq!(
+            trusted
+                .read_prefix_to_string_bounded(Path::new("multi.txt"), 5)
+                .unwrap(),
+            "ab€"
+        );
+        assert_eq!(
+            trusted
+                .read_prefix_to_string_bounded(Path::new("bad.txt"), 16)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            trusted
+                .read_prefix_to_string_bounded(Path::new("short_bad.txt"), 16)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
     }
 }
