@@ -55,10 +55,8 @@ pub fn replay<R: Read>(reader: R, router: &mut EventRouter) -> anyhow::Result<us
     Ok(count)
 }
 
-/// Async equivalent of [`replay`]: reads and decodes BEP events on a blocking
-/// thread while pacing against `exporter` so replay yields to the async
-/// exporter instead of overflowing its queue.
-pub async fn replay_async<R: Read + Send + 'static>(
+#[cfg(test)]
+async fn replay_async<R: Read + Send + 'static>(
     reader: R,
     router: &mut EventRouter,
     exporter: Option<&Exporter>,
@@ -121,6 +119,7 @@ fn read_events<R: Read>(reader: R, tx: &mpsc::Sender<anyhow::Result<BuildEvent>>
     }
 }
 
+#[cfg(test)]
 async fn replay_async_with_timeout<R: Read + Send + 'static>(
     reader: R,
     router: &mut EventRouter,

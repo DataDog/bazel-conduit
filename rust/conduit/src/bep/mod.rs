@@ -6,5 +6,5 @@
 mod replay;
 mod router;
 
-pub use replay::{replay, replay_async, replay_file};
+pub use replay::{replay, replay_file};
 pub use router::EventRouter;
