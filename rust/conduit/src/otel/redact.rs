@@ -228,6 +228,7 @@ impl Redactor {
     fn continues_cookie_header(&self, raw: &str) -> bool {
         let (_, _, hdr_inner, hdr_close_q) = strip_curl_header_flag(raw);
         hdr_close_q.is_none()
+            && !hdr_inner.bytes().any(|b| b.is_ascii_whitespace())
             && (hdr_inner.ends_with(';') || hdr_inner.ends_with(','))
             && matches!(
                 self.sensitive_header_prefix(hdr_inner),
@@ -1047,11 +1048,26 @@ fn starts_with_url_scheme(s: &str) -> bool {
 fn find_url_end(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut in_query_or_frag = false;
+    let mut open_parens = 0usize;
     for (idx, c) in s.char_indices() {
-        if c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>') {
+        if c.is_whitespace() || matches!(c, '\'' | '"' | ']' | '}' | '>') {
             return idx;
         }
-        if c == '?' || c == '#' {
+        if c == '(' {
+            open_parens += 1;
+        } else if c == ')' {
+            if open_parens > 0 {
+                open_parens -= 1;
+            } else if bytes.get(idx + 1).is_none_or(|&n| {
+                n.is_ascii_whitespace()
+                    || matches!(
+                        n,
+                        b',' | b'.' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'>' | b'"' | b'\''
+                    )
+            }) {
+                return idx;
+            }
+        } else if c == '?' || c == '#' {
             in_query_or_frag = true;
         } else if !in_query_or_frag && c == ':' && bytes[idx..].starts_with(b"://") {
             // Stop before an embedded `://` in the path so the outer loop handles it in O(N).
@@ -1119,10 +1135,13 @@ fn scrub_url_params(
     changed: &mut bool,
     key_matches: &mut dyn FnMut(&str) -> bool,
 ) {
-    for (idx, pair) in params.split('&').enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
+    let mut rest = params;
+    loop {
+        let (pair, sep, next) = match rest.find(['&', ';']) {
+            Some(i) => (&rest[..i], Some(rest.as_bytes()[i] as char), &rest[i + 1..]),
+            None => (rest, None, ""),
+        };
+        let mut handled = false;
         if let Some((k, _)) = pair.split_once('=')
             && !k.is_empty()
         {
@@ -1133,13 +1152,22 @@ fn scrub_url_params(
                 out.push_str(k);
                 out.push('=');
                 out.push_str(REDACTED);
-                continue;
+                handled = true;
             }
         }
-        if pair.contains("://") {
-            scrub_nested_url_in_pair(pair, out, changed, key_matches);
-        } else {
-            out.push_str(pair);
+        if !handled {
+            if pair.contains("://") {
+                scrub_nested_url_in_pair(pair, out, changed, key_matches);
+            } else {
+                out.push_str(pair);
+            }
+        }
+        match sep {
+            Some(c) => {
+                out.push(c);
+                rest = next;
+            }
+            None => break,
         }
     }
 }
@@ -2650,6 +2678,33 @@ mod tests {
             r.scrub_args(&compact_cookie_argv),
             vec!["Cookie:***", "***", "--verbose"]
         );
+        let complete_cookie_argv: Vec<String> = ["-H", "Cookie: a=b;", "https://example.com/x"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            r.scrub_args(&complete_cookie_argv),
+            vec!["-H", "Cookie: ***", "https://example.com/x"]
+        );
+
+        // Parentheses inside URL query values and ';'-separated query params.
+        for (input, expected) in [
+            (
+                "https://example.com/?token=abc)def",
+                "https://example.com/?token=***",
+            ),
+            (
+                "(https://example.com/?token=abc)",
+                "(https://example.com/?token=***)",
+            ),
+            (
+                "https://example.com/?page=1;token=secret&ok=1",
+                "https://example.com/?page=1;token=***&ok=1",
+            ),
+        ] {
+            assert_eq!(r.scrub_arg(input), expected, "arg: {input}");
+            assert_eq!(strip_url_credentials(input), expected, "strip: {input}");
+        }
 
         // Well-known compact HTTP headers redact without post-colon whitespace,
         // while generic hyphenated image tags and host:port stay untouched.
