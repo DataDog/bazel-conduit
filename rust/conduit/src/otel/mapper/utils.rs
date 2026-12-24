@@ -295,9 +295,73 @@ pub(super) struct GitInfo {
     pub branch: Option<String>,
 }
 
-/// Bounds every `.git` read; `packed-refs` is scanned line by line and runs
-/// to ~10 MiB in datadog-agent.
+/// Combined workspace repository name and `.git` fallback metadata.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct WorkspaceMetadata {
+    pub repo_name: Option<String>,
+    pub git: GitInfo,
+}
+
+/// Output of off-worker workspace canonicalization and `.git` / `MODULE.bazel`
+/// discovery.
+#[derive(Debug, PartialEq)]
+pub(super) struct WorkspaceDiscoveryResult {
+    pub workspace_dir: Option<PathBuf>,
+    pub requested_dir: PathBuf,
+    pub metadata: WorkspaceMetadata,
+}
+
+/// Bounds streaming `packed-refs` reads (runs to ~10 MiB in datadog-agent).
 const GIT_FILE_LIMIT: u64 = 64 << 20;
+/// Bounds single-read workspace metadata files (`HEAD`, `commondir`, loose
+/// refs, `config`, `MODULE.bazel`).
+const SMALL_METADATA_FILE_LIMIT: u64 = 1 << 20;
+
+pub(super) fn discover_workspace_metadata(
+    workspace_dir: &Path,
+    trusted_root: &Path,
+) -> WorkspaceMetadata {
+    let git = read_git_info(workspace_dir, trusted_root);
+    let repo_name = git
+        .url
+        .as_deref()
+        .map(strip_url_credentials)
+        .and_then(|url| repository_name_from_url(&url))
+        .or_else(|| detect_workspace_name(workspace_dir, trusted_root));
+    WorkspaceMetadata { repo_name, git }
+}
+
+/// Canonicalize `requested` against `workspace_root` (or require an existing
+/// absolute directory when no fence is set) and read `.git` / `MODULE.bazel`
+/// fallback metadata. Runs off Tokio worker threads.
+pub(super) fn resolve_and_discover_workspace(
+    requested: PathBuf,
+    workspace_root: Option<&Path>,
+) -> WorkspaceDiscoveryResult {
+    let resolved = match workspace_root {
+        Some(root) => resolve_existing_under(root, &requested),
+        None if requested.is_absolute() => requested.canonicalize().ok().filter(|p| p.is_dir()),
+        None => None,
+    };
+    let metadata = match &resolved {
+        Some(path) => {
+            let root = workspace_root.unwrap_or(path.as_path());
+            discover_workspace_metadata(path, root)
+        }
+        None => WorkspaceMetadata {
+            repo_name: requested
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string),
+            git: GitInfo::default(),
+        },
+    };
+    WorkspaceDiscoveryResult {
+        workspace_dir: resolved,
+        requested_dir: requested,
+        metadata,
+    }
+}
 
 /// Read [`GitInfo`] from `<workspace_dir>/.git` without running git. Handles
 /// linked worktrees, where `.git` is a `gitdir:` file and config and branch
@@ -347,7 +411,11 @@ fn resolve_ref(common_dir: &Path, refname: &str, trusted_root: &Path) -> Option<
             return Some(sha.to_string());
         }
     }
-    let packed = BufReader::new(open_bounded(&common_dir.join("packed-refs"), trusted_root)?);
+    let packed = BufReader::new(open_bounded(
+        &common_dir.join("packed-refs"),
+        trusted_root,
+        GIT_FILE_LIMIT,
+    )?);
     packed.lines().map_while(Result::ok).find_map(|line| {
         let (sha, name) = line.split_once(' ')?;
         (name == refname && is_object_id(sha)).then(|| sha.to_string())
@@ -376,20 +444,28 @@ fn is_object_id(s: &str) -> bool {
 
 /// Regular files only: the path comes from the BES client, and opening a
 /// FIFO would block the stream.
-fn open_bounded(path: &Path, trusted_root: &Path) -> Option<std::io::Take<std::fs::File>> {
+fn open_bounded(
+    path: &Path,
+    trusted_root: &Path,
+    limit: u64,
+) -> Option<std::io::Take<std::fs::File>> {
     Some(
         crate::filesystem::open_read_beneath(trusted_root, path)
             .ok()?
-            .take(GIT_FILE_LIMIT),
+            .take(limit),
     )
 }
 
 fn read_bounded(path: &Path, trusted_root: &Path) -> Option<String> {
-    let mut content = String::new();
-    open_bounded(path, trusted_root)?
-        .read_to_string(&mut content)
+    let mut bytes = Vec::new();
+    open_bounded(path, trusted_root, SMALL_METADATA_FILE_LIMIT)?
+        .read_to_end(&mut bytes)
         .ok()?;
-    Some(content)
+    // Lossy fallback keeps metadata intact if the byte cap slices a multi-byte UTF-8 char.
+    Some(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
 }
 
 fn strip_starlark_comments(input: &str) -> Cow<'_, str> {
@@ -488,7 +564,7 @@ pub(super) fn wall_clock_now_nanos() -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_starlark_name;
+    use super::{SMALL_METADATA_FILE_LIMIT, read_bounded, read_starlark_name};
 
     #[test]
     fn read_starlark_name_ignores_comments() {
@@ -535,5 +611,27 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn read_bounded_handles_truncation_mid_utf8_char() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MODULE.bazel");
+        let header = "module(name = \"utf8_repo\")\n# ";
+        let limit = SMALL_METADATA_FILE_LIMIT as usize;
+        let mut bytes = Vec::with_capacity(limit + 16);
+        bytes.extend_from_slice(header.as_bytes());
+        // Position a 4-byte UTF-8 character so the 1 MiB byte cap splits it in half.
+        bytes.resize(limit - 2, b'a');
+        bytes.extend_from_slice("🦀".as_bytes());
+        bytes.extend_from_slice(b"\n");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let text = read_bounded(&path, dir.path()).expect("mid-UTF-8 truncation must not fail");
+        assert!(text.ends_with('\u{FFFD}'));
+        assert_eq!(
+            read_starlark_name(&path, "module", dir.path()).as_deref(),
+            Some("utf8_repo")
+        );
     }
 }

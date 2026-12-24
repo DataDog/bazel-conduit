@@ -60,10 +60,12 @@ mod utils;
 use self::action_attrs::{action_status, build_action_attrs, build_action_span_name};
 use self::test_attrs::{build_test_attrs, build_test_span_name, test_status};
 use self::utils::{
-    COMMAND_LINE_CAP_BYTES, ROOT_SPAN_NAME_CAP_BYTES, detect_workspace_name, nanos_to_system_time,
-    read_git_info, repository_name_from_url, resolve_existing_under, resolve_under,
+    COMMAND_LINE_CAP_BYTES, ROOT_SPAN_NAME_CAP_BYTES, WorkspaceDiscoveryResult, WorkspaceMetadata,
+    nanos_to_system_time, repository_name_from_url, resolve_and_discover_workspace, resolve_under,
     spawn_time_range, strip_ansi, strip_url_credentials, wall_clock_now_nanos,
 };
+#[cfg(test)]
+use self::utils::{detect_workspace_name, discover_workspace_metadata, read_git_info};
 
 pub use self::progress::LogMode;
 pub(crate) use self::targets::is_failure_abort;
@@ -363,6 +365,28 @@ pub struct OtelMapper {
     /// clients. Unset, each trace's own workspace directory is its boundary.
     workspace_root: Option<PathBuf>,
 
+    /// Pending workspace canonicalization and `.git` / `MODULE.bazel`
+    /// discovery running on a detached OS thread so stuck filesystems neither
+    /// block Tokio workers nor hang `Runtime::drop`, and dropping the receiver
+    /// prevents late tracer writes.
+    workspace_metadata_pending: Option<WorkspaceMetadataPending>,
+    /// Raw compact exec-log path received while workspace canonicalization is
+    /// still in flight; resolved and started once discovery finishes or times out.
+    pending_exec_log: Option<PathBuf>,
+
+    #[cfg(test)]
+    workspace_metadata_thread: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    #[cfg(test)]
+    workspace_metadata_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    workspace_metadata_after_send: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    workspace_metadata_thread_limit: usize,
+    #[cfg(test)]
+    workspace_metadata_active_threads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    workspace_metadata_buffer_cap: usize,
+
     /// Action spans, keyed by (target_label, mnemonic, primary_output). Only
     /// populated while compact exec-log streaming is active, holding live
     /// spans open until `finish()` so arriving `SpawnExec` entries can
@@ -477,6 +501,22 @@ impl OtelMapper {
             workspace_directory: None,
             working_directory: None,
             workspace_root: None,
+            workspace_metadata_pending: None,
+            pending_exec_log: None,
+            #[cfg(test)]
+            workspace_metadata_thread: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            workspace_metadata_hook: None,
+            #[cfg(test)]
+            workspace_metadata_after_send: None,
+            #[cfg(test)]
+            workspace_metadata_thread_limit: MAX_CONCURRENT_WORKSPACE_METADATA_THREADS,
+            #[cfg(test)]
+            workspace_metadata_active_threads: std::sync::Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            ),
+            #[cfg(test)]
+            workspace_metadata_buffer_cap: PENDING_METADATA_BUFFER_CAP,
             trace_policy: crate::state::TracePolicy::new(
                 crate::state::TraceProfile::Full,
                 crate::state::DEFAULT_TRACE_MIN_DURATION_MS,
@@ -735,22 +775,173 @@ impl OtelMapper {
         }
     }
 
-    /// Defaults from the workspace's `.git`; BuildMetadata, which Bazel posts
-    /// after BuildStarted, overrides them.
-    fn set_git_fallback(&self, workspace_dir: &std::path::Path) {
-        let git = read_git_info(
-            workspace_dir,
-            self.workspace_root.as_deref().unwrap_or(workspace_dir),
-        );
-        if let Some(url) = git.url {
-            self.set_repository_url(&url);
+    fn start_workspace_metadata_discovery(&mut self, requested: PathBuf) {
+        self.clear_workspace_metadata_pending();
+        let workspace_root = self.workspace_root.clone();
+        #[cfg(test)]
+        let thread_slot = self.workspace_metadata_thread.clone();
+        #[cfg(test)]
+        let hook = self.workspace_metadata_hook.clone();
+        #[cfg(test)]
+        let after_send = self.workspace_metadata_after_send.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            #[cfg(test)]
+            let permit = WorkspaceMetadataThreadPermit::try_acquire(
+                self.workspace_metadata_active_threads.clone(),
+                self.workspace_metadata_thread_limit,
+            );
+            #[cfg(not(test))]
+            let permit = WorkspaceMetadataThreadPermit::try_acquire(
+                MAX_CONCURRENT_WORKSPACE_METADATA_THREADS,
+            );
+            let Some(permit) = permit else {
+                #[cfg(test)]
+                let limit = self.workspace_metadata_thread_limit;
+                #[cfg(not(test))]
+                let limit = MAX_CONCURRENT_WORKSPACE_METADATA_THREADS;
+                warn!(
+                    max = limit,
+                    "Too many concurrent workspace metadata threads; skipping .git fallback"
+                );
+                let fallback = requested
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                self.abandon_workspace_metadata(fallback);
+                return;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let requested_fallback = requested.clone();
+            let spawned = std::thread::Builder::new()
+                .name("conduit-workspace-meta".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    #[cfg(test)]
+                    {
+                        *thread_slot.lock().unwrap() = Some(std::thread::current().id());
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
+                    let result =
+                        resolve_and_discover_workspace(requested, workspace_root.as_deref());
+                    let _ = tx.send(result);
+                    #[cfg(test)]
+                    if let Some(after_send) = after_send {
+                        after_send();
+                    }
+                });
+            match spawned {
+                Ok(_) => {
+                    #[cfg(test)]
+                    let cap = self.workspace_metadata_buffer_cap;
+                    #[cfg(not(test))]
+                    let cap = PENDING_METADATA_BUFFER_CAP;
+                    let fallback_repo_name = requested_fallback
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    self.tracer.hold_telemetry(cap);
+                    self.workspace_metadata_pending = Some(WorkspaceMetadataPending {
+                        rx,
+                        deadline: std::time::Instant::now()
+                            + finalization::WORKSPACE_METADATA_WAIT_TIMEOUT,
+                        fallback_repo_name,
+                    });
+                }
+                Err(err) => {
+                    warn!(
+                        error = %safe(&err.to_string()),
+                        "Failed to spawn workspace metadata thread; skipping .git fallback"
+                    );
+                    let fallback = requested_fallback
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    self.abandon_workspace_metadata(fallback);
+                }
+            }
+            return;
         }
-        if let Some(sha) = git.commit {
-            self.set_vcs_attrs([VCS_REF_HEAD_REVISION, GIT_COMMIT_SHA], sha);
+        #[cfg(test)]
+        {
+            *self.workspace_metadata_thread.lock().unwrap() = Some(std::thread::current().id());
+            if let Some(hook) = &self.workspace_metadata_hook {
+                hook();
+            }
         }
-        if let Some(branch) = git.branch {
-            self.set_vcs_attrs([VCS_REF_HEAD_NAME, GIT_BRANCH], branch);
+        let result = resolve_and_discover_workspace(requested, workspace_root.as_deref());
+        self.apply_workspace_discovery(result);
+    }
+
+    fn apply_workspace_discovery(&mut self, result: WorkspaceDiscoveryResult) {
+        if let Some(path) = result.workspace_dir {
+            self.workspace_directory = Some(path);
+        } else {
+            let root = self
+                .workspace_root
+                .as_deref()
+                .unwrap_or(std::path::Path::new(""));
+            warn!(
+                workspace = %safe(&result.requested_dir.display().to_string()),
+                root = %safe(&root.display().to_string()),
+                "Ignoring workspace that is missing or outside --workspace-root"
+            );
         }
+        apply_workspace_metadata(&self.tracer, result.metadata);
+        self.tracer.release_held_telemetry();
+        if let Some(path) = self.pending_exec_log.take() {
+            self.start_exec_log_from_path(path);
+        }
+    }
+
+    /// Non-blocking poll of in-flight workspace metadata discovery; applies
+    /// defaults, releases buffered telemetry, and starts any deferred exec-log
+    /// tailer once ready or past deadline.
+    pub(crate) fn poll_workspace_metadata(&mut self) {
+        let Some(pending) = self.workspace_metadata_pending.as_mut() else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(result) => {
+                self.workspace_metadata_pending = None;
+                self.apply_workspace_discovery(result);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.abandon_workspace_metadata(None);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                if std::time::Instant::now() >= pending.deadline {
+                    warn!("Timed out waiting for workspace metadata discovery");
+                    self.abandon_workspace_metadata(None);
+                }
+            }
+        }
+    }
+
+    fn abandon_workspace_metadata(&mut self, fallback_repo_name: Option<String>) {
+        let taken = self.workspace_metadata_pending.take();
+        let fallback = fallback_repo_name.or_else(|| taken.and_then(|p| p.fallback_repo_name));
+        if let Some(name) = fallback {
+            self.tracer
+                .set_shared_attribute_default(KeyValue::new(VCS_REPOSITORY_NAME, name));
+        }
+        self.tracer.release_held_telemetry();
+        // Do not run synchronous filesystem checks on the Tokio worker after a
+        // workspace discovery timeout or hang; cancel deferred streaming instead.
+        if let Some(path) = self.pending_exec_log.take() {
+            warn!(
+                path = %safe(&path.display().to_string()),
+                "Skipping compact exec log tailer because workspace discovery did not complete"
+            );
+            self.cancel_pending_compact_streaming();
+        }
+    }
+
+    fn clear_workspace_metadata_pending(&mut self) {
+        self.pending_exec_log = None;
+        self.workspace_metadata_pending = None;
+        self.tracer.release_held_telemetry();
     }
 
     fn set_repository_url(&self, url: &str) {
@@ -814,6 +1005,7 @@ impl OtelMapper {
 
     /// Reset all mapper state for a new build invocation.
     pub fn reset(&mut self) {
+        self.clear_workspace_metadata_pending();
         if let Some(cx) = self.root_context.take() {
             cx.span().end();
         }
@@ -853,6 +1045,10 @@ impl OtelMapper {
         self.pending_spawns.clear();
         self.pending_spawn_aliases.clear();
         self.compact_spawns_received = 0;
+        #[cfg(test)]
+        {
+            *self.workspace_metadata_thread.lock().unwrap() = None;
+        }
         self.workspace_directory = None;
         self.working_directory = None;
         self.action_budget.clear();
@@ -899,6 +1095,12 @@ impl OtelMapper {
         finalization::drain_and_stop_tailer(self)
     }
 
+    /// Await any in-flight `.git` / `MODULE.bazel` metadata read and release
+    /// buffered spans. No-op when none is pending.
+    pub async fn wait_workspace_metadata(&mut self) {
+        finalization::wait_workspace_metadata_async(self, None).await;
+    }
+
     /// Asynchronously shut down and drain the compact-log tailer channel with
     /// the same bounded budget as [`Self::drain_and_stop_tailer`], yielding
     /// to Tokio instead of blocking an async worker thread.
@@ -907,6 +1109,7 @@ impl OtelMapper {
     /// no active tailer and skips the synchronous fallback.
     pub async fn drain_exec_log(&mut self) -> Option<Result<(), String>> {
         let _finalizing = self.tracer.enter_finalization();
+        finalization::wait_workspace_metadata_async(self, None).await;
         finalization::drain_and_stop_tailer_async(self, None).await
     }
 
@@ -915,6 +1118,7 @@ impl OtelMapper {
         stop: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Option<Result<(), String>> {
         let _finalizing = self.tracer.enter_finalization();
+        finalization::wait_workspace_metadata_async(self, Some(&mut *stop)).await;
         finalization::drain_and_stop_tailer_async(self, Some(stop)).await
     }
 
@@ -946,6 +1150,7 @@ impl OtelMapper {
     /// End all remaining spans (call after last BEP event).
     pub fn finish(&mut self) {
         let _finalizing = self.tracer.enter_finalization();
+        finalization::wait_workspace_metadata_sync(self);
         let effective_end = self
             .root_span_end_from_wall_nanos
             .or(self.finish_time_nanos);
@@ -1076,6 +1281,112 @@ impl OtelMapper {
                 "Root span ended (exit_code={:?})",
                 self.exit_code
             );
+        }
+    }
+}
+
+/// Upper bound on telemetry items (spans and logs) held while waiting for
+/// background workspace metadata discovery so a hung filesystem cannot grow
+/// memory without bound.
+const PENDING_METADATA_BUFFER_CAP: usize = 4_096;
+
+/// Cap concurrent detached `.git` / `MODULE.bazel` reader threads so a hung
+/// filesystem across many invocations cannot exhaust OS thread limits.
+const MAX_CONCURRENT_WORKSPACE_METADATA_THREADS: usize = 8;
+#[cfg(not(test))]
+static ACTIVE_WORKSPACE_METADATA_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(test))]
+struct WorkspaceMetadataThreadPermit;
+
+#[cfg(not(test))]
+impl WorkspaceMetadataThreadPermit {
+    fn try_acquire(limit: usize) -> Option<Self> {
+        ACTIVE_WORKSPACE_METADATA_THREADS
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| (cur < limit).then_some(cur + 1),
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for WorkspaceMetadataThreadPermit {
+    fn drop(&mut self) {
+        ACTIVE_WORKSPACE_METADATA_THREADS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+struct WorkspaceMetadataThreadPermit {
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl WorkspaceMetadataThreadPermit {
+    fn try_acquire(
+        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> Option<Self> {
+        counter
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| (cur < limit).then_some(cur + 1),
+            )
+            .ok()
+            .map(|_| Self { counter })
+    }
+}
+
+#[cfg(test)]
+impl Drop for WorkspaceMetadataThreadPermit {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct WorkspaceMetadataPending {
+    rx: tokio::sync::oneshot::Receiver<WorkspaceDiscoveryResult>,
+    deadline: std::time::Instant,
+    fallback_repo_name: Option<String>,
+}
+
+impl Drop for OtelMapper {
+    fn drop(&mut self) {
+        self.clear_workspace_metadata_pending();
+    }
+}
+
+fn apply_workspace_metadata(tracer: &Tracer, metadata: WorkspaceMetadata) {
+    if let Some(name) = metadata.repo_name {
+        tracer.set_shared_attribute_default(KeyValue::new(VCS_REPOSITORY_NAME, name));
+    }
+    if let Some(url) = metadata.git.url {
+        let url = strip_url_credentials(&url);
+        if !url.is_empty() {
+            for key in [VCS_REPOSITORY_URL, GIT_REPOSITORY_URL] {
+                tracer.set_shared_attribute_default(KeyValue::new(key, url.clone()));
+            }
+        }
+    }
+    if let Some(sha) = metadata.git.commit
+        && !sha.is_empty()
+    {
+        for key in [VCS_REF_HEAD_REVISION, GIT_COMMIT_SHA] {
+            tracer.set_shared_attribute_default(KeyValue::new(key, sha.clone()));
+        }
+    }
+    if let Some(branch) = metadata.git.branch
+        && !branch.is_empty()
+    {
+        for key in [VCS_REF_HEAD_NAME, GIT_BRANCH] {
+            tracer.set_shared_attribute_default(KeyValue::new(key, branch.clone()));
         }
     }
 }

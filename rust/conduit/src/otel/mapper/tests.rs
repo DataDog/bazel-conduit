@@ -242,6 +242,744 @@ fn git_checkout_identifies_spans_until_build_metadata_overrides() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_metadata_discovery_runs_off_tokio_worker_thread() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let worker_thread = std::thread::current().id();
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    assert!(
+        mapper.workspace_metadata_pending.is_some(),
+        "expected detached workspace metadata discovery under Tokio runtime"
+    );
+    mapper.wait_workspace_metadata().await;
+    assert_ne!(
+        mapper
+            .workspace_metadata_thread
+            .lock()
+            .unwrap()
+            .expect("discovery ran"),
+        worker_thread,
+        "workspace metadata discovery must run off the Tokio worker thread"
+    );
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("bazel-conduit")
+    );
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("main"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_workspace_metadata_does_not_clobber_build_metadata() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/from-git\n");
+    write(&ws_dir.join(".git/refs/heads/from-git"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/from-git.git\n",
+    );
+
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([
+            (
+                "REPO_URL".into(),
+                "https://github.com/DataDog/from-metadata.git".into(),
+            ),
+            ("COMMIT_SHA".into(), SHA_B.into()),
+        ]),
+    });
+
+    // Simulate the blocking discovery task finishing after BuildMetadata arrived.
+    let metadata = discover_workspace_metadata(&ws_dir, ws.path());
+    apply_workspace_metadata(&mapper.tracer, metadata);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("from-metadata")
+    );
+    assert_eq!(
+        attr_value(&root, GIT_REPOSITORY_URL).as_deref(),
+        Some("https://github.com/DataDog/from-metadata.git")
+    );
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_B));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("from-git"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_metadata_completes_via_drain_exec_log_and_finish_fallback() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/feature\n");
+    write(&ws_dir.join(".git/refs/heads/feature"), SHA_A);
+
+    // Path 1: async drain_exec_log().await awaits workspace metadata before finish().
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.drain_exec_log().await;
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("feature"));
+
+    // Path 2: callers skipping drain_exec_log() still get metadata via finish()'s sync fallback.
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("feature"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn early_action_span_receives_git_metadata_when_discovery_finishes_late() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    // End a full-profile action span while discovery is still blocked.
+    mapper.on_action_completed(ActionCompletedEvent {
+        label: Some("//pkg:early".into()),
+        mnemonic: Some("CppCompile".into()),
+        success: true,
+        primary_output: Some("bazel-out/early.o".into()),
+        ..Default::default()
+    });
+    assert!(
+        collector.snapshot().is_empty(),
+        "early action span should be buffered while workspace metadata is pending"
+    );
+
+    // BuildMetadata arrives while discovery is still running; its override must win.
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([("COMMIT_SHA".into(), SHA_B.into())]),
+    });
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    let spans = collector.snapshot();
+    let action = find_span(&spans, |s| s.name.contains("CppCompile")).expect("action span flushed");
+    assert_eq!(
+        attr_value(&action, VCS_REPOSITORY_NAME).as_deref(),
+        Some("bazel-conduit")
+    );
+    assert_eq!(attr_value(&action, GIT_BRANCH).as_deref(), Some("main"));
+    assert_eq!(
+        attr_value(&action, GIT_COMMIT_SHA).as_deref(),
+        Some(SHA_B),
+        "BuildMetadata override must beat late .git discovery"
+    );
+
+    mapper.finish();
+}
+
+#[test]
+fn timed_out_workspace_metadata_neither_blocks_runtime_nor_mutates_tracer() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    let finished_after_send = finished.clone();
+
+    let (sink, collector) = crate::otel::span::Sink::memory();
+    let tracer = crate::otel::span::Tracer::new(sink);
+    let mut mapper = OtelMapper::new(tracer, None).with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+    mapper.workspace_metadata_after_send = Some(Arc::new(move || {
+        let (lock, cvar) = &*finished_after_send;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let scoped_tracer = rt.block_on(async {
+        mapper.on_build_started("11111111-1111-1111-1111-111111111111", "build", None, None);
+        mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+        {
+            let (lock, cvar) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cvar.wait(started).unwrap();
+            }
+        }
+        mapper.on_action_completed(ActionCompletedEvent {
+            label: Some("//pkg:early".into()),
+            mnemonic: Some("CppCompile".into()),
+            success: true,
+            primary_output: Some("bazel-out/early.o".into()),
+            ..Default::default()
+        });
+        mapper.workspace_metadata_pending.as_mut().unwrap().deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(50);
+
+        mapper.wait_workspace_metadata().await;
+        let tracer_clone = mapper.tracer.clone();
+        mapper.finish();
+        tracer_clone
+    });
+
+    // Dropping the Tokio runtime must not block on the still-wedged metadata thread.
+    let drop_start = std::time::Instant::now();
+    drop(rt);
+    assert!(
+        drop_start.elapsed() < std::time::Duration::from_millis(500),
+        "Runtime::drop blocked on stuck metadata thread: {:?}",
+        drop_start.elapsed()
+    );
+
+    // Unblock the detached thread and wait for it to complete; it must not mutate the tracer.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    {
+        let (lock, cvar) = &*finished;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cvar.wait(done).unwrap();
+        }
+    }
+
+    let mut late = scoped_tracer.build_with_context(
+        scoped_tracer.span_builder("after-timeout"),
+        &crate::otel::span::Context::new(),
+    );
+    late.end();
+
+    let spans = collector.snapshot();
+    let early =
+        find_span(&spans, |s| s.name.contains("CppCompile")).expect("buffered span flushed");
+    assert_eq!(attr_value(&early, GIT_COMMIT_SHA), None);
+    assert_eq!(
+        attr_value(&early, VCS_REPOSITORY_NAME).as_deref(),
+        Some("repo-checkout"),
+        "timed-out discovery should retain directory-basename fallback"
+    );
+    let after = find_span(&spans, |s| s.name == "after-timeout").expect("late span");
+    assert_eq!(attr_value(&after, GIT_COMMIT_SHA), None);
+    assert_eq!(attr_value(&after, GIT_BRANCH), None);
+    assert_eq!(
+        attr_value(&after, VCS_REPOSITORY_NAME).as_deref(),
+        Some("repo-checkout"),
+        "late thread completion must not overwrite tracer after timeout"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn early_log_receives_git_metadata_and_build_metadata_override() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (span_sink, _spans) = crate::otel::span::Sink::memory();
+    let (log_sink, logs) = crate::otel::span::Sink::memory_logs();
+    let mut mapper = OtelMapper::new(Tracer::new(span_sink), Some(Logger::new(log_sink)))
+        .with_workspace_root(ws.path().to_path_buf())
+        .with_log_mode(LogMode::All);
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started("11111111-1111-1111-1111-111111111111", "build", None, None);
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    mapper.on_progress(Some("early build log line\n"), None, None);
+    assert!(
+        logs.lock().unwrap().is_empty(),
+        "early log should be buffered while workspace metadata is pending"
+    );
+
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([("COMMIT_SHA".into(), SHA_B.into())]),
+    });
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    let emitted = logs.lock().unwrap().clone();
+    assert_eq!(emitted.len(), 1);
+    let get = |k: &str| {
+        emitted[0]
+            .attributes
+            .iter()
+            .find(|kv| kv.key == k)
+            .map(|kv| kv.value.to_string())
+    };
+    assert_eq!(get(VCS_REPOSITORY_NAME).as_deref(), Some("bazel-conduit"));
+    assert_eq!(get(GIT_BRANCH).as_deref(), Some("main"));
+    assert_eq!(get(GIT_COMMIT_SHA).as_deref(), Some(SHA_B));
+
+    mapper.finish();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_metadata_buffer_cap_keeps_buffered_items_held() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_buffer_cap = 2;
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    for i in 0..3 {
+        mapper.on_action_completed(ActionCompletedEvent {
+            label: Some(format!("//pkg:t{i}")),
+            mnemonic: Some("CppCompile".into()),
+            success: true,
+            primary_output: Some(format!("bazel-out/t{i}.o")),
+            ..Default::default()
+        });
+    }
+
+    // Only the 3rd (overflowing) span should be emitted early; the first 2 stay held.
+    let before = collector.snapshot();
+    assert_eq!(before.len(), 1);
+    assert!(before[0].name.contains("//pkg:t2"));
+    assert_eq!(attr_value(&before[0], GIT_COMMIT_SHA), None);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    let after = collector.snapshot();
+    assert_eq!(after.len(), 3);
+    for label in ["//pkg:t0", "//pkg:t1"] {
+        let span = find_span(&after, |s| s.name.contains(label)).expect("held span flushed");
+        assert_eq!(attr_value(&span, GIT_COMMIT_SHA).as_deref(), Some(SHA_A));
+        assert_eq!(attr_value(&span, GIT_BRANCH).as_deref(), Some("main"));
+    }
+
+    mapper.finish();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_metadata_permit_exhaustion_skips_inline_io_on_tokio_worker() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&ws_dir.join(".git/refs/heads/main"), SHA_A);
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.workspace_metadata_thread_limit = 0;
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    assert!(mapper.workspace_metadata_pending.is_none());
+    assert_eq!(
+        *mapper.workspace_metadata_thread.lock().unwrap(),
+        None,
+        "must not execute .git discovery inline on a Tokio worker when permits are exhausted"
+    );
+
+    assert!(mapper.workspace_directory.is_none());
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA), None);
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("repo-checkout")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_canonicalization_runs_off_tokio_worker_and_defers_exec_log() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    let tokio_thread = std::thread::current().id();
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+
+    // Wait until the detached thread enters the hook (before canonicalization finishes).
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+    assert!(
+        mapper.workspace_directory.is_none(),
+        "workspace canonicalization must not run synchronously on the Tokio worker"
+    );
+    assert_ne!(
+        *mapper.workspace_metadata_thread.lock().unwrap(),
+        Some(tokio_thread),
+        "workspace canonicalization must run off the Tokio worker thread"
+    );
+
+    // Relative exec-log arrives before workspace canonicalization completes.
+    mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    assert!(mapper.pending_exec_log.is_some());
+    assert!(mapper.exec_log_state.is_none());
+
+    // Release the worker and wait for discovery to complete.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    let canonical_ws = ws_dir.canonicalize().unwrap();
+    assert_eq!(mapper.workspace_directory, Some(canonical_ws.clone()));
+    assert!(mapper.pending_exec_log.is_none());
+    let state = mapper
+        .exec_log_state
+        .as_ref()
+        .expect("deferred relative exec-log tailer should start once workspace resolves");
+    assert_eq!(state.path, canonical_ws.join("exec.log"));
+    assert!(mapper.compact_streaming_active);
+
+    mapper.drain_and_stop_tailer();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn action_completing_while_exec_log_deferred_receives_spawn_without_orphan() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let log_path = ws_dir.join("exec.log");
+    crate::exec_log::tailer::write_test_compact_log(&log_path, &[("//pkg:early", "CppCompile")]);
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    assert!(mapper.compact_streaming_active);
+    assert!(mapper.pending_exec_log.is_some());
+    assert!(mapper.exec_log_state.is_none());
+
+    // Action completes while workspace canonicalization is still blocked.
+    mapper.on_action_completed(ActionCompletedEvent {
+        label: Some("//pkg:early".into()),
+        mnemonic: Some("CppCompile".into()),
+        success: true,
+        ..Default::default()
+    });
+    assert_eq!(mapper.action_span_cache.len(), 1);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    assert_eq!(mapper.drain_exec_log().await, Some(Ok(())));
+    assert_eq!(mapper.compact_spawns_received, 1);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let action_spans: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name.starts_with("action CppCompile //pkg:early"))
+        .collect();
+    assert_eq!(
+        action_spans.len(),
+        1,
+        "action must match its spawn in place without synthesising a duplicate orphan span"
+    );
+    let action = action_spans[0];
+    assert_eq!(
+        attr_value(action, BAZEL_ACTION_SPAWN_COUNT).as_deref(),
+        Some("1")
+    );
+    let child_spawns: Vec<_> = spans
+        .iter()
+        .filter(|s| s.parent_span_id == action.span_context.span_id())
+        .collect();
+    assert_eq!(
+        child_spawns.len(),
+        1,
+        "spawn span must be attached under the original action span"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_exec_log_failure_rolls_back_open_actions_cleanly() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    // Exec-log outside trusted root will be rejected once discovery completes.
+    mapper.on_exec_log_detected(outside.path().join("exec.log"));
+    assert!(mapper.compact_streaming_active);
+    mapper.on_action_completed(ActionCompletedEvent {
+        label: Some("//pkg:early".into()),
+        mnemonic: Some("CppCompile".into()),
+        success: true,
+        ..Default::default()
+    });
+    assert_eq!(mapper.action_span_cache.len(), 1);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    assert!(!mapper.compact_streaming_active);
+    assert!(mapper.exec_log_state.is_none());
+    assert!(mapper.action_span_cache.is_empty());
+
+    let spans = collector.snapshot();
+    let action = find_span(&spans, |s| s.name.contains("CppCompile"))
+        .expect("rolled-back action span should be ended");
+    assert_eq!(
+        attr_value(&action, BAZEL_ACTION_SPAWN_COUNT),
+        None,
+        "rolled-back action must not carry BAZEL_ACTION_SPAWN_COUNT"
+    );
+    mapper.finish();
+}
+
 #[test]
 fn build_metadata_maps_repository_identity() {
     let (mut mapper, collector) = mapper_with_collector();
@@ -323,6 +1061,7 @@ async fn on_exec_log_detected_resolves_relative_against_workspace() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(
@@ -342,6 +1081,7 @@ async fn exec_log_expands_the_workspace_token() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("%workspace%/exec.log"));
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(
@@ -360,6 +1100,7 @@ async fn relative_exec_log_resolves_against_the_working_directory() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), sub.to_str(), None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(state.path, sub.canonicalize().unwrap().join("exec.log"));
@@ -374,6 +1115,7 @@ async fn on_exec_log_detected_passes_absolute_path_through() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(absolute.clone());
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(
@@ -432,6 +1174,7 @@ async fn trace_workspace_is_the_trusted_root_without_a_fence() {
     let (mapper, collector) = mapper_with_collector();
     let mut mapper = mapper;
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.wait_workspace_metadata().await;
     assert_eq!(
         mapper.workspace_directory,
         Some(ws_dir.canonicalize().unwrap())
@@ -655,6 +1398,7 @@ async fn on_exec_log_detected_tails_log_under_missing_nested_parents() {
 
     let rel = PathBuf::from("missing_a/missing_b/exec.log");
     mapper.on_exec_log_detected(rel);
+    mapper.wait_workspace_metadata().await;
 
     let expected = ws
         .path()
@@ -731,6 +1475,7 @@ async fn on_exec_log_detected_refuses_symlink_escape_created_after_start() {
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
 
     mapper.on_exec_log_detected(PathBuf::from("missing_a/missing_b/exec.log"));
+    mapper.wait_workspace_metadata().await;
     assert!(mapper.exec_log_state.is_some());
 
     // Replace the missing intermediate directory with a symlink outside root.

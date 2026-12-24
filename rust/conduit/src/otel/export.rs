@@ -13,7 +13,6 @@ use super::span::{
 use crate::logging::safe;
 use otlp_proto::opentelemetry::proto as otlp;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,6 +36,9 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 // 3 s gRPC drain + 10 s exporter flush fits inside the 15 s Kubernetes grace period.
 const SHUTDOWN_MAX_DURATION: Duration = Duration::from_secs(10);
+// Exceeds a full 3-attempt OTLP retry cycle (3 * 2 s + 250 ms + 500 ms = 6.75 s)
+// so transient retries do not trip replay stall detection.
+pub(crate) const REPLAY_PACING_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// W3C trace flags: every span conduit emits is sampled.
 const SAMPLED: u32 = 1;
 
@@ -51,6 +53,11 @@ pub enum ExportConfig {
     },
 }
 
+/// Upper bound on in-flight items held in the overflow channel so a
+/// permanently stalled exporter cannot grow memory unboundedly across
+/// invocations while still absorbing bounded burst flushes into a tight queue.
+const MAX_OVERFLOW_ITEMS: usize = 16_384;
+
 /// Whatever was submitted but not exported by shutdown counts as dropped.
 #[derive(Default)]
 struct Stats {
@@ -60,12 +67,14 @@ struct Stats {
     exported_logs: AtomicU64,
     queue_full_drops: AtomicU64,
     queue_full_warned: AtomicBool,
+    overflow_len: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
 pub(crate) struct Queue {
     tx: mpsc::Sender<Item>,
     overflow_tx: mpsc::UnboundedSender<Item>,
+    overflow_cap: usize,
     stats: Arc<Stats>,
 }
 
@@ -108,7 +117,26 @@ impl Queue {
                 }
             }
             Err(mpsc::error::TrySendError::Full(item)) => {
-                let _ = self.overflow_tx.send(item);
+                let acquired = self
+                    .stats
+                    .overflow_len
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < self.overflow_cap).then_some(cur + 1)
+                    })
+                    .is_ok();
+                if acquired {
+                    if self.overflow_tx.send(item).is_err() {
+                        self.stats.overflow_len.fetch_sub(1, Ordering::Release);
+                    }
+                } else {
+                    self.stats.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+                    if !self.stats.queue_full_warned.swap(true, Ordering::Relaxed) {
+                        warn!(
+                            capacity = self.overflow_cap,
+                            "Exporter overflow queue full; dropping telemetry until exporter catches up"
+                        );
+                    }
+                }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -127,6 +155,9 @@ pub struct Exporter {
     queue: Queue,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
+    // Exact `exported_total` observed when replay pacing timed out without progress;
+    // lets `finish_replay` avoid waiting a second full idle budget when still stalled.
+    replay_stalled_at: std::sync::Mutex<Option<u64>>,
 }
 
 impl Exporter {
@@ -142,7 +173,10 @@ impl Exporter {
     ) -> anyhow::Result<Option<Exporter>> {
         let (backend, batch_size) = match config {
             ExportConfig::None => return Ok(None),
-            ExportConfig::Stdout => (Backend::Stdout, DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE),
+            ExportConfig::Stdout => (
+                Backend::Stdout(StdoutWriter::spawn(std::io::stdout())?),
+                DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            ),
             ExportConfig::Otlp {
                 endpoint,
                 max_export_batch_size,
@@ -153,6 +187,26 @@ impl Exporter {
                 (Backend::Otlp(channel), (*max_export_batch_size).max(1))
             }
         };
+        Ok(Some(Self::start_with_backend(
+            backend, batch_size, queue_size,
+        )))
+    }
+
+    fn start_with_backend(backend: Backend, batch_size: usize, queue_size: usize) -> Exporter {
+        Self::start_with_backend_and_overflow_cap(
+            backend,
+            batch_size,
+            queue_size,
+            MAX_OVERFLOW_ITEMS,
+        )
+    }
+
+    fn start_with_backend_and_overflow_cap(
+        backend: Backend,
+        batch_size: usize,
+        queue_size: usize,
+        overflow_cap: usize,
+    ) -> Exporter {
         let (tx, rx) = mpsc::channel(queue_size);
         let (overflow_tx, overflow_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(Stats::default());
@@ -165,15 +219,86 @@ impl Exporter {
             batch_size,
             stats.clone(),
         ));
-        Ok(Some(Exporter {
+        Exporter {
             queue: Queue {
                 tx,
                 overflow_tx,
+                overflow_cap,
                 stats,
             },
             stop,
             task,
-        }))
+            replay_stalled_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_stdout_with_writer<W: std::io::Write + Send + 'static>(
+        writer: W,
+        queue_size: usize,
+    ) -> anyhow::Result<Exporter> {
+        Self::start_stdout_with_writer_and_batch_size(
+            writer,
+            DEFAULT_OTLP_MAX_EXPORT_BATCH_SIZE,
+            queue_size,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_stdout_with_writer_and_batch_size<W: std::io::Write + Send + 'static>(
+        writer: W,
+        batch_size: usize,
+        queue_size: usize,
+    ) -> anyhow::Result<Exporter> {
+        Ok(Self::start_with_backend(
+            Backend::Stdout(StdoutWriter::spawn(writer)?),
+            batch_size.max(1),
+            queue_size,
+        ))
+    }
+
+    /// Total spans and logs successfully exported so far.
+    pub(crate) fn exported_total(&self) -> u64 {
+        let s = &self.queue.stats;
+        s.exported_spans.load(Ordering::Relaxed) + s.exported_logs.load(Ordering::Relaxed)
+    }
+
+    /// Yield until the primary export queue has enough free capacity for
+    /// replay to continue without dropping items. Returns `Err(exported_total)`
+    /// carrying the exact counter observed when `idle_timeout` fired if the
+    /// exporter stalled without making progress.
+    pub(crate) async fn wait_for_replay_capacity(&self, idle_timeout: Duration) -> Result<(), u64> {
+        let low_water = (self.queue.tx.max_capacity() / 2).max(1);
+        if self.queue.tx.capacity() >= low_water {
+            *self.replay_stalled_at.lock().unwrap() = None;
+            return Ok(());
+        }
+        let mut last = self.exported_total();
+        loop {
+            match tokio::time::timeout(idle_timeout, self.queue.tx.reserve_many(low_water)).await {
+                Ok(Ok(_permits)) => {
+                    *self.replay_stalled_at.lock().unwrap() = None;
+                    return Ok(());
+                }
+                Ok(Err(_closed)) => {
+                    let now = self.exported_total();
+                    *self.replay_stalled_at.lock().unwrap() = Some(now);
+                    return Err(now);
+                }
+                Err(_elapsed) => {
+                    let now = self.exported_total();
+                    if now > last {
+                        last = now;
+                        continue;
+                    }
+                    warn!(
+                        "Exporter did not make progress within {idle_timeout:?}; pausing replay pacing until exports resume"
+                    );
+                    *self.replay_stalled_at.lock().unwrap() = Some(now);
+                    return Err(now);
+                }
+            }
+        }
     }
 
     pub fn tracer(&self) -> Tracer {
@@ -193,11 +318,21 @@ impl Exporter {
     }
 
     /// Offline replay has no server termination deadline. Keep draining while
-    /// exports make progress, but still stop if the receiver stalls.
+    /// exports make progress, but still stop if the receiver stalls. If replay
+    /// pacing already exhausted an idle budget with no progress since, do not
+    /// wait a second full idle timeout.
     pub async fn finish_replay(self) -> anyhow::Result<()> {
-        let counts = self
-            .shutdown_with_timeouts(SHUTDOWN_IDLE_TIMEOUT, None)
-            .await;
+        let still_stalled = self
+            .replay_stalled_at
+            .lock()
+            .unwrap()
+            .is_some_and(|stalled| self.exported_total() <= stalled);
+        let idle_timeout = if still_stalled {
+            Duration::ZERO
+        } else {
+            REPLAY_PACING_IDLE_TIMEOUT
+        };
+        let counts = self.shutdown_with_timeouts(idle_timeout, None).await;
         anyhow::ensure!(
             counts.dropped_spans == 0 && counts.dropped_logs == 0,
             "incomplete replay export: dropped_spans={} dropped_logs={}",
@@ -263,8 +398,41 @@ impl Exporter {
     }
 }
 
+/// Dedicated OS writer thread so backpressured stdout neither stalls a Tokio
+/// worker nor hangs `Runtime::drop` on shutdown.
+struct StdoutWriter {
+    tx: mpsc::Sender<(String, oneshot::Sender<bool>)>,
+}
+
+impl StdoutWriter {
+    fn spawn<W: std::io::Write + Send + 'static>(mut writer: W) -> anyhow::Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<(String, oneshot::Sender<bool>)>(1);
+        std::thread::Builder::new()
+            .name("conduit-stdout-export".into())
+            .spawn(move || {
+                while let Some((line, ack)) = rx.blocking_recv() {
+                    let ok = writer
+                        .write_all(line.as_bytes())
+                        .and_then(|_| writer.flush())
+                        .is_ok();
+                    let _ = ack.send(ok);
+                }
+            })?;
+        Ok(Self { tx })
+    }
+
+    async fn write_line(&self, mut line: String) -> bool {
+        line.push('\n');
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.tx.send((line, ack_tx)).await.is_err() {
+            return false;
+        }
+        ack_rx.await.unwrap_or(false)
+    }
+}
+
 enum Backend {
-    Stdout,
+    Stdout(StdoutWriter),
     Otlp(tonic::transport::Channel),
 }
 
@@ -291,6 +459,7 @@ async fn drain_and_flush(
         }
     }
     while let Some(item) = overflow_rx.recv().await {
+        stats.overflow_len.fetch_sub(1, Ordering::Release);
         push_item(item, spans, logs);
         if spans.len() >= batch_size || logs.len() >= batch_size {
             flush(backend, spans, logs, batch_size, stats).await;
@@ -323,7 +492,10 @@ async fn run(
             }
             item = overflow_rx.recv() => {
                 match item {
-                    Some(item) => push_item(item, &mut spans, &mut logs),
+                    Some(item) => {
+                        stats.overflow_len.fetch_sub(1, Ordering::Release);
+                        push_item(item, &mut spans, &mut logs);
+                    }
                     None => break,
                 }
                 if spans.len() < batch_size && logs.len() < batch_size {
@@ -359,7 +531,7 @@ async fn flush(
     stats: &Stats,
 ) {
     let max_bytes = match backend {
-        Backend::Stdout => usize::MAX,
+        Backend::Stdout(_) => usize::MAX,
         Backend::Otlp(_) => MAX_SPAN_BATCH_BYTES,
     };
     while !spans.is_empty() {
@@ -374,8 +546,8 @@ async fn flush(
         }
         let batch: Vec<SpanData> = spans.drain(..n).collect();
         let exported = match backend {
-            Backend::Stdout => {
-                if write_line(&spans_json(&batch)) {
+            Backend::Stdout(writer) => {
+                if writer.write_line(spans_json(&batch)).await {
                     batch.len() as u64
                 } else {
                     0
@@ -397,8 +569,8 @@ async fn flush(
         }
         let batch: Vec<LogData> = logs.drain(..n).collect();
         let exported = match backend {
-            Backend::Stdout => {
-                if write_line(&logs_json(&batch)) {
+            Backend::Stdout(writer) => {
+                if writer.write_line(logs_json(&batch)).await {
                     batch.len() as u64
                 } else {
                     0
@@ -469,14 +641,6 @@ fn log_size(l: &LogData) -> usize {
     const RECORD_OVERHEAD: usize = 128;
     let attrs: usize = l.attributes.iter().map(attr_size).sum();
     l.body.len() + attrs + RECORD_OVERHEAD
-}
-
-fn write_line(line: &str) -> bool {
-    let mut out = std::io::stdout().lock();
-    out.write_all(line.as_bytes())
-        .and_then(|_| out.write_all(b"\n"))
-        .and_then(|_| out.flush())
-        .is_ok()
 }
 
 /// Returns how many spans the receiver accepted.
@@ -1158,6 +1322,7 @@ mod tests {
         let queue = Queue {
             tx,
             overflow_tx,
+            overflow_cap: MAX_OVERFLOW_ITEMS,
             stats: stats.clone(),
         };
         let tracer = Tracer::new(Sink::export(queue));
@@ -1349,5 +1514,281 @@ mod tests {
         // 48 deferred actions + 1 synthetic target + 1 root span, all ended synchronously in finish().
         assert_eq!((counts.exported_spans, counts.dropped_spans), (50, 0));
         assert_eq!(stats.queue_full_drops.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdout_exporter_flushes_spans_and_logs_on_dedicated_thread() {
+        use std::sync::Mutex;
+
+        struct RecordingWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            thread_id: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        }
+
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                *self.thread_id.lock().unwrap() = Some(std::thread::current().id());
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let worker_thread = std::thread::current().id();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_thread = Arc::new(Mutex::new(None));
+        let exporter = Exporter::start_stdout_with_writer(
+            RecordingWriter {
+                buf: buf.clone(),
+                thread_id: writer_thread.clone(),
+            },
+            16,
+        )
+        .unwrap();
+
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("stdout-span"), &Context::new())
+            .end();
+        exporter.logger().emit(LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Info,
+            body: "stdout-log".into(),
+            attributes: Vec::new(),
+        });
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(
+            counts,
+            ExportCounts {
+                exported_spans: 1,
+                dropped_spans: 0,
+                exported_logs: 1,
+                dropped_logs: 0,
+            }
+        );
+        assert_ne!(
+            writer_thread.lock().unwrap().expect("writer ran"),
+            worker_thread,
+            "stdout write must run off the Tokio worker thread"
+        );
+        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected one span line and one log line: {output}"
+        );
+        assert!(lines[0].contains("\"stdout-span\""));
+        assert!(lines[1].contains("\"stdout-log\""));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdout_exporter_counts_broken_pipe_writes_as_dropped() {
+        struct BrokenPipeWriter;
+
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _data: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let exporter = Exporter::start_stdout_with_writer(BrokenPipeWriter, 16).unwrap();
+        let tracer = exporter.tracer();
+        for _ in 0..2 {
+            tracer
+                .build_with_context(tracer.span_builder("s"), &Context::new())
+                .end();
+        }
+        exporter.logger().emit(LogData {
+            timestamp: SystemTime::now(),
+            span_context: Default::default(),
+            severity: Severity::Error,
+            body: "err".into(),
+            attributes: Vec::new(),
+        });
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(
+            counts,
+            ExportCounts {
+                exported_spans: 0,
+                dropped_spans: 2,
+                exported_logs: 0,
+                dropped_logs: 1,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdout_exporter_shutdown_does_not_hang_when_backpressured() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingWriter {
+            entered: Option<oneshot::Sender<()>>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl std::io::Write for BlockingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let exporter = Exporter::start_stdout_with_writer(
+            BlockingWriter {
+                entered: Some(entered_tx),
+                release: release.clone(),
+            },
+            16,
+        )
+        .unwrap();
+
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("blocked"), &Context::new())
+            .end();
+
+        entered_rx.await.expect("writer entered write()");
+        // Prove the single Tokio worker remains responsive while stdout is blocked.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let started = std::time::Instant::now();
+        let counts = exporter
+            .shutdown_with_timeouts(Duration::from_millis(100), Some(Duration::from_millis(200)))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "shutdown hung on backpressured stdout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 1));
+
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_held_telemetry_does_not_drop_into_tight_queue() {
+        let exporter =
+            Exporter::start_stdout_with_writer_and_batch_size(std::io::sink(), 4, 2).unwrap();
+
+        let tracer = exporter.tracer();
+        tracer.hold_telemetry(64);
+        for i in 0..32 {
+            tracer
+                .build_with_context(tracer.span_builder(format!("held-{i}")), &Context::new())
+                .end();
+        }
+        // Release all 32 buffered spans at once into a 2-slot primary queue.
+        tracer.release_held_telemetry();
+
+        let counts = exporter.shutdown().await;
+        assert_eq!(counts.exported_spans, 32);
+        assert_eq!(counts.dropped_spans, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn overflow_queue_cap_bounds_memory_and_accounts_drops_when_stalled() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingWriter {
+            entered: Option<oneshot::Sender<()>>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl std::io::Write for BlockingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let exporter = Exporter::start_with_backend_and_overflow_cap(
+            Backend::Stdout(
+                StdoutWriter::spawn(BlockingWriter {
+                    entered: Some(entered_tx),
+                    release: release.clone(),
+                })
+                .unwrap(),
+            ),
+            1,
+            2,
+            4,
+        );
+
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("blocker"), &Context::new())
+            .end();
+        entered_rx.await.expect("writer entered write()");
+
+        // Release 20 held spans while the exporter task is stalled on the writer:
+        // 2 fit in primary queue, 4 fit in overflow queue, 14 must be dropped.
+        tracer.hold_telemetry(64);
+        for i in 0..20 {
+            tracer
+                .build_with_context(tracer.span_builder(format!("held-{i}")), &Context::new())
+                .end();
+        }
+        tracer.release_held_telemetry();
+
+        assert_eq!(exporter.queue.stats.overflow_len.load(Ordering::Acquire), 4);
+        assert_eq!(
+            exporter
+                .queue
+                .stats
+                .queue_full_drops
+                .load(Ordering::Relaxed),
+            14
+        );
+
+        let counts = exporter
+            .shutdown_with_timeouts(Duration::from_millis(50), Some(Duration::from_millis(100)))
+            .await;
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 21));
+
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }
