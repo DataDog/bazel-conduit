@@ -67,7 +67,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --workspace-root)
-      [[ $# -ge 2 ]] || err "--workspace-root requires a directory argument"
+      [[ $# -ge 2 && -n "$2" ]] || err "--workspace-root requires a directory argument"
       CONDUIT_WORKSPACE_ROOT="$2"
       shift 2
       ;;
@@ -84,8 +84,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "${CONDUIT_WORKSPACE_ROOT}" && ! -d "${CONDUIT_WORKSPACE_ROOT}" ]]; then
-  err "--workspace-root is not a directory: ${CONDUIT_WORKSPACE_ROOT}"
+if [[ -n "${CONDUIT_WORKSPACE_ROOT}" ]]; then
+  [[ -d "${CONDUIT_WORKSPACE_ROOT}" ]] \
+    || err "--workspace-root is not a directory: ${CONDUIT_WORKSPACE_ROOT}"
+  # Resolve relative paths against the caller's cwd before cd'ing into REPO_ROOT.
+  CONDUIT_WORKSPACE_ROOT="$(cd -- "${CONDUIT_WORKSPACE_ROOT}" && pwd)"
 fi
 
 if [[ -n "${CONDUIT_EXEC_LOG}" ]]; then

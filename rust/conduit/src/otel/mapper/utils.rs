@@ -369,14 +369,44 @@ fn resolve_ref(
             return Some(sha.to_string());
         }
     }
-    let packed = BufReader::new(
-        root.open_read_bounded(&common_dir.join("packed-refs"), GIT_PACKED_REFS_LIMIT)
+    resolve_packed_ref(common_dir, refname, root, GIT_PACKED_REFS_LIMIT)
+}
+
+fn resolve_packed_ref(
+    common_dir: &Path,
+    refname: &str,
+    root: &crate::filesystem::TrustedRoot,
+    limit: u64,
+) -> Option<String> {
+    let mut reader = BufReader::new(
+        root.open_read_bounded(&common_dir.join("packed-refs"), limit.saturating_add(1))
             .ok()?,
     );
-    packed.lines().map_while(Result::ok).find_map(|line| {
-        let (sha, name) = line.split_once(' ')?;
-        (name == refname && is_object_id(sha)).then(|| sha.to_string())
-    })
+    let mut bytes_read = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        // Stop before parsing a line that crossed the byte cap so a truncated refname cannot match.
+        if bytes_read > limit {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some((sha, name)) = line.split_once(' ')
+            && name == refname
+            && is_object_id(sha)
+        {
+            return Some(sha.to_string());
+        }
+    }
+    None
 }
 
 fn origin_url(common_dir: &Path, root: &crate::filesystem::TrustedRoot) -> Option<String> {
@@ -399,6 +429,8 @@ fn origin_url(common_dir: &Path, root: &crate::filesystem::TrustedRoot) -> Optio
             break;
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
+            // An undecodable line may be a section header, so leave [remote "origin"].
+            in_origin = false;
             continue;
         };
         let line = line.trim();
@@ -517,7 +549,7 @@ pub(super) fn wall_clock_now_nanos() -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_starlark_name;
+    use super::{read_starlark_name, resolve_packed_ref};
 
     #[test]
     fn read_starlark_name_ignores_comments() {
@@ -564,5 +596,31 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_packed_ref_ignores_line_truncated_at_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "1111111111111111111111111111111111111111";
+        let full_line = format!("{sha} refs/heads/main-feature\n");
+        std::fs::write(dir.path().join("packed-refs"), &full_line).unwrap();
+        let root = crate::filesystem::TrustedRoot::new(dir.path()).unwrap();
+
+        // Cap right after `refs/heads/main` so a truncated read would match the shorter ref.
+        let truncated_cap = (sha.len() + 1 + "refs/heads/main".len()) as u64;
+        assert_eq!(
+            resolve_packed_ref(dir.path(), "refs/heads/main", &root, truncated_cap),
+            None
+        );
+        assert_eq!(
+            resolve_packed_ref(
+                dir.path(),
+                "refs/heads/main-feature",
+                &root,
+                full_line.len() as u64
+            )
+            .as_deref(),
+            Some(sha)
+        );
     }
 }

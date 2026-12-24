@@ -255,6 +255,14 @@ fn metadata_reads_enforce_per_file_byte_limits() {
     write(&git.join("config"), &config_straddling);
     assert_eq!(read_git_info(ws.path(), ws.path()).url, None);
 
+    // An invalid UTF-8 line after [remote "origin"] must not leave origin active for later sections.
+    std::fs::write(
+        git.join("config"),
+        b"[remote \"origin\"]\n[remote \"\xff\"]\n\turl = https://github.com/DataDog/wrong.git\n",
+    )
+    .unwrap();
+    assert_eq!(read_git_info(ws.path(), ws.path()).url, None);
+
     // Oversized gitdir pointer and non-directory gitdir targets are rejected.
     let wt = tempfile::tempdir().unwrap();
     write(
