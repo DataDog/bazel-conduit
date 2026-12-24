@@ -79,37 +79,32 @@ impl OtelMapper {
             self.set_root_attr(KeyValue::new(BAZEL_WORKSPACE_DIR, v.to_string()));
             if !v.is_empty() {
                 let requested = PathBuf::from(v);
-                let resolved = match &self.workspace_root {
-                    Some(root) => super::resolve_existing_under(root, &requested),
-                    None if requested.is_absolute() => {
-                        requested.canonicalize().ok().filter(|p| p.is_dir())
+                let resolved = self.workspace_root.clone().and_then(|root| {
+                    let path =
+                        super::resolve_existing_under(&root, &requested).filter(|p| p.is_dir());
+                    if path.is_none() {
+                        warn!(
+                            workspace = %safe(v),
+                            root = %safe(&root.display().to_string()),
+                            "Ignoring workspace that is missing or outside --workspace-root"
+                        );
                     }
-                    None => None,
-                };
-                if let Some(path) = resolved {
-                    let root = self.workspace_root.clone().unwrap_or_else(|| path.clone());
+                    path.map(|p| (p, root))
+                });
+                if let Some((path, root)) = resolved {
                     if let Some(name) = super::detect_workspace_name(&path, &root) {
                         self.tracer
                             .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
                     }
-                    self.set_git_fallback(&path);
+                    self.set_git_fallback(&path, &root);
                     self.workspace_directory = Some(path);
-                } else {
-                    if let Some(name) = requested.file_name().and_then(|n| n.to_str()) {
-                        self.tracer.set_shared_attribute(KeyValue::new(
-                            VCS_REPOSITORY_NAME,
-                            name.to_string(),
-                        ));
-                    }
-                    let root = self
-                        .workspace_root
-                        .as_deref()
-                        .unwrap_or(std::path::Path::new(""));
-                    warn!(
-                        workspace = %safe(v),
-                        root = %safe(&root.display().to_string()),
-                        "Ignoring workspace that is missing or outside --workspace-root"
-                    );
+                } else if let Some(name) = requested
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                {
+                    self.tracer
+                        .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name.to_string()));
                 }
             }
         }
@@ -160,6 +155,13 @@ impl OtelMapper {
             warn!("on_exec_log_detected called twice; ignoring second");
             return;
         }
+        let Some(root) = self.trusted_root().map(PathBuf::from) else {
+            warn!(
+                path = %safe(&path.display().to_string()),
+                "Compact exec log requires --workspace-root; skipping tailer"
+            );
+            return;
+        };
         let raw = path.to_string_lossy();
         let path = match &self.workspace_directory {
             Some(ws) if raw.contains("%workspace%") => {
@@ -182,13 +184,6 @@ impl OtelMapper {
                 return;
             };
             base.join(path)
-        };
-        let Some(root) = self.trusted_root().map(PathBuf::from) else {
-            warn!(
-                path = %safe(&candidate.display().to_string()),
-                "Compact exec log has no trusted workspace or --workspace-root; skipping tailer"
-            );
-            return;
         };
         let Some(resolved) = super::resolve_under(&root, &candidate) else {
             warn!(

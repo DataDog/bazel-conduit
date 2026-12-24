@@ -155,8 +155,8 @@ pub struct EventRouter {
     exec_log_max_decompressed_bytes: usize,
     /// Tail Bazel's compact exec log when the build writes one (`--exec-log`).
     exec_log: bool,
-    /// Operator fence for paths received from BES clients; unset, each
-    /// trace's own workspace is its boundary.
+    /// Operator fence required for local reads of paths received from BES
+    /// clients; unset, local metadata and exec-log reads are skipped.
     workspace_root: Option<PathBuf>,
     log_mode: LogMode,
     /// Latest wall time seen in BEP payloads; stands in for the BES event
@@ -1108,13 +1108,10 @@ mod tests {
         use crate::otel::attributes::VCS_REPOSITORY_NAME;
         use crate::otel::span::{Sink, Tracer};
 
-        let fence = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(
-            ws.path().join("MODULE.bazel"),
-            "module(name = \"inside\")\n",
-        )
-        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let ws = parent.path().join("my-repo");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"inside\")\n").unwrap();
         let started = BuildEvent {
             id: Some(BuildEventId {
                 id: Some(crate::build_event_stream::build_event_id::Id::Started(
@@ -1124,7 +1121,7 @@ mod tests {
             payload: Some(Payload::Started(BuildStarted {
                 uuid: "u".into(),
                 command: "build".into(),
-                workspace_directory: ws.path().to_str().unwrap().into(),
+                workspace_directory: ws.to_str().unwrap().into(),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1133,7 +1130,7 @@ mod tests {
         let (sink, spans) = Sink::memory();
         let mut router = super::EventRouter::new()
             .with_mapper(OtelMapper::new(Tracer::new(sink), None))
-            .with_workspace_root(Some(fence.path().to_path_buf()))
+            .with_workspace_root(Some(parent.path().to_path_buf()))
             .with_workspace_root(None);
         router.route_build_event(&started, None).unwrap();
         router.finish();
@@ -1149,7 +1146,7 @@ mod tests {
             .find(|kv| kv.key.as_ref() == VCS_REPOSITORY_NAME);
         assert_eq!(
             name.map(|kv| kv.value.to_string()).as_deref(),
-            Some("inside")
+            Some("my-repo")
         );
     }
 

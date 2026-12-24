@@ -359,8 +359,9 @@ pub struct OtelMapper {
     /// relative output paths against it.
     working_directory: Option<PathBuf>,
 
-    /// Operator fence (`--workspace-root`) for all paths supplied by BES
-    /// clients. Unset, each trace's own workspace directory is its boundary.
+    /// Operator fence (`--workspace-root`) required for local reads of paths
+    /// supplied by BES clients. Unset, local metadata and exec-log reads are
+    /// skipped.
     workspace_root: Option<PathBuf>,
 
     /// Action spans, keyed by (target_label, mnemonic, primary_output). Only
@@ -520,9 +521,7 @@ impl OtelMapper {
 
     /// Boundary for reads of client-supplied paths in this trace.
     fn trusted_root(&self) -> Option<&std::path::Path> {
-        self.workspace_root
-            .as_deref()
-            .or(self.workspace_directory.as_deref())
+        self.workspace_root.as_deref()
     }
 
     /// Override the per-message cap used when parsing the execution log.
@@ -737,11 +736,8 @@ impl OtelMapper {
 
     /// Defaults from the workspace's `.git`; BuildMetadata, which Bazel posts
     /// after BuildStarted, overrides them.
-    fn set_git_fallback(&self, workspace_dir: &std::path::Path) {
-        let git = read_git_info(
-            workspace_dir,
-            self.workspace_root.as_deref().unwrap_or(workspace_dir),
-        );
+    fn set_git_fallback(&self, workspace_dir: &std::path::Path, trusted_root: &std::path::Path) {
+        let git = read_git_info(workspace_dir, trusted_root);
         if let Some(url) = git.url {
             self.set_repository_url(&url);
         }
