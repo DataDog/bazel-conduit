@@ -80,7 +80,7 @@ $Actual = (Get-FileHash -Algorithm SHA256 -Path $Archive).Hash.ToLowerInvariant(
 if ($Actual -ne $Expected) { throw "Checksum mismatch for $Archive" }
 gh attestation verify $Archive -R DataDog/bazel-conduit
 if ($LASTEXITCODE -ne 0) { throw "Attestation verification failed" }
-Expand-Archive -Path $Archive -DestinationPath . -Force
+Expand-Archive -Path $Archive -DestinationPath . -Force -ErrorAction Stop
 & ".\conduit-$Version-windows-x86_64\conduit.exe" --version
 ```
 
@@ -93,7 +93,8 @@ gh attestation verify "$ARCHIVE" -R DataDog/bazel-conduit \
   --predicate-type https://github.com/DataDog/bazel-conduit/attestations/release-source/v1
 ```
 
-(`SHA256SUMS` carries both attestations and can be verified the same way.)
+(`SHA256SUMS` carries both attestations and can be verified the same way; in PowerShell,
+pass `$Archive` instead of `"$ARCHIVE"`.)
 
 ### From source
 
