@@ -165,7 +165,7 @@ impl Redactor {
 
     fn scrub_structured_arg(&self, arg: &str) -> Option<String> {
         scrub_header_flag(arg)
-            .or_else(|| self.scrub_header_arg(arg))
+            .or_else(|| self.scrub_header_arg(arg, false))
             .or_else(|| self.scrub_env_flag(arg))
             .or_else(|| self.scrub_jvm_property(arg))
             .or_else(|| self.scrub_sensitive_flag(arg))
@@ -209,8 +209,9 @@ impl Redactor {
             .then_some((prefix, HeaderKind::Sensitive))
     }
 
-    fn scrub_header_arg(&self, arg: &str) -> Option<String> {
+    fn scrub_header_arg(&self, arg: &str, explicit_header: bool) -> Option<String> {
         let (flag_prefix, open_q, inner, close_q) = strip_curl_header_flag(arg);
+        let is_explicit = explicit_header || !flag_prefix.is_empty();
         let (header, kind) = self.sensitive_header_prefix(inner)?;
         let rest = &inner[header.len()..];
         let ws_len = rest.len() - rest.trim_start().len();
@@ -240,9 +241,9 @@ impl Redactor {
                 format!("{prefix}{REDACTED}")
             }
         } else {
-            // Require whitespace after `:` and skip numeric values (e.g. host:port)
-            // so image tags like `my-token-image:latest` and `auth-proxy:8080` stay intact.
-            if ws_len == 0 || val.bytes().all(|b| b.is_ascii_digit()) {
+            // For bare tokens, require whitespace after `:` and skip numeric values
+            // so image tags (`my-token-image:latest`) and `host:port` stay intact.
+            if !is_explicit && (ws_len == 0 || val.bytes().all(|b| b.is_ascii_digit())) {
                 return None;
             }
             format!("{prefix}{REDACTED}")
@@ -276,6 +277,7 @@ impl Redactor {
         }
         match flag {
             PendingFlag::Header => scrub_header_value(val),
+            PendingFlag::HttpHeader => self.scrub_header_arg(val, true),
             PendingFlag::Env => self.scrub_env_value(val),
             PendingFlag::SensitiveValue => {
                 // Avoid eating a flag or Bazel target label after a boolean-shaped flag.
@@ -293,6 +295,11 @@ impl Redactor {
             .any(|p| p.strip_suffix('=') == Some(arg))
         {
             Some(PendingFlag::Header)
+        } else if CURL_HEADER_FLAG_PREFIXES
+            .iter()
+            .any(|p| p.strip_suffix('=') == Some(arg))
+        {
+            Some(PendingFlag::HttpHeader)
         } else if SCRUBBED_FLAG_PREFIXES
             .iter()
             .any(|p| p.strip_suffix('=') == Some(arg))
@@ -586,7 +593,12 @@ impl Redactor {
             }
             if ws_start < i {
                 let ws = &text[ws_start..i];
-                if ws.contains('\n') && !matches!(state, TextState::QuotedTail { .. }) {
+                if ws.contains('\n')
+                    && !matches!(
+                        state,
+                        TextState::QuotedTail { .. } | TextState::AuthHeader { quote: Some(_) }
+                    )
+                {
                     state = TextState::Normal;
                 }
                 out.push_str(ws);
@@ -620,6 +632,7 @@ impl Redactor {
 #[derive(Clone, Copy)]
 enum PendingFlag {
     Header,
+    HttpHeader,
     Env,
     SensitiveValue,
 }
@@ -2326,6 +2339,13 @@ mod tests {
                 "--header=\"Authorization: Bearer ***\"",
             ),
             ("-H=X-Api-Key: k123", "-H=X-Api-Key: ***"),
+            ("--header=X-Api-Key:s3cr3t", "--header=X-Api-Key:***"),
+            ("-H=Cookie:sid=abc", "-H=Cookie:***"),
+            ("--header='X-Api-Key:s3cr3t'", "--header='X-Api-Key:***'"),
+            (
+                "--header=\"PRIVATE-TOKEN: 12345\"",
+                "--header=\"PRIVATE-TOKEN: ***\"",
+            ),
             (
                 "--header=Accept: application/json",
                 "--header=Accept: application/json",
@@ -2336,20 +2356,34 @@ mod tests {
         }
         assert_eq!(
             r.scrub_text(
-                "curl --header=\"Authorization: Bearer s3cr3t\" -H=\"X-Api-Key: k1\" https://x"
+                "curl --header=\"Authorization: Bearer s3cr3t\" -H=\"X-Api-Key: k1\" -H X-Api-Key:s3cr3t https://x"
             ),
-            "curl --header=\"Authorization: Bearer ***\" -H=\"X-Api-Key: ***\" https://x"
+            "curl --header=\"Authorization: Bearer ***\" -H=\"X-Api-Key: ***\" -H X-Api-Key:*** https://x"
         );
-        let split_hdr: Vec<String> = ["curl", "--header=Authorization:", "Bearer", "s3cr3t"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(
-            r.scrub_args(&split_hdr),
-            vec!["curl", "--header=Authorization:", "Bearer", "***"]
-        );
+        for (input, expected) in [
+            (
+                &["curl", "--header=Authorization:", "Bearer", "s3cr3t"][..],
+                &["curl", "--header=Authorization:", "Bearer", "***"][..],
+            ),
+            (
+                &["-H", "X-Api-Key:s3cr3t"][..],
+                &["-H", "X-Api-Key:***"][..],
+            ),
+            (
+                &["--header", "PRIVATE-TOKEN: 12345"][..],
+                &["--header", "PRIVATE-TOKEN: ***"][..],
+            ),
+            (
+                &["-H", "X-Api-Key:", "12345"][..],
+                &["-H", "X-Api-Key:", "***"][..],
+            ),
+        ] {
+            let args: Vec<String> = input.iter().map(|s| (*s).to_string()).collect();
+            let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(r.scrub_args(&args), want, "argv: {input:?}");
+        }
 
-        // QuotedTail persists across newlines until the closing quote.
+        // QuotedTail and quoted AuthHeader persist across newlines until the closing quote.
         assert_eq!(
             r.scrub_text("--password 'first\nsecond' next"),
             "--password '***\n***' next"
@@ -2357,6 +2391,14 @@ mod tests {
         assert_eq!(
             r.scrub_text("--password \"first\nsecond\" next"),
             "--password \"***\n***\" next"
+        );
+        assert_eq!(
+            r.scrub_text("\"Authorization:\nBearer s3cr3t\" next"),
+            "\"Authorization:\nBearer ***\" next"
+        );
+        assert_eq!(
+            r.scrub_text("Authorization:\nINFO: next"),
+            "Authorization:\nINFO: next"
         );
 
         // Pathological repeated `://` completes in linear time without stack overflow.
