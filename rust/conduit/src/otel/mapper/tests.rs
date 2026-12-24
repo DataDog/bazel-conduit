@@ -3391,6 +3391,177 @@ fn build_metrics_omit_peak_heap_without_major_gc() {
     assert_eq!(attr_value(&root, BAZEL_METRICS_PEAK_HEAP_POST_GC), None);
 }
 
+#[test]
+fn build_metrics_extreme_timing_values_do_not_panic_or_wrap() {
+    use crate::build_event_stream::BuildMetrics;
+    use crate::build_event_stream::build_metrics::TimingMetrics;
+    use spawn_proto::duration_proto::google::protobuf::Duration as ProtoDuration;
+
+    let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
+
+    for (wall_time_in_ms, critical_path_time) in [
+        (i64::MAX, Some(dur(i64::MAX, 0))),
+        (i64::MIN, Some(dur(i64::MIN, 0))),
+        (i64::MAX, Some(dur(1, i32::MAX))),
+        (i64::MAX, Some(dur(1, -1))),
+    ] {
+        let (mut mapper, collector) = mapper_with_collector();
+        mapper.on_build_finished(Some(0), Some(5_000_000_000), Some("SUCCESS"));
+        mapper.on_build_metrics(&BuildMetrics {
+            timing_metrics: Some(TimingMetrics {
+                wall_time_in_ms,
+                critical_path_time,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        mapper.finish();
+
+        let spans = collector.snapshot();
+        let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+        assert_eq!(attr_value(&root, BAZEL_METRICS_CRITICAL_PATH_MS), None);
+        assert_eq!(
+            root.end_time,
+            super::nanos_to_system_time(5_000_000_000),
+            "overflowing wall_time_in_ms must not wrap or extend root end"
+        );
+    }
+
+    // Addition overflow when start is near i64::MAX even though wall_time_in_ms fits in nanos.
+    let (sink, collector) = Sink::memory();
+    let mut mapper = OtelMapper::new(Tracer::new(sink), None);
+    mapper.on_build_started("uuid", "build", Some(i64::MAX - 500_000), None);
+    mapper.on_build_finished(Some(0), Some(i64::MAX - 100_000), Some("SUCCESS"));
+    mapper.on_build_metrics(&BuildMetrics {
+        timing_metrics: Some(TimingMetrics {
+            wall_time_in_ms: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        root.end_time,
+        super::nanos_to_system_time(i64::MAX - 100_000)
+    );
+}
+
+#[test]
+fn test_result_and_action_extreme_timestamps_do_not_panic_or_wrap() {
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_build_finished(Some(0), Some(5_000_000_000), Some("SUCCESS"));
+
+    // Overflowing start + duration in on_test_result must not panic or wrap.
+    for (start, dur) in [(Some(i64::MAX - 10), Some(100)), (Some(i64::MIN), Some(-1))] {
+        mapper.on_test_result(&TestResultEvent {
+            label: "//pkg:t",
+            status: Some("PASSED"),
+            attempt: Some(1),
+            run: Some(1),
+            shard: Some(1),
+            cached: Some(false),
+            strategy: None,
+            start_time_nanos: start,
+            duration_nanos: dur,
+            hostname: None,
+            cached_remotely: None,
+        });
+    }
+
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    for s in &spans {
+        assert!(
+            s.start_time <= s.end_time,
+            "span {} has inverted window: {:?} > {:?}",
+            s.name,
+            s.start_time,
+            s.end_time
+        );
+    }
+
+    // Lightweight action budgeting must saturate (not panic or wrap) in end - start.
+    let (mut lw_mapper, lw_collector) = mapper_with_collector();
+    lw_mapper.set_trace_policy(TracePolicy::new(TraceProfile::Lightweight, 500, 1));
+    lw_mapper.on_build_finished(Some(0), Some(5_000_000_000), Some("SUCCESS"));
+    let make_action = |out: &str, start: i64, end: i64| ActionCompletedEvent {
+        label: Some("//pkg:t".into()),
+        primary_output: Some(out.into()),
+        configuration: None,
+        success: true,
+        mnemonic: Some("Genrule".into()),
+        exit_code: Some(0),
+        exit_code_name: None,
+        command_line: vec![],
+        stdout_path: None,
+        stderr_path: None,
+        start_time_nanos: Some(start),
+        end_time_nanos: Some(end),
+        event_time_nanos: Some(2_000_000_000),
+        cached: Some(false),
+        runner: None,
+    };
+    lw_mapper.on_action_completed(make_action("short", 1_000_000_000, 2_000_000_000));
+    lw_mapper.on_action_completed(make_action("extreme", i64::MIN, i64::MAX));
+    lw_mapper.finish();
+
+    let lw_spans = lw_collector.snapshot();
+    let kept = find_span(&lw_spans, |s| s.name.starts_with("action Genrule"))
+        .expect("budgeted action span");
+    assert_eq!(
+        attr_value(&kept, BAZEL_ACTION_PRIMARY_OUTPUT),
+        Some("extreme".to_string()),
+        "saturating duration must win the budget instead of wrapping to 0"
+    );
+    for s in &lw_spans {
+        assert!(
+            s.start_time <= s.end_time,
+            "span {} has inverted window: {:?} > {:?}",
+            s.name,
+            s.start_time,
+            s.end_time
+        );
+    }
+}
+
+#[test]
+fn spawn_time_range_rejects_extreme_and_overflowing_values() {
+    use spawn_proto::duration_proto::google::protobuf::Duration as ProtoDuration;
+    use spawn_proto::timestamp_proto::google::protobuf::Timestamp as ProtoTimestamp;
+    use spawn_proto::tools::protos::{SpawnExec, SpawnMetrics};
+
+    let ts = |seconds: i64, nanos: i32| ProtoTimestamp { seconds, nanos };
+    let dur = |seconds: i64, nanos: i32| ProtoDuration { seconds, nanos };
+    let make = |start: ProtoTimestamp, total: ProtoDuration| SpawnExec {
+        metrics: Some(SpawnMetrics {
+            start_time: Some(start),
+            total_time: Some(total),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        super::utils::spawn_time_range(&make(ts(10, 500), dur(2, 250))),
+        Some((10_000_000_500, 12_000_000_750))
+    );
+
+    for (start, total) in [
+        (ts(i64::MAX, 0), dur(1, 0)),
+        (ts(i64::MIN, 0), dur(1, 0)),
+        (ts(10, i32::MAX), dur(1, 0)),
+        (ts(10, -1), dur(1, 0)),
+        (ts(9_223_372_036, 854_775_800), dur(1, 0)),
+        (ts(10, 0), dur(i64::MAX, 0)),
+        (ts(10, 0), dur(0, i32::MIN)),
+    ] {
+        assert_eq!(super::utils::spawn_time_range(&make(start, total)), None);
+    }
+}
+
 // =====================================================================
 // Progress logs (`--logs`). Fixtures are Bazel 9 console chunks.
 // =====================================================================

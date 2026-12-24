@@ -24,7 +24,7 @@ impl OtelMapper {
     /// emitted at [`OtelMapper::finish`] with the budgeted actions.
     pub fn on_test_result(&mut self, ev: &TestResultEvent<'_>) {
         let end_nanos = match (ev.start_time_nanos, ev.duration_nanos) {
-            (Some(start), Some(dur)) => Some(start + dur),
+            (Some(start), Some(dur)) => start.checked_add(dur),
             _ => None,
         };
         // Pin untimed ends so the deferred target can still cover them.

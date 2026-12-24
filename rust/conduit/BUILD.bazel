@@ -79,6 +79,7 @@ rust_library(
         "src/otel/mapper/utils.rs",
         "src/otel/mod.rs",
         "src/otel/span.rs",
+        "src/time.rs",
     ],
     deps = [
         "//proto/build_event_stream:build_event_stream_rust_proto",
