@@ -32,7 +32,7 @@ CONDUIT_EXEC_LOG="${CONDUIT_EXEC_LOG:-}"
 CONDUIT_WORKSPACE_ROOT="${CONDUIT_WORKSPACE_ROOT:-}"
 CONDUIT_TARGET="${CONDUIT_TARGET:-//rust/conduit:conduit}"
 PORT_CANDIDATES=(4317 14317 24317 34317 44317 54317)
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 
 # ---------- helpers ----------------------------------------------------------
 err()  { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -88,7 +88,7 @@ if [[ -n "${CONDUIT_WORKSPACE_ROOT}" ]]; then
   [[ -d "${CONDUIT_WORKSPACE_ROOT}" ]] \
     || err "--workspace-root is not a directory: ${CONDUIT_WORKSPACE_ROOT}"
   # Resolve relative paths against the caller's cwd before cd'ing into REPO_ROOT.
-  CONDUIT_WORKSPACE_ROOT="$(cd -- "${CONDUIT_WORKSPACE_ROOT}" && pwd)"
+  CONDUIT_WORKSPACE_ROOT="$(CDPATH='' cd -- "${CONDUIT_WORKSPACE_ROOT}" >/dev/null && pwd)"
 fi
 
 if [[ -n "${CONDUIT_EXEC_LOG}" ]]; then
