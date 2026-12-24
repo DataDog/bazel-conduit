@@ -542,9 +542,19 @@ fn timed_out_workspace_metadata_neither_blocks_runtime_nor_mutates_tracer() {
     let early =
         find_span(&spans, |s| s.name.contains("CppCompile")).expect("buffered span flushed");
     assert_eq!(attr_value(&early, GIT_COMMIT_SHA), None);
+    assert_eq!(
+        attr_value(&early, VCS_REPOSITORY_NAME).as_deref(),
+        Some("repo-checkout"),
+        "timed-out discovery should retain directory-basename fallback"
+    );
     let after = find_span(&spans, |s| s.name == "after-timeout").expect("late span");
     assert_eq!(attr_value(&after, GIT_COMMIT_SHA), None);
     assert_eq!(attr_value(&after, GIT_BRANCH), None);
+    assert_eq!(
+        attr_value(&after, VCS_REPOSITORY_NAME).as_deref(),
+        Some("repo-checkout"),
+        "late thread completion must not overwrite tracer after timeout"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -807,6 +817,167 @@ async fn workspace_canonicalization_runs_off_tokio_worker_and_defers_exec_log() 
     assert!(mapper.compact_streaming_active);
 
     mapper.drain_and_stop_tailer();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn action_completing_while_exec_log_deferred_receives_spawn_without_orphan() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let log_path = ws_dir.join("exec.log");
+    crate::exec_log::tailer::write_test_compact_log(&log_path, &[("//pkg:early", "CppCompile")]);
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    assert!(mapper.compact_streaming_active);
+    assert!(mapper.pending_exec_log.is_some());
+    assert!(mapper.exec_log_state.is_none());
+
+    // Action completes while workspace canonicalization is still blocked.
+    mapper.on_action_completed(ActionCompletedEvent {
+        label: Some("//pkg:early".into()),
+        mnemonic: Some("CppCompile".into()),
+        success: true,
+        ..Default::default()
+    });
+    assert_eq!(mapper.action_span_cache.len(), 1);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    assert_eq!(mapper.drain_exec_log().await, Some(Ok(())));
+    assert_eq!(mapper.compact_spawns_received, 1);
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let action_spans: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name.starts_with("action CppCompile //pkg:early"))
+        .collect();
+    assert_eq!(
+        action_spans.len(),
+        1,
+        "action must match its spawn in place without synthesising a duplicate orphan span"
+    );
+    let action = action_spans[0];
+    assert_eq!(
+        attr_value(action, BAZEL_ACTION_SPAWN_COUNT).as_deref(),
+        Some("1")
+    );
+    let child_spawns: Vec<_> = spans
+        .iter()
+        .filter(|s| s.parent_span_id == action.span_context.span_id())
+        .collect();
+    assert_eq!(
+        child_spawns.len(),
+        1,
+        "spawn span must be attached under the original action span"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_exec_log_failure_rolls_back_open_actions_cleanly() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(ws.path().to_path_buf());
+    mapper.set_trace_policy(TracePolicy::new(TraceProfile::Full, 0, usize::MAX));
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+
+    // Exec-log outside trusted root will be rejected once discovery completes.
+    mapper.on_exec_log_detected(outside.path().join("exec.log"));
+    assert!(mapper.compact_streaming_active);
+    mapper.on_action_completed(ActionCompletedEvent {
+        label: Some("//pkg:early".into()),
+        mnemonic: Some("CppCompile".into()),
+        success: true,
+        ..Default::default()
+    });
+    assert_eq!(mapper.action_span_cache.len(), 1);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    assert!(!mapper.compact_streaming_active);
+    assert!(mapper.exec_log_state.is_none());
+    assert!(mapper.action_span_cache.is_empty());
+
+    let spans = collector.snapshot();
+    let action = find_span(&spans, |s| s.name.contains("CppCompile"))
+        .expect("rolled-back action span should be ended");
+    assert_eq!(
+        attr_value(&action, BAZEL_ACTION_SPAWN_COUNT),
+        None,
+        "rolled-back action must not carry BAZEL_ACTION_SPAWN_COUNT"
+    );
+    mapper.finish();
 }
 
 #[test]

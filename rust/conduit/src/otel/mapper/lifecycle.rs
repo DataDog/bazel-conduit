@@ -131,13 +131,16 @@ impl OtelMapper {
         self.poll_workspace_metadata();
         if self.workspace_metadata_pending.is_some() {
             self.pending_exec_log = Some(path);
+            // Keep actions open in action_span_cache and track budget keys while
+            // workspace canonicalization is in flight so early actions match spawns.
+            self.compact_streaming_active = true;
             return;
         }
         self.start_exec_log_from_path(path);
     }
 
     pub(super) fn start_exec_log_from_path(&mut self, path: PathBuf) {
-        if self.compact_streaming_active {
+        if self.exec_log_state.is_some() {
             return;
         }
         let raw = path.to_string_lossy();
@@ -159,6 +162,7 @@ impl OtelMapper {
                     path = %safe(&path.display().to_string()),
                     "Relative compact exec log path has no trusted workspace; skipping tailer"
                 );
+                self.cancel_pending_compact_streaming();
                 return;
             };
             base.join(path)
@@ -168,6 +172,7 @@ impl OtelMapper {
                 path = %safe(&candidate.display().to_string()),
                 "Compact exec log has no trusted workspace or --workspace-root; skipping tailer"
             );
+            self.cancel_pending_compact_streaming();
             return;
         };
         let Some(resolved) = super::resolve_under(&root, &candidate) else {
@@ -176,6 +181,7 @@ impl OtelMapper {
                 root = %safe(&root.display().to_string()),
                 "Compact exec log path is outside trusted root or does not exist; skipping tailer"
             );
+            self.cancel_pending_compact_streaming();
             return;
         };
         self.start_compact_tailer(resolved, &root);
@@ -184,6 +190,7 @@ impl OtelMapper {
     fn start_compact_tailer(&mut self, path: PathBuf, root: &std::path::Path) {
         let Ok(trusted_root) = crate::filesystem::TrustedRoot::new(root) else {
             warn!("Trusted workspace root became unavailable; skipping compact exec log tailer");
+            self.cancel_pending_compact_streaming();
             return;
         };
         let handle = crate::exec_log::tailer::spawn_beneath(

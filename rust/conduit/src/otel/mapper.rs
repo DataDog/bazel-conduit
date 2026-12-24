@@ -776,8 +776,7 @@ impl OtelMapper {
     }
 
     fn start_workspace_metadata_discovery(&mut self, requested: PathBuf) {
-        self.pending_exec_log = None;
-        self.abandon_workspace_metadata();
+        self.clear_workspace_metadata_pending();
         let workspace_root = self.workspace_root.clone();
         #[cfg(test)]
         let thread_slot = self.workspace_metadata_thread.clone();
@@ -804,13 +803,11 @@ impl OtelMapper {
                     max = limit,
                     "Too many concurrent workspace metadata threads; skipping .git fallback"
                 );
-                if let Some(name) = requested.file_name().and_then(|n| n.to_str()) {
-                    self.tracer.set_shared_attribute_default(KeyValue::new(
-                        VCS_REPOSITORY_NAME,
-                        name.to_string(),
-                    ));
-                }
-                self.abandon_workspace_metadata();
+                let fallback = requested
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                self.abandon_workspace_metadata(fallback);
                 return;
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -840,11 +837,16 @@ impl OtelMapper {
                     let cap = self.workspace_metadata_buffer_cap;
                     #[cfg(not(test))]
                     let cap = PENDING_METADATA_BUFFER_CAP;
+                    let fallback_repo_name = requested_fallback
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
                     self.tracer.hold_telemetry(cap);
                     self.workspace_metadata_pending = Some(WorkspaceMetadataPending {
                         rx,
                         deadline: std::time::Instant::now()
                             + finalization::WORKSPACE_METADATA_WAIT_TIMEOUT,
+                        fallback_repo_name,
                     });
                 }
                 Err(err) => {
@@ -852,13 +854,11 @@ impl OtelMapper {
                         error = %safe(&err.to_string()),
                         "Failed to spawn workspace metadata thread; skipping .git fallback"
                     );
-                    if let Some(name) = requested_fallback.file_name().and_then(|n| n.to_str()) {
-                        self.tracer.set_shared_attribute_default(KeyValue::new(
-                            VCS_REPOSITORY_NAME,
-                            name.to_string(),
-                        ));
-                    }
-                    self.abandon_workspace_metadata();
+                    let fallback = requested_fallback
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    self.abandon_workspace_metadata(fallback);
                 }
             }
             return;
@@ -908,23 +908,40 @@ impl OtelMapper {
                 self.apply_workspace_discovery(result);
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                self.abandon_workspace_metadata();
+                self.abandon_workspace_metadata(None);
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                 if std::time::Instant::now() >= pending.deadline {
                     warn!("Timed out waiting for workspace metadata discovery");
-                    self.abandon_workspace_metadata();
+                    self.abandon_workspace_metadata(None);
                 }
             }
         }
     }
 
-    fn abandon_workspace_metadata(&mut self) {
+    fn abandon_workspace_metadata(&mut self, fallback_repo_name: Option<String>) {
+        let taken = self.workspace_metadata_pending.take();
+        let fallback = fallback_repo_name.or_else(|| taken.and_then(|p| p.fallback_repo_name));
+        if let Some(name) = fallback {
+            self.tracer
+                .set_shared_attribute_default(KeyValue::new(VCS_REPOSITORY_NAME, name));
+        }
+        self.tracer.release_held_telemetry();
+        // Do not run synchronous filesystem checks on the Tokio worker after a
+        // workspace discovery timeout or hang; cancel deferred streaming instead.
+        if let Some(path) = self.pending_exec_log.take() {
+            warn!(
+                path = %safe(&path.display().to_string()),
+                "Skipping compact exec log tailer because workspace discovery did not complete"
+            );
+            self.cancel_pending_compact_streaming();
+        }
+    }
+
+    fn clear_workspace_metadata_pending(&mut self) {
+        self.pending_exec_log = None;
         self.workspace_metadata_pending = None;
         self.tracer.release_held_telemetry();
-        if let Some(path) = self.pending_exec_log.take() {
-            self.start_exec_log_from_path(path);
-        }
     }
 
     fn set_repository_url(&self, url: &str) {
@@ -988,8 +1005,7 @@ impl OtelMapper {
 
     /// Reset all mapper state for a new build invocation.
     pub fn reset(&mut self) {
-        self.pending_exec_log = None;
-        self.abandon_workspace_metadata();
+        self.clear_workspace_metadata_pending();
         if let Some(cx) = self.root_context.take() {
             cx.span().end();
         }
@@ -1338,12 +1354,12 @@ impl Drop for WorkspaceMetadataThreadPermit {
 struct WorkspaceMetadataPending {
     rx: tokio::sync::oneshot::Receiver<WorkspaceDiscoveryResult>,
     deadline: std::time::Instant,
+    fallback_repo_name: Option<String>,
 }
 
 impl Drop for OtelMapper {
     fn drop(&mut self) {
-        self.pending_exec_log = None;
-        self.abandon_workspace_metadata();
+        self.clear_workspace_metadata_pending();
     }
 }
 

@@ -71,15 +71,17 @@ pub(super) async fn wait_workspace_metadata_async(
             mapper.apply_workspace_discovery(result);
         }
         Ok(Err(_closed)) => {
+            let fallback = pending.fallback_repo_name.take();
             drop(pending);
-            mapper.abandon_workspace_metadata();
+            mapper.abandon_workspace_metadata(fallback);
         }
         Err(_elapsed) => {
             warn!("Timed out waiting for workspace metadata discovery");
             // Dropping `pending.rx` disconnects the channel so late thread completion
             // cannot mutate the tracer; release any buffered telemetry now.
+            let fallback = pending.fallback_repo_name.take();
             drop(pending);
-            mapper.abandon_workspace_metadata();
+            mapper.abandon_workspace_metadata(fallback);
         }
     }
 }
@@ -111,8 +113,9 @@ pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
             }
         }
     }
+    let fallback = pending.fallback_repo_name.take();
     drop(pending);
-    mapper.abandon_workspace_metadata();
+    mapper.abandon_workspace_metadata(fallback);
 }
 
 enum DrainStop {

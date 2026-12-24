@@ -53,6 +53,11 @@ pub enum ExportConfig {
     },
 }
 
+/// Upper bound on in-flight items held in the overflow channel so a
+/// permanently stalled exporter cannot grow memory unboundedly across
+/// invocations while still absorbing bounded burst flushes into a tight queue.
+const MAX_OVERFLOW_ITEMS: usize = 16_384;
+
 /// Whatever was submitted but not exported by shutdown counts as dropped.
 #[derive(Default)]
 struct Stats {
@@ -62,12 +67,14 @@ struct Stats {
     exported_logs: AtomicU64,
     queue_full_drops: AtomicU64,
     queue_full_warned: AtomicBool,
+    overflow_len: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
 pub(crate) struct Queue {
     tx: mpsc::Sender<Item>,
     overflow_tx: mpsc::UnboundedSender<Item>,
+    overflow_cap: usize,
     stats: Arc<Stats>,
 }
 
@@ -110,7 +117,26 @@ impl Queue {
                 }
             }
             Err(mpsc::error::TrySendError::Full(item)) => {
-                let _ = self.overflow_tx.send(item);
+                let acquired = self
+                    .stats
+                    .overflow_len
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < self.overflow_cap).then_some(cur + 1)
+                    })
+                    .is_ok();
+                if acquired {
+                    if self.overflow_tx.send(item).is_err() {
+                        self.stats.overflow_len.fetch_sub(1, Ordering::Release);
+                    }
+                } else {
+                    self.stats.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+                    if !self.stats.queue_full_warned.swap(true, Ordering::Relaxed) {
+                        warn!(
+                            capacity = self.overflow_cap,
+                            "Exporter overflow queue full; dropping telemetry until exporter catches up"
+                        );
+                    }
+                }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -167,6 +193,20 @@ impl Exporter {
     }
 
     fn start_with_backend(backend: Backend, batch_size: usize, queue_size: usize) -> Exporter {
+        Self::start_with_backend_and_overflow_cap(
+            backend,
+            batch_size,
+            queue_size,
+            MAX_OVERFLOW_ITEMS,
+        )
+    }
+
+    fn start_with_backend_and_overflow_cap(
+        backend: Backend,
+        batch_size: usize,
+        queue_size: usize,
+        overflow_cap: usize,
+    ) -> Exporter {
         let (tx, rx) = mpsc::channel(queue_size);
         let (overflow_tx, overflow_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(Stats::default());
@@ -183,6 +223,7 @@ impl Exporter {
             queue: Queue {
                 tx,
                 overflow_tx,
+                overflow_cap,
                 stats,
             },
             stop,
@@ -418,6 +459,7 @@ async fn drain_and_flush(
         }
     }
     while let Some(item) = overflow_rx.recv().await {
+        stats.overflow_len.fetch_sub(1, Ordering::Release);
         push_item(item, spans, logs);
         if spans.len() >= batch_size || logs.len() >= batch_size {
             flush(backend, spans, logs, batch_size, stats).await;
@@ -450,7 +492,10 @@ async fn run(
             }
             item = overflow_rx.recv() => {
                 match item {
-                    Some(item) => push_item(item, &mut spans, &mut logs),
+                    Some(item) => {
+                        stats.overflow_len.fetch_sub(1, Ordering::Release);
+                        push_item(item, &mut spans, &mut logs);
+                    }
                     None => break,
                 }
                 if spans.len() < batch_size && logs.len() < batch_size {
@@ -1277,6 +1322,7 @@ mod tests {
         let queue = Queue {
             tx,
             overflow_tx,
+            overflow_cap: MAX_OVERFLOW_ITEMS,
             stats: stats.clone(),
         };
         let tracer = Tracer::new(Sink::export(queue));
@@ -1666,5 +1712,83 @@ mod tests {
         let counts = exporter.shutdown().await;
         assert_eq!(counts.exported_spans, 32);
         assert_eq!(counts.dropped_spans, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn overflow_queue_cap_bounds_memory_and_accounts_drops_when_stalled() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingWriter {
+            entered: Option<oneshot::Sender<()>>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl std::io::Write for BlockingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let exporter = Exporter::start_with_backend_and_overflow_cap(
+            Backend::Stdout(
+                StdoutWriter::spawn(BlockingWriter {
+                    entered: Some(entered_tx),
+                    release: release.clone(),
+                })
+                .unwrap(),
+            ),
+            1,
+            2,
+            4,
+        );
+
+        let tracer = exporter.tracer();
+        tracer
+            .build_with_context(tracer.span_builder("blocker"), &Context::new())
+            .end();
+        entered_rx.await.expect("writer entered write()");
+
+        // Release 20 held spans while the exporter task is stalled on the writer:
+        // 2 fit in primary queue, 4 fit in overflow queue, 14 must be dropped.
+        tracer.hold_telemetry(64);
+        for i in 0..20 {
+            tracer
+                .build_with_context(tracer.span_builder(format!("held-{i}")), &Context::new())
+                .end();
+        }
+        tracer.release_held_telemetry();
+
+        assert_eq!(exporter.queue.stats.overflow_len.load(Ordering::Acquire), 4);
+        assert_eq!(
+            exporter
+                .queue
+                .stats
+                .queue_full_drops
+                .load(Ordering::Relaxed),
+            14
+        );
+
+        let counts = exporter
+            .shutdown_with_timeouts(Duration::from_millis(50), Some(Duration::from_millis(100)))
+            .await;
+        assert_eq!((counts.exported_spans, counts.dropped_spans), (0, 21));
+
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }
