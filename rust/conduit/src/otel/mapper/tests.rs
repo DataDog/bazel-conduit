@@ -723,10 +723,90 @@ async fn workspace_metadata_permit_exhaustion_skips_inline_io_on_tokio_worker() 
         "must not execute .git discovery inline on a Tokio worker when permits are exhausted"
     );
 
+    assert!(mapper.workspace_directory.is_none());
     mapper.finish();
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(attr_value(&root, GIT_COMMIT_SHA), None);
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("repo-checkout")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_canonicalization_runs_off_tokio_worker_and_defers_exec_log() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let ws = tempfile::tempdir().unwrap();
+    let ws_dir = ws.path().join("repo-checkout");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
+    mapper.workspace_metadata_hook = Some(Arc::new(move || {
+        {
+            let (lock, cvar) = &*entered_hook;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*release_hook;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }));
+
+    let tokio_thread = std::thread::current().id();
+    mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+
+    // Wait until the detached thread enters the hook (before canonicalization finishes).
+    {
+        let (lock, cvar) = &*entered;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = cvar.wait(started).unwrap();
+        }
+    }
+    assert!(
+        mapper.workspace_directory.is_none(),
+        "workspace canonicalization must not run synchronously on the Tokio worker"
+    );
+    assert_ne!(
+        *mapper.workspace_metadata_thread.lock().unwrap(),
+        Some(tokio_thread),
+        "workspace canonicalization must run off the Tokio worker thread"
+    );
+
+    // Relative exec-log arrives before workspace canonicalization completes.
+    mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    assert!(mapper.pending_exec_log.is_some());
+    assert!(mapper.exec_log_state.is_none());
+
+    // Release the worker and wait for discovery to complete.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    mapper.wait_workspace_metadata().await;
+
+    let canonical_ws = ws_dir.canonicalize().unwrap();
+    assert_eq!(mapper.workspace_directory, Some(canonical_ws.clone()));
+    assert!(mapper.pending_exec_log.is_none());
+    let state = mapper
+        .exec_log_state
+        .as_ref()
+        .expect("deferred relative exec-log tailer should start once workspace resolves");
+    assert_eq!(state.path, canonical_ws.join("exec.log"));
+    assert!(mapper.compact_streaming_active);
+
+    mapper.drain_and_stop_tailer();
 }
 
 #[test]
@@ -810,6 +890,7 @@ async fn on_exec_log_detected_resolves_relative_against_workspace() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(
@@ -829,6 +910,7 @@ async fn exec_log_expands_the_workspace_token() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("%workspace%/exec.log"));
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(
@@ -847,6 +929,7 @@ async fn relative_exec_log_resolves_against_the_working_directory() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), sub.to_str(), None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(state.path, sub.canonicalize().unwrap().join("exec.log"));
@@ -861,6 +944,7 @@ async fn on_exec_log_detected_passes_absolute_path_through() {
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(absolute.clone());
+    mapper.wait_workspace_metadata().await;
 
     let state = mapper.exec_log_state.as_ref().expect("tailer should start");
     assert_eq!(
@@ -919,6 +1003,7 @@ async fn trace_workspace_is_the_trusted_root_without_a_fence() {
     let (mapper, collector) = mapper_with_collector();
     let mut mapper = mapper;
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.wait_workspace_metadata().await;
     assert_eq!(
         mapper.workspace_directory,
         Some(ws_dir.canonicalize().unwrap())
@@ -1142,6 +1227,7 @@ async fn on_exec_log_detected_tails_log_under_missing_nested_parents() {
 
     let rel = PathBuf::from("missing_a/missing_b/exec.log");
     mapper.on_exec_log_detected(rel);
+    mapper.wait_workspace_metadata().await;
 
     let expected = ws
         .path()
@@ -1218,6 +1304,7 @@ async fn on_exec_log_detected_refuses_symlink_escape_created_after_start() {
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
 
     mapper.on_exec_log_detected(PathBuf::from("missing_a/missing_b/exec.log"));
+    mapper.wait_workspace_metadata().await;
     assert!(mapper.exec_log_state.is_some());
 
     // Replace the missing intermediate directory with a symlink outside root.

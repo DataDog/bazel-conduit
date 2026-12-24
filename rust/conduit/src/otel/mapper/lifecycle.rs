@@ -78,35 +78,7 @@ impl OtelMapper {
         if let Some(v) = workspace_dir {
             self.set_root_attr(KeyValue::new(BAZEL_WORKSPACE_DIR, v.to_string()));
             if !v.is_empty() {
-                let requested = PathBuf::from(v);
-                let resolved = match &self.workspace_root {
-                    Some(root) => super::resolve_existing_under(root, &requested),
-                    None if requested.is_absolute() => {
-                        requested.canonicalize().ok().filter(|p| p.is_dir())
-                    }
-                    None => None,
-                };
-                if let Some(path) = resolved {
-                    let root = self.workspace_root.clone().unwrap_or_else(|| path.clone());
-                    self.workspace_directory = Some(path.clone());
-                    self.start_workspace_metadata_discovery(path, root);
-                } else {
-                    if let Some(name) = requested.file_name().and_then(|n| n.to_str()) {
-                        self.tracer.set_shared_attribute_default(KeyValue::new(
-                            VCS_REPOSITORY_NAME,
-                            name.to_string(),
-                        ));
-                    }
-                    let root = self
-                        .workspace_root
-                        .as_deref()
-                        .unwrap_or(std::path::Path::new(""));
-                    warn!(
-                        workspace = %safe(v),
-                        root = %safe(&root.display().to_string()),
-                        "Ignoring workspace that is missing or outside --workspace-root"
-                    );
-                }
+                self.start_workspace_metadata_discovery(PathBuf::from(v));
             }
         }
         if let Some(v) = working_dir {
@@ -152,8 +124,20 @@ impl OtelMapper {
     /// workspace and relative paths resolve against the client's working
     /// directory, so the tailer opens the same file Bazel writes.
     pub fn on_exec_log_detected(&mut self, path: PathBuf) {
-        if self.compact_streaming_active {
+        if self.compact_streaming_active || self.pending_exec_log.is_some() {
             warn!("on_exec_log_detected called twice; ignoring second");
+            return;
+        }
+        self.poll_workspace_metadata();
+        if self.workspace_metadata_pending.is_some() {
+            self.pending_exec_log = Some(path);
+            return;
+        }
+        self.start_exec_log_from_path(path);
+    }
+
+    pub(super) fn start_exec_log_from_path(&mut self, path: PathBuf) {
+        if self.compact_streaming_active {
             return;
         }
         let raw = path.to_string_lossy();

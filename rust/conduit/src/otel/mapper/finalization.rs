@@ -31,9 +31,8 @@ pub(super) async fn wait_workspace_metadata_async(
         mapper.tracer.release_held_telemetry();
         return;
     };
-    if let Ok(metadata) = pending.rx.try_recv() {
-        super::apply_workspace_metadata(&mapper.tracer, metadata);
-        mapper.tracer.release_held_telemetry();
+    if let Ok(result) = pending.rx.try_recv() {
+        mapper.apply_workspace_discovery(result);
         return;
     }
     let shutting_down = mapper.shut_down || stop.as_ref().is_some_and(|s| *s.borrow());
@@ -67,16 +66,22 @@ pub(super) async fn wait_workspace_metadata_async(
         _ => wait.await,
     };
     match outcome {
-        Ok(Ok(metadata)) => super::apply_workspace_metadata(&mapper.tracer, metadata),
-        Ok(Err(_closed)) => {}
+        Ok(Ok(result)) => {
+            drop(pending);
+            mapper.apply_workspace_discovery(result);
+        }
+        Ok(Err(_closed)) => {
+            drop(pending);
+            mapper.abandon_workspace_metadata();
+        }
         Err(_elapsed) => {
             warn!("Timed out waiting for workspace metadata discovery");
+            // Dropping `pending.rx` disconnects the channel so late thread completion
+            // cannot mutate the tracer; release any buffered telemetry now.
+            drop(pending);
+            mapper.abandon_workspace_metadata();
         }
     }
-    // Dropping `pending.rx` disconnects the channel so late thread completion
-    // cannot mutate the tracer; release any buffered telemetry now.
-    drop(pending);
-    mapper.tracer.release_held_telemetry();
 }
 
 pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
@@ -86,9 +91,10 @@ pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
     };
     loop {
         match pending.rx.try_recv() {
-            Ok(metadata) => {
-                super::apply_workspace_metadata(&mapper.tracer, metadata);
-                break;
+            Ok(result) => {
+                drop(pending);
+                mapper.apply_workspace_discovery(result);
+                return;
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -106,7 +112,7 @@ pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
         }
     }
     drop(pending);
-    mapper.tracer.release_held_telemetry();
+    mapper.abandon_workspace_metadata();
 }
 
 enum DrainStop {
@@ -194,6 +200,9 @@ fn finish_tailer_drain(
 /// `None` when no tailer ran, otherwise its outcome (`Err` carries the
 /// worker error).
 pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<(), String>> {
+    if mapper.pending_exec_log.is_some() {
+        wait_workspace_metadata_sync(mapper);
+    }
     let mut state = mapper.exec_log_state.take()?;
     state.handle.shutdown();
     let start = std::time::Instant::now();
