@@ -17,10 +17,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import warnings
+import zipfile
 
 root = pathlib.Path(sys.argv[1])
-args = sys.argv[2:]
-mode = args[0] if args else ""
+raw_args = sys.argv[2:]
 
 # Linked crates whose published crate archives contain no license/notice file;
 # their license is covered by the corresponding SPDX text in licenses/.
@@ -165,29 +166,59 @@ def verify_archive_against_manifest(
     errors: list[str] = []
     if not manifest:
         return ["license manifest is empty"]
-    pkg = archive_path.name.removesuffix(".tar.gz")
-    with tarfile.open(archive_path, "r:gz") as tf:
-        members = {mem.name: mem for mem in tf.getmembers() if mem.isfile()}
-        bin_member = members.get(f"{pkg}/conduit")
-        if bin_member is None or bin_member.size == 0:
-            errors.append(f"archive {archive_path.name} missing or empty member: {pkg}/conduit")
-        for archive_rel, expected_sha in manifest:
-            full = f"{pkg}/{archive_rel}"
-            mem = members.get(full)
-            if mem is None or mem.size == 0:
-                errors.append(f"archive {archive_path.name} missing or empty member: {full}")
-                continue
-            extracted = tf.extractfile(mem)
-            if extracted is None:
-                errors.append(f"archive {archive_path.name} unreadable member: {full}")
-                continue
-            actual_sha = sha256_stream(extracted)
-            if actual_sha != expected_sha:
-                errors.append(
-                    f"archive {archive_path.name} sha256 mismatch for {full}: "
-                    f"got {actual_sha}, expected {expected_sha}"
-                )
-    return errors
+    if archive_path.name.endswith(".tar.gz"):
+        pkg = archive_path.name.removesuffix(".tar.gz")
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members = {mem.name: mem for mem in tf.getmembers() if mem.isfile()}
+            bin_member = members.get(f"{pkg}/conduit")
+            if bin_member is None or bin_member.size == 0:
+                errors.append(f"archive {archive_path.name} missing or empty member: {pkg}/conduit")
+            for archive_rel, expected_sha in manifest:
+                full = f"{pkg}/{archive_rel}"
+                mem = members.get(full)
+                if mem is None or mem.size == 0:
+                    errors.append(f"archive {archive_path.name} missing or empty member: {full}")
+                    continue
+                extracted = tf.extractfile(mem)
+                if extracted is None:
+                    errors.append(f"archive {archive_path.name} unreadable member: {full}")
+                    continue
+                actual_sha = sha256_stream(extracted)
+                if actual_sha != expected_sha:
+                    errors.append(
+                        f"archive {archive_path.name} sha256 mismatch for {full}: "
+                        f"got {actual_sha}, expected {expected_sha}"
+                    )
+        return errors
+    if archive_path.name.endswith(".zip"):
+        pkg = archive_path.name.removesuffix(".zip")
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zip_members: dict[str, zipfile.ZipInfo] = {}
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if info.filename in zip_members:
+                    errors.append(f"archive {archive_path.name} contains duplicate member: {info.filename}")
+                else:
+                    zip_members[info.filename] = info
+            bin_info = zip_members.get(f"{pkg}/conduit.exe")
+            if bin_info is None or bin_info.file_size == 0:
+                errors.append(f"archive {archive_path.name} missing or empty member: {pkg}/conduit.exe")
+            for archive_rel, expected_sha in manifest:
+                full = f"{pkg}/{archive_rel}"
+                info = zip_members.get(full)
+                if info is None or info.file_size == 0:
+                    errors.append(f"archive {archive_path.name} missing or empty member: {full}")
+                    continue
+                with zf.open(info, "r") as extracted:
+                    actual_sha = sha256_stream(extracted)
+                if actual_sha != expected_sha:
+                    errors.append(
+                        f"archive {archive_path.name} sha256 mismatch for {full}: "
+                        f"got {actual_sha}, expected {expected_sha}"
+                    )
+        return errors
+    return [f"unsupported archive format for {archive_path.name}: expected .tar.gz or .zip"]
 
 
 def run_self_tests() -> None:
@@ -266,6 +297,84 @@ def run_self_tests() -> None:
         assert any("missing or empty" in e and notice_rel in e for e in missing_errs), (
             f"expected missing member error, got: {missing_errs}"
         )
+
+        def make_zip(path: pathlib.Path, entries: list[tuple[str, bytes]]) -> None:
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, data in entries:
+                    zf.writestr(name, data)
+
+        zip_base = [
+            (f"{pkg}/conduit.exe", b"MZ"),
+            (f"{pkg}/LICENSE", good_lic),
+            (f"{pkg}/{notice_rel}", good_notice),
+        ]
+        good_zip = tdir / f"{pkg}.zip"
+        make_zip(good_zip, zip_base)
+        assert not verify_archive_against_manifest(good_zip, manifest), (
+            "expected valid zip archive to pass verification"
+        )
+
+        # Corrupted 1-byte stand-in notice in zip must fail sha256 verification.
+        corrupt_zip = tdir / f"{pkg}.zip"
+        make_zip(
+            corrupt_zip,
+            [(k, b"x" if k == f"{pkg}/{notice_rel}" else v) for k, v in zip_base],
+        )
+        zip_corrupt_errs = verify_archive_against_manifest(corrupt_zip, manifest)
+        assert any("sha256 mismatch" in e and notice_rel in e for e in zip_corrupt_errs), (
+            f"expected sha256 mismatch for corrupted zip notice, got: {zip_corrupt_errs}"
+        )
+
+        # Missing notice in zip must fail.
+        make_zip(corrupt_zip, [(k, v) for k, v in zip_base if k != f"{pkg}/{notice_rel}"])
+        zip_missing_errs = verify_archive_against_manifest(corrupt_zip, manifest)
+        assert any("missing or empty" in e and notice_rel in e for e in zip_missing_errs), (
+            f"expected missing zip member error, got: {zip_missing_errs}"
+        )
+
+        # Zip missing conduit.exe (e.g. conduit without .exe) must fail.
+        make_zip(
+            corrupt_zip,
+            [(f"{pkg}/conduit" if k == f"{pkg}/conduit.exe" else k, v) for k, v in zip_base],
+        )
+        zip_bin_errs = verify_archive_against_manifest(corrupt_zip, manifest)
+        assert any("missing or empty" in e and f"{pkg}/conduit.exe" in e for e in zip_bin_errs), (
+            f"expected missing conduit.exe error, got: {zip_bin_errs}"
+        )
+
+        # Duplicate member in zip must fail.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            make_zip(corrupt_zip, zip_base + [(f"{pkg}/LICENSE", good_lic)])
+        zip_dup_errs = verify_archive_against_manifest(corrupt_zip, manifest)
+        assert any("duplicate member" in e and f"{pkg}/LICENSE" in e for e in zip_dup_errs), (
+            f"expected duplicate zip member error, got: {zip_dup_errs}"
+        )
+
+        # Unsupported archive extension must fail cleanly.
+        bad_ext = tdir / f"{pkg}.tar"
+        bad_ext.write_bytes(b"")
+        bad_ext_errs = verify_archive_against_manifest(bad_ext, manifest)
+        assert any("unsupported archive format" in e for e in bad_ext_errs), (
+            f"expected unsupported format error, got: {bad_ext_errs}"
+        )
+
+    # MinGW repo presence must fail closed for Windows platforms and reject unexpected repos otherwise.
+    assert not validate_toolchain_repos({"rustc"}, {"llvm-project"}, set(), None), (
+        "expected non-Windows toolchain repos without MinGW to pass"
+    )
+    for win_plat in ("//platforms:windows_x86_64", "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm"):
+        assert not validate_toolchain_repos({"rustc"}, {"llvm-project"}, {"mingw"}, win_plat), (
+            f"expected Windows toolchain repos with 1 MinGW repo to pass for {win_plat}"
+        )
+        missing_mingw_errs = validate_toolchain_repos({"rustc"}, {"llvm-project"}, set(), win_plat)
+        assert any("expected 1 MinGW toolchain repo" in e for e in missing_mingw_errs), (
+            f"expected missing MinGW repo error on {win_plat}, got: {missing_mingw_errs}"
+        )
+    unexpected_mingw_errs = validate_toolchain_repos({"rustc"}, {"llvm-project"}, {"mingw"}, None)
+    assert any("unexpected MinGW toolchain repo" in e for e in unexpected_mingw_errs), (
+        f"expected unexpected MinGW repo error on non-Windows target, got: {unexpected_mingw_errs}"
+    )
 
 
 def check_repo_inventory() -> tuple[list[str], set[str]]:
@@ -355,8 +464,38 @@ def first_existing(base: pathlib.Path, candidates: tuple[str, ...]) -> pathlib.P
     return None
 
 
+def validate_toolchain_repos(
+    rust_repos: set[str],
+    llvm_repos: set[str],
+    mingw_repos: set[str],
+    platform: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if len(rust_repos) != 1:
+        errors.append(
+            f"expected 1 Rust toolchain repo from bazel cquery, found {len(rust_repos)}: {sorted(rust_repos)}"
+        )
+    if len(llvm_repos) != 1:
+        errors.append(
+            f"expected 1 LLVM toolchain repo from bazel cquery, found {len(llvm_repos)}: {sorted(llvm_repos)}"
+        )
+    expect_mingw = "windows" in (platform or "").lower()
+    if expect_mingw:
+        if len(mingw_repos) != 1:
+            errors.append(
+                f"expected 1 MinGW toolchain repo from bazel cquery for Windows platform "
+                f"'{platform}', found {len(mingw_repos)}: {sorted(mingw_repos)}"
+            )
+    elif mingw_repos:
+        errors.append(
+            f"unexpected MinGW toolchain repo from bazel cquery for non-Windows target: {sorted(mingw_repos)}"
+        )
+    return errors
+
+
 def build_manifest(
     csv_components: set[str],
+    platform: str | None = None,
 ) -> tuple[list[tuple[str, pathlib.Path, str]], int, list[str], list[str]]:
     """Query Bazel once and return (entries, component_count, fallbacks, errors).
 
@@ -374,26 +513,25 @@ def build_manifest(
         f'sorted({{c.owner.workspace_name: True for c in providers(target)["{dep_key}"].transitive_crates.to_list() if c.owner and c.owner.workspace_name}}.keys()))) '
         f'if str(target.label) == "@@//rust/conduit:conduit" and providers(target) and "{dep_key}" in providers(target) else '
         '("RUST_REPO:" + target.label.workspace_name if target.label.workspace_name.startswith("rules_rs++toolchains+rustc_") else '
-        '("LLVM_REPO:" + ",".join(sorted({f.owner.workspace_name: True for f in providers(target)["ToolchainInfo"].cc.all_files.to_list() if f.owner and "llvm-project" in f.owner.workspace_name}.keys())) '
+        '("CC_REPOS:" + ",".join(sorted({f.owner.workspace_name: True for f in providers(target)["ToolchainInfo"].cc.all_files.to_list() if f.owner and ("llvm-project" in f.owner.workspace_name or "mingw" in f.owner.workspace_name)}.keys())) '
         'if providers(target) and "ToolchainInfo" in providers(target) and hasattr(providers(target)["ToolchainInfo"], "cc") else ""))'
     )
-    raw = subprocess.check_output(
+    cquery_cmd = ["bazel", "cquery", "-c", "opt"]
+    if platform:
+        cquery_cmd.append(f"--platforms={platform}")
+    cquery_cmd.extend(
         [
-            "bazel",
-            "cquery",
-            "-c",
-            "opt",
             "--output=starlark",
             f"--starlark:expr={expr}",
             "deps(//rust/conduit:conduit, 2)",
-        ],
-        cwd=root,
-        text=True,
+        ]
     )
+    raw = subprocess.check_output(cquery_cmd, cwd=root, text=True)
 
     crate_repos: set[str] = set()
     rust_repos: set[str] = set()
     llvm_repos: set[str] = set()
+    mingw_repos: set[str] = set()
     for line in raw.splitlines():
         line = line.strip()
         if line.startswith("CRATES:"):
@@ -402,19 +540,16 @@ def build_manifest(
             repo = line[len("RUST_REPO:"):]
             if repo:
                 rust_repos.add(repo)
-        elif line.startswith("LLVM_REPO:"):
-            llvm_repos.update(r for r in line[len("LLVM_REPO:"):].split(",") if r)
+        elif line.startswith("CC_REPOS:"):
+            for repo in (r for r in line[len("CC_REPOS:"):].split(",") if r):
+                if "llvm-project" in repo:
+                    llvm_repos.add(repo)
+                if "mingw" in repo:
+                    mingw_repos.add(repo)
 
     if not crate_repos:
         errors.append("bazel cquery returned no linked external components for //rust/conduit:conduit")
-    if len(rust_repos) != 1:
-        errors.append(
-            f"expected 1 Rust toolchain repo from bazel cquery, found {len(rust_repos)}: {sorted(rust_repos)}"
-        )
-    if len(llvm_repos) != 1:
-        errors.append(
-            f"expected 1 LLVM toolchain repo from bazel cquery, found {len(llvm_repos)}: {sorted(llvm_repos)}"
-        )
+    errors.extend(validate_toolchain_repos(rust_repos, llvm_repos, mingw_repos, platform))
     if errors:
         return [], 0, [], errors
 
@@ -503,6 +638,22 @@ def build_manifest(
                 by_rel[f"licenses/third_party/{comp_name}/{src.name}"] = src
         component_count += 1
 
+    # Statically linked MinGW-w64 CRT runtime on Windows cross-compiled targets.
+    if mingw_repos:
+        mingw_repo = next(iter(mingw_repos))
+        mingw_dir = ext / mingw_repo
+        if "mingw-w64-runtime" not in csv_components:
+            errors.append(
+                "linked toolchain runtime 'mingw-w64-runtime' missing from LICENSE-3rdparty.csv"
+            )
+        mingw_rel = "COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt"
+        src = mingw_dir / mingw_rel
+        if not src.is_file() or src.stat().st_size == 0:
+            errors.append(f"MinGW toolchain repo '{mingw_repo}' missing required file: {mingw_rel}")
+        else:
+            by_rel[f"licenses/third_party/mingw-w64-runtime/{src.name}"] = src
+        component_count += 1
+
     if errors:
         return [], component_count, sorted(fallbacks), errors
 
@@ -528,8 +679,45 @@ def read_manifest(path: pathlib.Path) -> list[tuple[str, str]]:
     return manifest
 
 
+def parse_cli_args(argv: list[str]) -> tuple[list[str], str | None]:
+    pos: list[str] = []
+    platform: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--platform":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print("ERROR: --platform requires a non-empty label", file=sys.stderr)
+                sys.exit(2)
+            if platform is not None:
+                print("ERROR: --platform specified more than once", file=sys.stderr)
+                sys.exit(2)
+            platform = argv[i + 1]
+            i += 2
+        elif arg.startswith("--platform="):
+            val = arg[len("--platform="):]
+            if not val:
+                print("ERROR: --platform requires a non-empty label", file=sys.stderr)
+                sys.exit(2)
+            if platform is not None:
+                print("ERROR: --platform specified more than once", file=sys.stderr)
+                sys.exit(2)
+            platform = val
+            i += 1
+        else:
+            pos.append(arg)
+            i += 1
+    return pos, platform
+
+
+args, target_platform = parse_cli_args(raw_args)
+mode = args[0] if args else ""
+
 run_self_tests()
 if mode == "--self-test":
+    if target_platform is not None or len(args) != 1:
+        print("ERROR: usage: --self-test", file=sys.stderr)
+        sys.exit(2)
     print("OK: SPDX parser and archive verification self-tests passed.")
     sys.exit(0)
 
@@ -537,11 +725,16 @@ errors, csv_components = check_repo_inventory()
 
 if mode == "--collect-licenses":
     if len(args) != 3:
-        print("ERROR: usage: --collect-licenses <stage_dir> <manifest_path>", file=sys.stderr)
+        print(
+            "ERROR: usage: --collect-licenses [--platform <label>] <stage_dir> <manifest_path>",
+            file=sys.stderr,
+        )
         sys.exit(2)
     stage_dir = pathlib.Path(args[1])
     manifest_path = pathlib.Path(args[2])
-    entries, comp_count, fallbacks, comp_errors = build_manifest(csv_components)
+    entries, comp_count, fallbacks, comp_errors = build_manifest(
+        csv_components, platform=target_platform
+    )
     errors.extend(comp_errors)
     if errors:
         for err in errors:
@@ -565,7 +758,10 @@ if mode == "--collect-licenses":
 
 if mode == "--verify-archive":
     if len(args) not in (2, 3):
-        print("ERROR: usage: --verify-archive <archive.tar.gz> [manifest_path]", file=sys.stderr)
+        print(
+            "ERROR: usage: --verify-archive [--platform <label>] <archive.tar.gz|.zip> [manifest_path]",
+            file=sys.stderr,
+        )
         sys.exit(2)
     archive_path = pathlib.Path(args[1])
     if not archive_path.is_file():
@@ -582,7 +778,7 @@ if mode == "--verify-archive":
             print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(1)
     else:
-        entries, _, _, comp_errors = build_manifest(csv_components)
+        entries, _, _, comp_errors = build_manifest(csv_components, platform=target_platform)
         errors.extend(comp_errors)
         manifest = [(rel, digest) for rel, _, digest in entries]
 
@@ -597,6 +793,9 @@ if mode == "--verify-archive":
 
 if mode:
     print(f"ERROR: unknown mode: {mode}", file=sys.stderr)
+    sys.exit(2)
+if target_platform is not None:
+    print("ERROR: --platform is only supported with --collect-licenses or --verify-archive", file=sys.stderr)
     sys.exit(2)
 
 if errors:

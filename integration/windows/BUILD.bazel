@@ -8,7 +8,7 @@ load(":platform_binary.bzl", "platform_binary")
 platform_binary(
     name = "conduit_windows_exe",
     binary = "//rust/conduit:conduit",
-    platform = "@rules_rs//rs/platforms:x86_64-pc-windows-gnullvm",
+    platform = "//platforms:windows_x86_64",
     target_compatible_with = ["@platforms//os:linux"],
 )
 
