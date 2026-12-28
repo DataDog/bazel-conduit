@@ -280,7 +280,16 @@ impl EventRouter {
     /// Apply compact execution-log records produced since the last pump.
     pub(crate) fn pump_exec_log(&mut self) {
         if let Some(mapper) = &mut self.mapper {
+            mapper.poll_workspace_metadata();
             mapper.pump_compact_spawns();
+        }
+    }
+
+    /// Await any in-flight `.git` / `MODULE.bazel` metadata read. No-op when
+    /// none is pending.
+    pub async fn wait_workspace_metadata(&mut self) {
+        if let Some(mapper) = &mut self.mapper {
+            mapper.wait_workspace_metadata().await;
         }
     }
 
@@ -398,6 +407,9 @@ impl EventRouter {
         event: &BuildEvent,
         event_time_nanos: Option<i64>,
     ) -> Result<(), RouterError> {
+        if let Some(mapper) = &mut self.mapper {
+            mapper.poll_workspace_metadata();
+        }
         let id = match event.id.as_ref().and_then(|i| i.id.as_ref()) {
             Some(id) => id,
             None => return Err(RouterError::MissingEventId),

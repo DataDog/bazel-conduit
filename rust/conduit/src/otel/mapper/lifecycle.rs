@@ -78,39 +78,7 @@ impl OtelMapper {
         if let Some(v) = workspace_dir {
             self.set_root_attr(KeyValue::new(BAZEL_WORKSPACE_DIR, v.to_string()));
             if !v.is_empty() {
-                let requested = PathBuf::from(v);
-                let resolved = match &self.workspace_root {
-                    Some(root) => super::resolve_existing_under(root, &requested),
-                    None if requested.is_absolute() => {
-                        requested.canonicalize().ok().filter(|p| p.is_dir())
-                    }
-                    None => None,
-                };
-                if let Some(path) = resolved {
-                    let root = self.workspace_root.clone().unwrap_or_else(|| path.clone());
-                    if let Some(name) = super::detect_workspace_name(&path, &root) {
-                        self.tracer
-                            .set_shared_attribute(KeyValue::new(VCS_REPOSITORY_NAME, name));
-                    }
-                    self.set_git_fallback(&path);
-                    self.workspace_directory = Some(path);
-                } else {
-                    if let Some(name) = requested.file_name().and_then(|n| n.to_str()) {
-                        self.tracer.set_shared_attribute(KeyValue::new(
-                            VCS_REPOSITORY_NAME,
-                            name.to_string(),
-                        ));
-                    }
-                    let root = self
-                        .workspace_root
-                        .as_deref()
-                        .unwrap_or(std::path::Path::new(""));
-                    warn!(
-                        workspace = %safe(v),
-                        root = %safe(&root.display().to_string()),
-                        "Ignoring workspace that is missing or outside --workspace-root"
-                    );
-                }
+                self.start_workspace_metadata_discovery(PathBuf::from(v));
             }
         }
         if let Some(v) = working_dir {
@@ -156,8 +124,23 @@ impl OtelMapper {
     /// workspace and relative paths resolve against the client's working
     /// directory, so the tailer opens the same file Bazel writes.
     pub fn on_exec_log_detected(&mut self, path: PathBuf) {
-        if self.compact_streaming_active {
+        if self.compact_streaming_active || self.pending_exec_log.is_some() {
             warn!("on_exec_log_detected called twice; ignoring second");
+            return;
+        }
+        self.poll_workspace_metadata();
+        if self.workspace_metadata_pending.is_some() {
+            self.pending_exec_log = Some(path);
+            // Keep actions open in action_span_cache and track budget keys while
+            // workspace canonicalization is in flight so early actions match spawns.
+            self.compact_streaming_active = true;
+            return;
+        }
+        self.start_exec_log_from_path(path);
+    }
+
+    pub(super) fn start_exec_log_from_path(&mut self, path: PathBuf) {
+        if self.exec_log_state.is_some() {
             return;
         }
         let raw = path.to_string_lossy();
@@ -179,6 +162,7 @@ impl OtelMapper {
                     path = %safe(&path.display().to_string()),
                     "Relative compact exec log path has no trusted workspace; skipping tailer"
                 );
+                self.cancel_pending_compact_streaming();
                 return;
             };
             base.join(path)
@@ -188,6 +172,7 @@ impl OtelMapper {
                 path = %safe(&candidate.display().to_string()),
                 "Compact exec log has no trusted workspace or --workspace-root; skipping tailer"
             );
+            self.cancel_pending_compact_streaming();
             return;
         };
         let Some(resolved) = super::resolve_under(&root, &candidate) else {
@@ -196,6 +181,7 @@ impl OtelMapper {
                 root = %safe(&root.display().to_string()),
                 "Compact exec log path is outside trusted root or does not exist; skipping tailer"
             );
+            self.cancel_pending_compact_streaming();
             return;
         };
         self.start_compact_tailer(resolved, &root);
@@ -204,6 +190,7 @@ impl OtelMapper {
     fn start_compact_tailer(&mut self, path: PathBuf, root: &std::path::Path) {
         let Ok(trusted_root) = crate::filesystem::TrustedRoot::new(root) else {
             warn!("Trusted workspace root became unavailable; skipping compact exec log tailer");
+            self.cancel_pending_compact_streaming();
             return;
         };
         let handle = crate::exec_log::tailer::spawn_beneath(

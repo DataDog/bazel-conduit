@@ -105,11 +105,7 @@ fn emit(mapper: &mut OtelMapper, records: Vec<Record>, overflow: bool) {
             body: cap(&mapper.redactor.scrub_text(&record.body)),
             attributes: Vec::new(),
         };
-        if overflow {
-            logger.emit_overflow(data);
-        } else {
-            logger.emit(data);
-        }
+        mapper.tracer.emit_log(logger, data, overflow);
     }
 }
 

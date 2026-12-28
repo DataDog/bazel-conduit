@@ -448,4 +448,33 @@ impl OtelMapper {
             span.end();
         }
     }
+
+    /// Roll back deferred compact-streaming state if the tailer never starts
+    /// (e.g. invalid workspace, untrusted path, or discovery timeout): end any
+    /// spans kept open in `action_span_cache` cleanly without
+    /// `BAZEL_ACTION_SPAWN_COUNT` and clear budget tracking.
+    pub(super) fn cancel_pending_compact_streaming(&mut self) {
+        self.compact_streaming_active = false;
+        self.budget_keys.clear();
+        self.budget_dropped.clear();
+        self.open_actions_by_target.clear();
+        let open = std::mem::take(&mut self.action_span_cache);
+        for (_, mut action) in open {
+            let Some(mut span) = action.span.take() else {
+                continue;
+            };
+            let end = action
+                .info
+                .end_nanos
+                .or_else(super::utils::wall_clock_now_nanos);
+            if !action.target_label.is_empty() {
+                self.record_target_child_end(&action.target_label, end);
+            }
+            if let Some(nanos) = end {
+                span.end_with_timestamp(super::nanos_to_system_time(nanos));
+            } else {
+                span.end();
+            }
+        }
+    }
 }

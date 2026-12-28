@@ -2,7 +2,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 use clap::{Args, Parser, Subcommand};
-use conduit_lib::bep::{EventRouter, replay};
+use conduit_lib::bep::{EventRouter, replay_file};
 use conduit_lib::grpc::{DEFAULT_MAX_SESSIONS, run_server};
 use conduit_lib::logging::safe;
 use conduit_lib::otel::{
@@ -12,7 +12,6 @@ use conduit_lib::otel::{
 use conduit_lib::state::{
     DEFAULT_MAX_ACTION_SPANS, DEFAULT_TRACE_MIN_DURATION_MS, TracePolicy, TraceProfile,
 };
-use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -277,9 +276,7 @@ async fn main() -> anyhow::Result<()> {
     let result = match cli.command {
         Command::Replay { file, .. } => {
             let mut router = make_router();
-            let replayed = File::open(&file)
-                .map_err(anyhow::Error::from)
-                .and_then(|f| replay(f, &mut router));
+            let replayed = replay_file(&file, &mut router, exporter.as_ref()).await;
             router.drain_exec_log().await;
             router.finish();
             // Flush even a partial replay, preserving the original read error.

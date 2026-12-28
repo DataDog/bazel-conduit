@@ -19,6 +19,104 @@ const TAILER_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(60);
 const TAILER_SHUTDOWN_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(1);
 const TAILER_WORKER_EXIT_TIMEOUT: Duration = Duration::from_millis(300);
 const TAILER_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub(super) const WORKSPACE_METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const WORKSPACE_METADATA_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const WORKSPACE_METADATA_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+pub(super) async fn wait_workspace_metadata_async(
+    mapper: &mut OtelMapper,
+    stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) {
+    let Some(mut pending) = mapper.workspace_metadata_pending.take() else {
+        mapper.tracer.release_held_telemetry();
+        return;
+    };
+    if let Ok(result) = pending.rx.try_recv() {
+        mapper.apply_workspace_discovery(result);
+        return;
+    }
+    let shutting_down = mapper.shut_down || stop.as_ref().is_some_and(|s| *s.borrow());
+    let remaining = pending
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    let timeout = if shutting_down {
+        remaining.min(WORKSPACE_METADATA_SHUTDOWN_WAIT_TIMEOUT)
+    } else {
+        remaining
+    };
+    let wait = tokio::time::timeout(timeout, &mut pending.rx);
+    let outcome = match stop {
+        Some(stop_rx) if !shutting_down => {
+            let selected = tokio::select! {
+                res = wait => Some(res),
+                Ok(_) = stop_rx.wait_for(|stopped| *stopped) => None,
+            };
+            match selected {
+                Some(res) => res,
+                None => {
+                    mapper.on_shutdown();
+                    let shutdown_timeout = pending
+                        .deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(WORKSPACE_METADATA_SHUTDOWN_WAIT_TIMEOUT);
+                    tokio::time::timeout(shutdown_timeout, &mut pending.rx).await
+                }
+            }
+        }
+        _ => wait.await,
+    };
+    match outcome {
+        Ok(Ok(result)) => {
+            drop(pending);
+            mapper.apply_workspace_discovery(result);
+        }
+        Ok(Err(_closed)) => {
+            let fallback = pending.fallback_repo_name.take();
+            drop(pending);
+            mapper.abandon_workspace_metadata(fallback);
+        }
+        Err(_elapsed) => {
+            warn!("Timed out waiting for workspace metadata discovery");
+            // Dropping `pending.rx` disconnects the channel so late thread completion
+            // cannot mutate the tracer; release any buffered telemetry now.
+            let fallback = pending.fallback_repo_name.take();
+            drop(pending);
+            mapper.abandon_workspace_metadata(fallback);
+        }
+    }
+}
+
+pub(super) fn wait_workspace_metadata_sync(mapper: &mut OtelMapper) {
+    let Some(mut pending) = mapper.workspace_metadata_pending.take() else {
+        mapper.tracer.release_held_telemetry();
+        return;
+    };
+    loop {
+        match pending.rx.try_recv() {
+            Ok(result) => {
+                drop(pending);
+                mapper.apply_workspace_discovery(result);
+                return;
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                let now = std::time::Instant::now();
+                if now >= pending.deadline {
+                    warn!("Timed out waiting for workspace metadata discovery");
+                    break;
+                }
+                let sleep_for = pending
+                    .deadline
+                    .saturating_duration_since(now)
+                    .min(WORKSPACE_METADATA_SYNC_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+        }
+    }
+    let fallback = pending.fallback_repo_name.take();
+    drop(pending);
+    mapper.abandon_workspace_metadata(fallback);
+}
 
 enum DrainStop {
     Eof,
@@ -105,6 +203,9 @@ fn finish_tailer_drain(
 /// `None` when no tailer ran, otherwise its outcome (`Err` carries the
 /// worker error).
 pub(super) fn drain_and_stop_tailer(mapper: &mut OtelMapper) -> Option<Result<(), String>> {
+    if mapper.pending_exec_log.is_some() {
+        wait_workspace_metadata_sync(mapper);
+    }
     let mut state = mapper.exec_log_state.take()?;
     state.handle.shutdown();
     let start = std::time::Instant::now();
