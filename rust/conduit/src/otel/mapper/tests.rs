@@ -1,7 +1,9 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
-use super::utils::GitInfo;
+use super::utils::{
+    GIT_CONFIG_LIMIT, GIT_HEAD_LIMIT, GIT_POINTER_LIMIT, GitInfo, MODULE_BAZEL_LIMIT,
+};
 use super::*;
 use crate::state::{TracePolicy, TraceProfile};
 
@@ -203,6 +205,105 @@ fn read_git_info_detached_missing_and_hostile() {
 }
 
 #[test]
+fn metadata_reads_enforce_per_file_byte_limits() {
+    let ws = tempfile::tempdir().unwrap();
+    let git = ws.path().join(".git");
+    write(
+        &git.join("HEAD"),
+        &format!(
+            "ref: refs/heads/main\n{}",
+            " ".repeat(GIT_HEAD_LIMIT as usize)
+        ),
+    );
+    write(&git.join("refs/heads/main"), &format!("{SHA_A}\n"));
+    write(
+        &git.join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/bazel-conduit.git\n",
+    );
+    assert_eq!(
+        read_git_info(ws.path(), ws.path()),
+        GitInfo {
+            url: Some("https://github.com/DataDog/bazel-conduit.git".into()),
+            commit: None,
+            branch: None,
+        },
+        "oversized HEAD is rejected instead of truncated"
+    );
+
+    write(&git.join("HEAD"), "ref: refs/heads/main\n");
+    write(
+        &git.join("refs/heads/main"),
+        &format!("{SHA_A}\n{}", " ".repeat(GIT_HEAD_LIMIT as usize)),
+    );
+    assert_eq!(read_git_info(ws.path(), ws.path()).commit, None);
+
+    // .git/config URL before cap succeeds; URL straddling or after cap is ignored.
+    let mut config_before =
+        String::from("[remote \"origin\"]\n\turl = https://github.com/DataDog/before-cap.git\n");
+    config_before.push_str(&"#".repeat(GIT_CONFIG_LIMIT as usize));
+    write(&git.join("config"), &config_before);
+    assert_eq!(
+        read_git_info(ws.path(), ws.path()).url.as_deref(),
+        Some("https://github.com/DataDog/before-cap.git"),
+    );
+
+    // Place `url = https://github.com/` across the cap so a truncated line would parse if accepted.
+    let prefix_len = GIT_CONFIG_LIMIT as usize - 44;
+    let mut config_straddling = format!("#{}\n", "a".repeat(prefix_len - 2));
+    config_straddling
+        .push_str("[remote \"origin\"]\n\turl = https://github.com/DataDog/partial.git\n");
+    write(&git.join("config"), &config_straddling);
+    assert_eq!(read_git_info(ws.path(), ws.path()).url, None);
+
+    // An invalid UTF-8 line after [remote "origin"] must not leave origin active for later sections.
+    std::fs::write(
+        git.join("config"),
+        b"[remote \"origin\"]\n[remote \"\xff\"]\n\turl = https://github.com/DataDog/wrong.git\n",
+    )
+    .unwrap();
+    assert_eq!(read_git_info(ws.path(), ws.path()).url, None);
+
+    // Oversized gitdir pointer and non-directory gitdir targets are rejected.
+    let wt = tempfile::tempdir().unwrap();
+    write(
+        &wt.path().join(".git"),
+        &format!("gitdir: {}\n", "a".repeat(GIT_POINTER_LIMIT as usize)),
+    );
+    assert_eq!(read_git_info(wt.path(), wt.path()), GitInfo::default());
+
+    let not_a_dir = wt.path().join("regular_file");
+    write(&not_a_dir, "not a git dir");
+    write(
+        &wt.path().join(".git"),
+        &format!("gitdir: {}\n", not_a_dir.display()),
+    );
+    assert_eq!(read_git_info(wt.path(), wt.path()), GitInfo::default());
+
+    // MODULE.bazel keeps prefix reads for large files and ignores declarations past the cap.
+    let large_ws = tempfile::tempdir().unwrap();
+    let header = "module(name = \"monorepo\")\n";
+    let mut large_module = String::from(header);
+    large_module.push_str(&"#".repeat(MODULE_BAZEL_LIMIT as usize - header.len() - 1));
+    large_module.push('€');
+    large_module.push_str("trailing\n");
+    write(&large_ws.path().join("MODULE.bazel"), &large_module);
+    assert_eq!(
+        detect_workspace_name(large_ws.path(), large_ws.path()).as_deref(),
+        Some("monorepo"),
+    );
+
+    let late_ws = tempfile::tempdir().unwrap();
+    let late_dir = late_ws.path().join("fallback_name");
+    let mut late_module = format!("#{}\n", "x".repeat(MODULE_BAZEL_LIMIT as usize));
+    late_module.push_str("module(name = \"too_late\")\n");
+    write(&late_dir.join("MODULE.bazel"), &late_module);
+    assert_eq!(
+        detect_workspace_name(&late_dir, late_ws.path()).as_deref(),
+        Some("fallback_name"),
+    );
+}
+
+#[test]
 fn git_checkout_identifies_spans_until_build_metadata_overrides() {
     let ws = tempfile::tempdir().unwrap();
     let ws_dir = ws.path().join("datadog-agent-rules-wine-tools");
@@ -338,7 +439,7 @@ async fn on_exec_log_detected_resolves_relative_against_workspace() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_log_expands_the_workspace_token() {
     let ws = tempfile::tempdir().unwrap();
-    let mut mapper = test_mapper();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), None, None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("%workspace%/exec.log"));
@@ -356,7 +457,7 @@ async fn relative_exec_log_resolves_against_the_working_directory() {
     let ws = tempfile::tempdir().unwrap();
     let sub = ws.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    let mut mapper = test_mapper();
+    let mut mapper = test_mapper().with_workspace_root(ws.path().to_path_buf());
     mapper.on_build_started("uuid", "test", Some(1_000_000_000), None);
     mapper.on_build_started_extended(ws.path().to_str(), sub.to_str(), None, None, None);
     mapper.on_exec_log_detected(PathBuf::from("exec.log"));
@@ -420,34 +521,93 @@ fn untrusted_workspace_is_named_by_basename_without_reading_it() {
     );
 }
 
-/// Without `--workspace-root`, each trace trusts its own BEP workspace.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trace_workspace_is_the_trusted_root_without_a_fence() {
+/// Without `--workspace-root`, local metadata and exec-log reads are skipped.
+#[test]
+fn unset_workspace_root_skips_local_reads_and_keeps_in_band_metadata() {
     let parent = tempfile::tempdir().unwrap();
     let ws_dir = parent.path().join("my-repo");
     write(
         &ws_dir.join("MODULE.bazel"),
         "module(name = \"from_module\")\n",
     );
-    let (mapper, collector) = mapper_with_collector();
-    let mut mapper = mapper;
+    write(&ws_dir.join(".git/HEAD"), "ref: refs/heads/local\n");
+    write(&ws_dir.join(".git/refs/heads/local"), SHA_A);
+    write(
+        &ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/DataDog/from-git.git\n",
+    );
+    crate::exec_log::tailer::write_test_compact_log(
+        &ws_dir.join("exec.log"),
+        &[("//pkg:foo", "Rustc")],
+    );
+
+    let (mut mapper, collector) = mapper_with_collector();
     mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
-    assert_eq!(
-        mapper.workspace_directory,
-        Some(ws_dir.canonicalize().unwrap())
-    );
+    assert!(mapper.workspace_directory.is_none());
     mapper.on_exec_log_detected(ws_dir.join("exec.log"));
-    assert!(
-        mapper.exec_log_state.is_some(),
-        "exec log inside the trace's workspace"
-    );
+    assert!(mapper.exec_log_state.is_none());
+    assert!(!mapper.compact_streaming_active);
+    mapper.on_workspace_status(&HashMap::from([("STABLE_ENV".into(), "ci".into())]));
     mapper.finish();
 
     let spans = collector.snapshot();
     let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
     assert_eq!(
+        attr_value(&root, BAZEL_WORKSPACE_DIR).as_deref(),
+        ws_dir.to_str()
+    );
+    assert_eq!(
         attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
-        Some("from_module")
+        Some("my-repo")
+    );
+    assert_eq!(attr_value(&root, GIT_REPOSITORY_URL), None);
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA), None);
+    assert_eq!(attr_value(&root, GIT_BRANCH), None);
+    assert_eq!(
+        attr_value(&root, "bazel.workspace.stable_env").as_deref(),
+        Some("ci")
+    );
+
+    // In-band BuildMetadata still populates VCS fields when --workspace-root is unset.
+    let (mut mapper, collector) = mapper_with_collector();
+    mapper.on_build_started_extended(ws_dir.to_str(), None, None, None, None);
+    mapper.on_build_metadata(&crate::build_event_stream::BuildMetadata {
+        metadata: HashMap::from([
+            (
+                "REPO_URL".into(),
+                "https://github.com/DataDog/in-band.git".into(),
+            ),
+            ("COMMIT_SHA".into(), SHA_B.into()),
+            ("BRANCH".into(), "release".into()),
+        ]),
+    });
+    mapper.finish();
+    let spans = collector.snapshot();
+    let root = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root, VCS_REPOSITORY_NAME).as_deref(),
+        Some("in-band")
+    );
+    assert_eq!(attr_value(&root, GIT_COMMIT_SHA).as_deref(), Some(SHA_B));
+    assert_eq!(attr_value(&root, GIT_BRANCH).as_deref(), Some("release"));
+}
+
+#[test]
+fn non_directory_workspace_under_trusted_root_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("not_a_dir");
+    write(&file, "content");
+    let (mapper, collector) = mapper_with_collector();
+    let mut mapper = mapper.with_workspace_root(root.path().to_path_buf());
+    mapper.on_build_started_extended(file.to_str(), None, None, None, None);
+    assert!(mapper.workspace_directory.is_none());
+    mapper.finish();
+
+    let spans = collector.snapshot();
+    let root_span = find_span(&spans, |s| s.parent_span_id == SpanId::INVALID).expect("root span");
+    assert_eq!(
+        attr_value(&root_span, VCS_REPOSITORY_NAME).as_deref(),
+        Some("not_a_dir")
     );
 }
 

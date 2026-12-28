@@ -173,9 +173,13 @@ bazel build //your:target \
   --build_event_publish_all_actions
 ```
 
+- Without `--workspace-root`, conduit skips local filesystem reads and exports spans from
+  in-band BEP fields only. Pass `--workspace-root <DIR>` (for example, your repository or
+  parent directory) to enable local `.git`, `MODULE.bazel`, and `--exec-log` reads beneath
+  that root.
 - To send to a local Datadog Agent, [`scripts/setup_datadog_agent.sh`](scripts/README.md)
   configures a new OTLP receiver block on loopback (`127.0.0.1`), leaving any existing
-  `otlp_config:` block untouched.
+  `otlp_config:` block untouched (pass `--workspace-root <DIR>` to opt into local enrichment).
 - To look at traces locally, `docker compose -f dev/docker-compose.yml up -d` starts Jaeger
   on `http://localhost:16686` with OTLP on port 4317.
 - `--export stdout` writes OTLP-JSON (one export request per line) instead of sending it,
@@ -217,8 +221,8 @@ Bazel build can still be replayed successfully.
 | `--max-action-spans <N>` | Lightweight: how many successful actions (the slowest) keep a span per invocation. | `200` |
 | `--trace-min-duration-ms <MS>` | Lightweight: minimum duration for spawns other than failures and cacheable misses to keep a span. | `500` |
 | `--logs <MODE>` | `errors`, `all`, or `none`. See [Logs](#logs). | `errors` |
-| `--exec-log` | Tail Bazel's compact execution log for per-spawn detail. See [Execution log](#execution-log-enrichment). | off |
-| `--workspace-root <DIR>` | Restrict local workspace metadata and exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | each build's BEP workspace |
+| `--exec-log` | Tail Bazel's compact execution log for per-spawn detail (requires `--workspace-root`). See [Execution log](#execution-log-enrichment). | off |
+| `--workspace-root <DIR>` | Enable and confine local workspace metadata (`.git`, `MODULE.bazel`) and compact exec-log reads to this directory. For linked worktrees, use a common ancestor of the worktree and main checkout. | off (in-band BEP only) |
 | `--exec-log-max-message-mib <MIB>` | Cap on one length-delimited exec-log entry (`>= 1`; `0` is rejected), so a corrupt length prefix cannot exhaust memory. | `64` |
 | `--exec-log-max-decompressed-mib <MIB>` | Cap on total decompressed exec-log bytes (`>= 1`; `0` is rejected; zstd bomb guard). | `2048` |
 | `--no-redact` | Disable the configurable redactor. See [Secret redaction](#secret-redaction). | scrubbing on |
@@ -284,9 +288,10 @@ report the failure. An invocation emits at most 256 records; the rest are counte
 
 ## Execution log enrichment
 
-BEP describes actions but not the processes they spawn. With `--exec-log`, when a build runs
-with `--execution_log_compact_file=<path>`, conduit opens that file (relative paths resolve
-against the workspace) and tails it while the build runs. Each decoded `SpawnExec`:
+BEP describes actions but not the processes they spawn. With `--exec-log` and
+`--workspace-root <DIR>`, when a build runs with `--execution_log_compact_file=<path>`,
+conduit opens that file beneath `<DIR>` (relative paths resolve against the client's working
+directory or workspace) and tails it while the build runs. Each decoded `SpawnExec`:
 
 1. Matches its action span by `(target label, mnemonic, primary output)`.
 2. On the action's first spawn, copies the runner, cache hit, and `SpawnMetrics` stage
@@ -302,8 +307,9 @@ process (`FileWrite`, `SymlinkTree`, ...) end with `bazel.action.spawn.count = 0
 
 Notes:
 
-- Conduit must run on the build machine, since it reads a local file. The copy Bazel uploads
-  to the remote cache only appears after the build, so it is not a live source.
+- Conduit must run on the build machine with `--workspace-root <DIR>` covering the
+  workspace and execution log, since it reads a local file. The copy Bazel uploads to the
+  remote cache only appears after the build, so it is not a live source.
 - Only the compact format is supported. `--execution_log_binary_file` and
   `--execution_log_json_file` lack the dedup table that makes streaming possible; conduit
   logs a warning and ignores them.
@@ -387,12 +393,14 @@ list. They are a de-facto schema and may change between releases.
 Every span says which repository it belongs to, so Datadog does not infer a repository from
 another service named `bazel`. The values come from, in increasing priority:
 
-1. **The workspace:** `vcs.repository.name` is the `module(name = ...)` from `MODULE.bazel`,
-   else the workspace directory's basename.
-2. **Its `.git`**, when conduit shares a filesystem with Bazel: the `origin` remote URL, the
-   `HEAD` commit, and the branch. Linked worktrees are followed to their main repository, so
-   a worktree named `datadog-agent-feature` still reports `datadog-agent`. Git is not run;
-   conduit reads the files.
+1. **The workspace:** `vcs.repository.name` is the `module(name = ...)` from `MODULE.bazel`
+   when `--workspace-root` is configured and contains the workspace, else the workspace
+   directory's basename.
+2. **Its `.git`**, when `--workspace-root` is configured and contains the checkout: the
+   `origin` remote URL, the `HEAD` commit, and the branch. Linked worktrees are followed to
+   their main repository when both resolve beneath `--workspace-root`, so a worktree named
+   `datadog-agent-feature` still reports `datadog-agent`. Git is not run; conduit reads the
+   files with per-file size limits.
 3. **The `--build_metadata` keys** Bazel documents for this. Empty values are ignored.
 
 | Source | Span attributes |
@@ -441,10 +449,10 @@ common --build_metadata=REPO_URL=https://github.com/DataDog/datadog-agent
   (`--max-sessions`, default 256), but there is no auth/TLS or per-session memory cap.
   Malformed `BazelEvent` payloads are dropped and counted per session with rate-limited
   warnings while preserving ACK behavior. Local workspace metadata and exec-log reads are
-  confined to the build's own workspace directory (as reported in BEP), or to
-  `--workspace-root` when set; expose conduit only to build machines you control.
-- **Linked-worktree Git metadata needs a wider root.** By default a worktree's `.git` pointer
-  outside its workspace is not followed. Set `--workspace-root` to a common ancestor of the
+  disabled by default and confined to `--workspace-root` when set; expose conduit only to
+  build machines you control.
+- **Linked-worktree Git metadata needs a wider root.** A worktree's `.git` pointer outside
+  `--workspace-root` is not followed. Set `--workspace-root` to a common ancestor of the
   worktree and main checkout when repository URL, branch, and commit fallback are required.
 - **Exec-log draining is time-bounded.** Draining runs asynchronously until EOF with a 2 s
   idle timeout (reset per received spawn) and a 60 s overall cap (1 s on SIGTERM). If the

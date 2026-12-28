@@ -676,4 +676,30 @@ mod tests {
         );
         assert!(error.is_some_and(|e| e.contains("exceeds cap")));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_fails_fast_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("exec.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let trusted_root = crate::filesystem::TrustedRoot::new(dir.path()).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = open_with_backoff(&fifo, &trusted_root, None, &shutdown).map(|_| ());
+            let _ = tx.send(res);
+        });
+
+        let err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tailer must not block opening a FIFO")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

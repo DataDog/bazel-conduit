@@ -97,15 +97,17 @@ struct Common {
 
     /// Enrich actions with per-spawn detail from Bazel's compact execution
     /// log (`--execution_log_compact_file`). Off by default: conduit ignores
-    /// the exec log even when the build writes one.
+    /// the exec log even when the build writes one. Requires
+    /// `--workspace-root` to read local files.
     #[arg(long, default_value_t = false)]
     exec_log: bool,
 
-    /// Trusted root for local workspace metadata and compact exec-log reads.
-    /// Paths supplied by BES clients must resolve beneath this directory.
-    /// Unset, each build's own workspace (from BEP) is its trusted root. For
-    /// linked worktrees, choose a common ancestor of the worktree and main
-    /// checkout to retain Git repository metadata.
+    /// Trusted root enabling local workspace metadata (`.git`, `MODULE.bazel`)
+    /// and compact exec-log reads. Paths supplied by BES clients must resolve
+    /// beneath this directory. When omitted, conduit skips local filesystem
+    /// reads and relies on in-band BEP fields only. For linked worktrees,
+    /// choose a common ancestor of the worktree and main checkout to retain
+    /// Git repository metadata.
     #[arg(long, value_name = "DIR")]
     workspace_root: Option<PathBuf>,
 
@@ -229,10 +231,16 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     if args.exec_log {
-        info!(
-            "Execution log enrichment: enabled ({} MiB per message, {} MiB decompressed total)",
-            args.exec_log_max_message_mib, args.exec_log_max_decompressed_mib
-        );
+        if workspace_root.is_none() {
+            warn!(
+                "--exec-log has no effect without --workspace-root; local exec-log reads are disabled"
+            );
+        } else {
+            info!(
+                "Execution log enrichment: enabled ({} MiB per message, {} MiB decompressed total)",
+                args.exec_log_max_message_mib, args.exec_log_max_decompressed_mib
+            );
+        }
     }
 
     let trace_profile = TraceProfile::parse(&args.trace_profile).ok_or_else(|| {
