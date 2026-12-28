@@ -13,6 +13,7 @@ pub mod grpc;
 #[doc(hidden)]
 pub mod logging;
 pub mod otel;
+pub(crate) mod time;
 pub mod state {
     pub use conduit_state::*;
 }

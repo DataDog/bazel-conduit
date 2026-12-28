@@ -28,7 +28,7 @@ impl OtelMapper {
             return;
         }
         let duration_nanos = match self.action_time_range(&ev) {
-            (Some(start), Some(end)) => (end - start).max(0),
+            (Some(start), Some(end)) => end.saturating_sub(start).max(0),
             _ => 0,
         };
         self.action_seq += 1;

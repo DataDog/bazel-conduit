@@ -73,9 +73,10 @@ pub(super) fn spawn_time_range(s: &SpawnExec) -> Option<(i64, i64)> {
     let m = s.metrics.as_ref()?;
     let start = m.start_time.as_ref()?;
     let total = m.total_time.as_ref()?;
-    let start_nanos = start.seconds * 1_000_000_000 + i64::from(start.nanos);
-    let total_nanos = total.seconds * 1_000_000_000 + i64::from(total.nanos);
-    Some((start_nanos, start_nanos + total_nanos))
+    let start_nanos = crate::time::timestamp_to_nanos(start.seconds, start.nanos)?;
+    let total_nanos = crate::time::duration_to_nanos(total.seconds, total.nanos)?;
+    let end_nanos = start_nanos.checked_add(total_nanos)?;
+    Some((start_nanos, end_nanos))
 }
 
 /// Clamp a (start, end) time range to fit within (bound_start, bound_end).
